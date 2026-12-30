@@ -9,13 +9,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENT = os.path.join(ROOT, "agents", "ceo.md")
 PREFS = os.path.join(ROOT, "preferences.md")
 
-REQUIRED_SECTIONS = ["## Method", "## Hard limits", "## Preferences", "## Report format"]
+REQUIRED_SECTIONS = ["## Method", "## Hard limits", "## Growth", "## Preferences", "## Report format"]
 REQUIRED_RULES = [
     "Never mark DONE on an agent's word alone",
     "Max 3 delegations per goal",
     "never delete or overwrite them yourself",
     "Ask the user before: deleting anything",
     "Do not install software",
+    "Temporary helper",
+    "Hire:",
+    "lessons.md",
 ]
 REQUIRED_METHOD_STEPS = ["Question the requirement", "Delete.", "Simplify.", "Delegate.", "Verify.", "Automate last."]
 
