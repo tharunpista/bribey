@@ -43,8 +43,10 @@ def main():
             errors.append(f"missing method step: {step!r}")
     if not os.path.exists(PREFS):
         errors.append("preferences.md missing")
-    elif "preferences.md" not in text:
-        errors.append("agent does not reference preferences.md")
+    if "/home/sakomoto/Projects/ceo-agent/preferences.md" not in text:
+        errors.append("agent must reference preferences.md by absolute path")
+    if re.search(r"in this project", text):
+        errors.append("agent uses a relative 'in this project' path, which breaks when installed")
     if errors:
         print("FAIL")
         for e in errors:
