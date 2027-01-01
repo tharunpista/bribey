@@ -26,6 +26,7 @@ pub mod changes;
 pub mod company;
 pub mod cost;
 pub mod diff;
+pub mod hooks;
 pub mod ledger;
 pub mod nav;
 pub mod permission;

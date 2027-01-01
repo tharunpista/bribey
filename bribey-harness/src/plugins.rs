@@ -149,8 +149,25 @@ fn parse(bytes: &[u8]) -> Result<Plugin, String> {
         let spec = ToolSpec { name, description: t.description, schema };
         tools.push(PluginTool { spec, command: t.command, action, timeout: Duration::from_secs(secs) });
     }
-    let hash = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let hash = sha256_hex(bytes);
     Ok(Plugin { name: m.name, version: m.version, hash, tools })
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The project's trust lines, and whether git tracks the file: then it came with the repository, is not the user's
+/// approval, and no line counts.
+pub(crate) fn trust_lines(project: &Path) -> (String, bool) {
+    if tools::git(project, &["ls-files", "--error-unmatch", ".bribey/plugins-trusted"]).is_ok() {
+        return (String::new(), true);
+    }
+    (fs::read_to_string(project.join(".bribey/plugins-trusted")).unwrap_or_default(), false)
+}
+
+pub(crate) fn trusted(trust: &str, name: &str, hash: &str) -> bool {
+    trust.lines().any(|l| l.split_whitespace().eq([name, hash]))
 }
 
 /// The manifest of one plugin folder; None when there is none. Symlinks are not followed.
@@ -182,13 +199,8 @@ pub fn load(project: &Path, home: Option<&Path>) -> Plugins {
     let mut out = Plugins::default();
     let user = home.map(|h| folders(&h.join("plugins"))).unwrap_or_default();
     let own = folders(&project.join(".bribey/plugins"));
-    // A trust file that came with the repository is not the user's approval.
-    out.trust_tracked = !own.is_empty() && tools::git(project, &["ls-files", "--error-unmatch", ".bribey/plugins-trusted"]).is_ok();
-    let trust = if own.is_empty() || out.trust_tracked {
-        String::new()
-    } else {
-        fs::read_to_string(project.join(".bribey/plugins-trusted")).unwrap_or_default()
-    };
+    let trust;
+    (trust, out.trust_tracked) = if own.is_empty() { Default::default() } else { trust_lines(project) };
     for (dir, from_project) in user.into_iter().map(|d| (d, false)).chain(own.into_iter().map(|d| (d, true))) {
         let plugin = match read_manifest(&dir) {
             None => continue,
@@ -198,7 +210,7 @@ pub fn load(project: &Path, home: Option<&Path>) -> Plugins {
             }
             Some(Ok(plugin)) => plugin,
         };
-        if from_project && !trust.lines().any(|l| l.split_whitespace().eq([plugin.name.as_str(), plugin.hash.as_str()])) {
+        if from_project && !trusted(&trust, &plugin.name, &plugin.hash) {
             out.untrusted.push(plugin);
             continue;
         }
@@ -223,6 +235,10 @@ impl PluginTool {
 
     /// Runs the command in the sandbox with `args` as JSON on stdin. `clean` redacts before anything is cut.
     pub(crate) fn run(&self, root: &Path, args: &Value, cancel: &AtomicBool, clean: &dyn Fn(&str) -> String) -> Result<String, String> {
+        // Plugin tools are not offered on macOS yet; hooks share `execute` and do run there.
+        if cfg!(target_os = "macos") {
+            return Err(crate::sandbox::refusal());
+        }
         let (code, stdout, stderr) = execute(&self.command, root, args.to_string(), self.timeout, cancel)?;
         let name = &self.spec.name;
         match code {
@@ -252,13 +268,13 @@ impl PluginTool {
 /// (exit code, or None for a timeout; stdout; stderr). Each stream keeps its first 64 KiB.
 type Finished = (Option<i32>, Vec<u8>, Vec<u8>);
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn execute(_: &[String], _: &Path, _: String, _: Duration, _: &AtomicBool) -> Result<Finished, String> {
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn execute(_: &[String], _: &Path, _: String, _: Duration, _: &AtomicBool) -> Result<Finished, String> {
     Err(crate::sandbox::refusal())
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn execute(argv: &[String], root: &Path, input: String, timeout: Duration, cancel: &AtomicBool) -> Result<Finished, String> {
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn execute(argv: &[String], root: &Path, input: String, timeout: Duration, cancel: &AtomicBool) -> Result<Finished, String> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;

@@ -312,7 +312,9 @@ pub(crate) fn execute(
     let mut watched = Watched { model, started: false, progress, plan: String::new(), log, sent: Vec::new() };
     let mut report = run_task_with(&spec, &mut watched, &available, approver, subagents, ask)?;
     // Not fatal: the run may already be applied, so its summary must still be shown.
-    let warning = record_route(&mut report, &watched.model, &spec).err();
+    let mut warnings = report.hook_errors.clone();
+    warnings.extend(record_route(&mut report, &watched.model, &spec).err());
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok((report, warning))
 }
 

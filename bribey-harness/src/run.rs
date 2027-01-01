@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::approval::Approver;
 use crate::changes::{self, Changes, Kind, Verified};
+use crate::hooks::{self, Event, Refused};
 use crate::ledger::Ledger;
 use crate::permission::{self, Action, Decision, Policy, Rules};
 use crate::skills::{self, Skill};
@@ -67,6 +68,8 @@ pub struct TaskReport {
     pub tests_required: bool,
     /// What each subagent did and cost; empty unless the run offered them.
     pub subagents: Vec<SubReport>,
+    /// Hooks that failed or were not run, for the user.
+    pub hook_errors: Vec<String>,
 }
 
 /// Write `candidate/` and `change.patch` into a new run folder. An earlier run's folder is never reused.
@@ -101,6 +104,13 @@ fn write_trace(dir: &Path, steps: &[Value], plugins: &[String]) -> std::io::Resu
         text.push_str(&format!("{step}\n"));
     }
     std::io::Write::write_all(&mut options.open(dir.join("trace.jsonl"))?, text.as_bytes())
+}
+
+fn write_hook_log(dir: &Path, lines: &[Value]) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(dir.join("hooks.jsonl"))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
 }
 
 fn unix_secs() -> u64 {
@@ -220,6 +230,7 @@ pub(crate) fn run_task_limited(
         test_changes: Changes::new(),
         tests_required: false,
         subagents: vec![],
+        hook_errors: vec![],
     };
 
     if spec.contract.checks.is_empty() {
@@ -229,6 +240,7 @@ pub(crate) fn run_task_limited(
 
     // From the originals, like the rules: nothing the run writes can add a plugin.
     let plugins = crate::plugins::load(&spec.source, home_dir.as_deref());
+    let hooks = hooks::load(&spec.source, home_dir.as_deref())?;
 
     // Checks that may not run end the task here: nothing is copied and no model call is spent.
     let policy = Rc::new(Policy { mode, rules, log: home_dir.map(|h| h.join("audit.log")) });
@@ -296,9 +308,17 @@ pub(crate) fn run_task_limited(
     if let Some(only) = only {
         tools.retain(|t| only.iter().any(|n| n == t.name()));
     }
+    let untrusted = hooks.untrusted.clone();
+    let runner = (!hooks.is_empty()).then(|| Rc::new(hooks::Runner::new(hooks, env.clone(), spec.source.clone(), spec.run_id.clone())));
+    let mut hook_errors: Vec<String> = untrusted.into_iter().collect();
     let mut limits = spec.limits.clone();
+    // A subagent's tools do not pass through the hooks, so a `pre_tool` gate turns subagents off.
+    let gated = runner.as_ref().is_some_and(|r| r.has(Event::PreTool));
+    if gated && subagents.is_some() {
+        hook_errors.push("subagents are off: pre_tool hooks do not reach them".into());
+    }
     let sub_reports: Rc<RefCell<Vec<SubReport>>> = Default::default();
-    if let Some(subagents) = subagents.filter(|s| s.max_jobs > 0) {
+    if let Some(subagents) = subagents.filter(|s| s.max_jobs > 0 && !gated) {
         let scope = subagents::Scope {
             root: spec.scratch.clone(),
             contract: env.borrow().contract.clone(),
@@ -315,6 +335,11 @@ pub(crate) fn run_task_limited(
         tools.push(Box::new(TaskTool { subagents, scope, run_id: spec.run_id.clone(), started: 0, reports: sub_reports.clone() }));
         limits.max_observation_bytes = limits.max_observation_bytes.max(TaskTool::RESULT_BYTES);
     }
+    if let Some(r) = &runner {
+        tools = hooks::wrap(tools, r, limits.max_observation_bytes);
+        limits.system_context = r.session_context();
+    }
+    let mut refusals = 0u32;
 
     let mut verify_ms = 0u128;
     let mut checks_out: Vec<CheckResult> = Vec::new();
@@ -333,6 +358,20 @@ pub(crate) fn run_task_limited(
         if let Some((_, line)) = failed.as_ref().filter(|(seen, _)| workspace::snapshot(&scratch).is_ok_and(|now| now == *seen)) {
             strikes += 1;
             return Outcome::NotDone(if strikes >= 3 { kernel::NO_REPAIR.into() } else { format!("edit before finishing: {line}") });
+        }
+        // Before the checks, so they see whatever a hook left behind.
+        if let Some(r) = &runner {
+            if refusals >= 3 {
+                return Outcome::NotDone(kernel::STOP_REFUSED.into());
+            }
+            match r.gate(Event::Stop, "", &json!({})) {
+                Ok(()) => {}
+                Err(Refused::Blocked(reason)) => {
+                    refusals += 1;
+                    return Outcome::NotDone(reason);
+                }
+                Err(Refused::Failed(why)) => return Outcome::Blocked(why),
+            }
         }
         let t = Instant::now();
         let results = verify::run_checks(&verified, &scratch, timeout, &cancel);
@@ -361,7 +400,16 @@ pub(crate) fn run_task_limited(
         outcome
     };
 
-    let report = kernel::run(&goal, model, &mut tools, limits, &mut verifier);
+    let step = runner.as_ref().map(|r| r.step.clone()).unwrap_or_default();
+    let report = kernel::run(&goal, &mut hooks::Counted { model, step }, &mut tools, limits, &mut verifier);
+    let mut hook_log = Vec::new();
+    if let Some(r) = &runner {
+        hook_log = r.log.take();
+        hook_errors.append(&mut r.errors.borrow_mut());
+    }
+    for e in &hook_errors {
+        log("hook_error", json!({"error": e}));
+    }
     let sub_reports = sub_reports.take();
     for s in &sub_reports {
         let sum = |f: fn(&bribey_core::Reply) -> Option<u64>| s.replies.iter().filter_map(f).sum::<u64>();
@@ -468,6 +516,11 @@ pub(crate) fn run_task_limited(
     }
 
     // After `persist`, which insists on creating the run folder itself.
+    if let Some(l) = spec.ledger.as_ref().filter(|_| !hook_log.is_empty()) {
+        if let Err(e) = write_hook_log(&l.parent().unwrap_or(Path::new("")).join(&spec.run_id), &hook_log) {
+            log("hook_error", json!({"error": format!("hooks.jsonl: {e}")}));
+        }
+    }
     if let Some(l) = spec.ledger.as_ref().filter(|_| spec.limits.trace) {
         if let Err(e) = write_trace(&l.parent().unwrap_or(Path::new("")).join(&spec.run_id), &report.trace, &plugin_names) {
             log("trace_failed", json!({"error": e.to_string()}));
@@ -566,6 +619,7 @@ pub(crate) fn run_task_limited(
         test_changes,
         tests_required,
         subagents: sub_reports,
+        hook_errors,
     })
 }
 

@@ -183,6 +183,11 @@ pub fn finish_schema() -> Value {
     }})
 }
 
+/// A verifier's `NotDone` starting with this is a hook's refusal, which has its own limit: it is not a repeat.
+pub const HOOK_BLOCKED: &str = "HOOK_BLOCKED: ";
+/// A verifier returns this to end the run.
+pub const STOP_REFUSED: &str = "stop hook refused 3 times";
+
 /// This many identical requests in a row end the run.
 const MAX_REPEATS: u32 = 3;
 
@@ -304,7 +309,8 @@ pub fn run(
             content: format!(
                 "You complete one task. Reply with exactly one JSON object: \
                  {{\"tool\": NAME, \"args\": {{...}}}}. One action per reply.\n\
-                 {tools_block}Goal: {task}"
+                 {tools_block}Goal: {task}{}",
+                limits.system_context
             ),
         },
         Message { role: Role::User, content: goal.to_string() },
@@ -460,10 +466,13 @@ pub fn run(
             }
             match verify() {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
-                Outcome::NotDone(why) if why != NO_REPAIR && !why.starts_with(CHECK_DENIED) => {
+                Outcome::NotDone(why) if why != NO_REPAIR && why != STOP_REFUSED && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
                     if why.contains('\n') && let Some(line) = report.trace.last_mut() {
                         line["detail"] = why.as_str().into();
+                    }
+                    if why.starts_with(HOOK_BLOCKED) {
+                        (repeats, last_request) = (0, Default::default());
                     }
                     if repeats >= MAX_REPEATS {
                         report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
