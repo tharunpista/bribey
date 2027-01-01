@@ -280,6 +280,9 @@ fn converse_within(
                 if context::total(&msgs) <= limit {
                     break;
                 }
+                if context::needed_for_repair(&msgs[i].content) {
+                    continue;
+                }
                 dropped |= msgs[i].content != DROPPED;
                 msgs[i].content = DROPPED.into();
             }
