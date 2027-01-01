@@ -364,6 +364,13 @@ fn read_folders(program: &Path, command: &Command) -> Vec<PathBuf> {
     folders.retain(|f| f.is_dir() && !system.as_ref().is_some_and(|s| f.to_string_lossy().to_lowercase().starts_with(s.as_str())));
     folders.sort();
     folders.dedup();
+    // Windows PowerShell's own module folder: the sandboxed powershell cannot load Write-Output without it (read only).
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let ps_modules = PathBuf::from(root).join("System32").join("WindowsPowerShell");
+        if ps_modules.is_dir() {
+            folders.push(ps_modules);
+        }
+    }
     folders
 }
 
