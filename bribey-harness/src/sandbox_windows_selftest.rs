@@ -38,7 +38,8 @@ struct Ran {
 fn run_confined(argv: &[&str], scratch: &Path) -> io::Result<Ran> {
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]).env_clear();
-    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT"] {
+    // PSModulePath: Windows PowerShell finds its built-in cmdlets through it; without it Write-Output is unknown.
+    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT", "PSModulePath"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
         }
