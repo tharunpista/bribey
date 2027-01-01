@@ -70,6 +70,8 @@ pub struct TaskReport {
     pub subagents: Vec<SubReport>,
     /// Hooks that failed or were not run, for the user.
     pub hook_errors: Vec<String>,
+    /// Bug goals only: the first check ran on the unedited files and failed.
+    pub reproduced: Option<bool>,
 }
 
 /// Write `candidate/` and `change.patch` into a new run folder. An earlier run's folder is never reused.
@@ -118,6 +120,14 @@ fn unix_secs() -> u64 {
 }
 
 pub const NOTES_CAP: usize = 25 * 1024;
+
+/// Whole words, so `prefix` and `debug` do not count.
+fn reports_a_bug(goal: &str) -> bool {
+    goal.split(|c: char| !c.is_alphanumeric()).any(|w| ["fix", "bug", "fails", "broken", "error"].iter().any(|b| w.eq_ignore_ascii_case(b)))
+}
+
+const REPRODUCE: &str = "\n\nThis goal reports a bug: call run_check before editing anything, to see the failure. If it already passes, \
+do not edit to guess: call finish with a message saying what you verified.";
 
 /// BRIBEY.md (else AGENTS.md) from `start` and each parent up to `home`, root first, under a heading; empty
 /// when there is none. Symlinks and other non-regular files are skipped. The file text is at most `cap` bytes.
@@ -184,14 +194,15 @@ pub fn run_task_with(
     run_task_limited(spec, model, available_skills, approver, subagents, None, ask)
 }
 
-/// `run_task_with`, offering only the tools named in `only` (`None`: all of them).
+/// `run_task_with`, offering only the tools in `only` (`None`: all of them). It comes with the user's own request,
+/// because the goal built around it (roles, skills, an earlier failure) may hold bug words the user never wrote.
 pub(crate) fn run_task_limited(
     spec: &TaskSpec,
     model: &mut dyn Model,
     available_skills: &[Skill],
     approver: &mut dyn Approver,
     subagents: Option<Subagents>,
-    only: Option<&[String]>,
+    only: Option<(&[String], &str)>,
     ask: Option<Ask>,
 ) -> Result<TaskReport, String> {
     let started = Instant::now();
@@ -231,6 +242,7 @@ pub(crate) fn run_task_limited(
         tests_required: false,
         subagents: vec![],
         hook_errors: vec![],
+        reproduced: None,
     };
 
     if spec.contract.checks.is_empty() {
@@ -238,6 +250,7 @@ pub(crate) fn run_task_limited(
         return Ok(empty_report(Outcome::Blocked("no checks configured".into()), 0));
     }
 
+    let lint = crate::lint::load(home_dir.as_deref());
     // From the originals, like the rules: nothing the run writes can add a plugin.
     let plugins = crate::plugins::load(&spec.source, home_dir.as_deref());
     let hooks = hooks::load(&spec.source, home_dir.as_deref())?;
@@ -264,6 +277,10 @@ pub(crate) fn run_task_limited(
         goal.push_str(&format!("\n\nSkill {} (v{}): {}\n{}", s.name, s.version, s.description, s.guidance));
     }
     log("skills", json!({"used": skills_used}));
+    let bug = reports_a_bug(only.map_or(&spec.goal, |(_, request)| request));
+    if bug && only.is_none_or(|(o, _)| o.iter().any(|n| n == "run_check")) {
+        goal.push_str(REPRODUCE);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     // A quarter of a known window (bytes / 3 = tokens), so the notes cannot crowd out the task.
     let notes_cap = spec.limits.context_tokens.map_or(NOTES_CAP, |w| NOTES_CAP.min(w * 3 / 4));
@@ -296,6 +313,8 @@ pub(crate) fn run_task_limited(
         read_only: false,
         check_timeout: spec.check_timeout,
         max_search_hits: 30,
+        lint,
+        first_check: bug.then(Default::default),
     }));
     let mut tools = permission::gate(default_tools(env.clone()), &env, policy.clone());
     let added = crate::plugins::for_run(&plugins, &env, &policy);
@@ -305,7 +324,7 @@ pub(crate) fn run_task_limited(
         tools.retain(|t| t.name() != "ask_user");
         tools.extend(permission::gate(vec![Box::new(AskUserTool(ask))], &env, policy.clone()));
     }
-    if let Some(only) = only {
+    if let Some((only, _)) = only {
         tools.retain(|t| only.iter().any(|n| n == t.name()));
     }
     let untrusted = hooks.untrusted.clone();
@@ -350,7 +369,7 @@ pub(crate) fn run_task_limited(
     let cancel = spec.limits.cancel.clone().unwrap_or_default();
     // The copy as the last failed check left it with that failure's first line, and the `finish` calls since an edit.
     let (mut failed, mut strikes): (Option<(Snapshot, String)>, u32) = (None, 0);
-    let mut verifier = || {
+    let mut verifier = |args: &Value| {
         // `finish` runs the checks too. Blocked ends the run: the model cannot repair a refusal.
         if let Err(why) = policy.permit_checks(&verified.checks) {
             return Outcome::Blocked(why);
@@ -374,11 +393,31 @@ pub(crate) fn run_task_limited(
             }
         }
         let t = Instant::now();
+        // The model has already been shown a check result, by run_check or a refused finish.
+        let checked_before = env.borrow().first_check.as_ref().is_some_and(|c| c.get().is_some());
+        let seen = env.borrow().before_first_check();
+        // Only a bug run needs to know whether anything was edited before these checks.
+        let unedited = bug && workspace::snapshot(&scratch).is_ok_and(|now| now == before);
         let results = verify::run_checks(&verified, &scratch, timeout, &cancel);
+        env.borrow().first_checked(seen, &results);
         let after = workspace::snapshot(&scratch).unwrap_or_default();
         let changes = changes::manifest(&before, &after);
         let mut outcome = verify::decide(&verified, &changes, &results);
         failed = None;
+        let passing = unedited
+            && results.iter().all(|r| r.code == Some(0) && !r.zero_tests)
+            && env.borrow().first_check.as_ref().and_then(|c| c.get()).is_some_and(|(failed, seen)| !failed && *seen == before);
+        if passing && matches!(outcome, Outcome::NotDone(_) | Outcome::AlreadySatisfied) {
+            let explained = args["message"].as_str().is_some_and(|m| !m.trim().is_empty());
+            outcome = if checked_before && explained {
+                Outcome::AlreadySatisfied
+            } else {
+                Outcome::NotDone(format!(
+                    "{}: the check already passes; state what was verified or finish with status done and a message",
+                    kernel::NOT_REPRODUCED
+                ))
+            };
+        }
         // The env contract also hides what read rules keep from the model.
         if let Outcome::NotDone(why) = &mut outcome {
             if let Some(path) = why.starts_with("check ").then(|| verify::denied_path(&scratch, &env.borrow().contract, &results)).flatten() {
@@ -411,6 +450,7 @@ pub(crate) fn run_task_limited(
         log("hook_error", json!({"error": e}));
     }
     let sub_reports = sub_reports.take();
+    let reproduced = bug.then(|| env.borrow().first_check.as_ref().and_then(|c| c.get()).is_some_and(|(failed, seen)| *failed && *seen == before));
     for s in &sub_reports {
         let sum = |f: fn(&bribey_core::Reply) -> Option<u64>| s.replies.iter().filter_map(f).sum::<u64>();
         log("subagent", json!({
@@ -593,6 +633,7 @@ pub(crate) fn run_task_limited(
         "patch": patch_path.as_ref().map(|p| p.display().to_string()),
         "candidate": candidate_path.as_ref().map(|p| p.display().to_string()),
         "run_id": spec.run_id,
+        "reproduced": reproduced,
         "started_at": started_at,
         "finished_at": unix_secs(),
         "identity": spec.identity,
@@ -620,6 +661,7 @@ pub(crate) fn run_task_limited(
         tests_required,
         subagents: sub_reports,
         hook_errors,
+        reproduced,
     })
 }
 
@@ -996,4 +1038,82 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a/x.txt")).unwrap(), "1 2");
         fs::remove_dir_all(&root).unwrap();
     }
+    /// Plays its script, then repeats the last action; keeps the last request.
+    struct Script(Vec<&'static str>, Vec<String>);
+
+    impl Model for Script {
+        fn complete(&mut self, messages: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.1 = messages.iter().map(|m| m.content.clone()).collect();
+            let text = if self.0.len() > 1 { self.0.remove(0) } else { self.0[0] };
+            Ok(Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    const FINISH: &str = r#"{"tool":"finish","args":{}}"#;
+    const EXPLAINED: &str = r#"{"tool":"finish","args":{"message":"ran the check: it passes"}}"#;
+
+    fn reproduce(name: &str, goal: &str, check: &[&str], script: Vec<&'static str>) -> (TaskReport, Vec<String>) {
+        let root = tree(name);
+        fs::write(root.join("a/x.txt"), "old").unwrap();
+        let mut spec = plain_spec(&root);
+        spec.goal = goal.into();
+        spec.limits.max_steps = 6;
+        spec.contract.checks = vec![check.iter().map(|s| s.to_string()).collect()];
+        spec.contract.require_change = true;
+        let mut model = Script(script, vec![]);
+        let report = run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        (report, model.1)
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses sh/true")]
+    fn a_bug_goal_whose_check_already_passes_is_refused_until_the_model_says_what_it_verified() {
+        let (report, seen) = reproduce("passing", "Fix the crash", &["true"], vec![FINISH, EXPLAINED]);
+        assert!(seen[1].contains("call run_check before editing"), "{}", seen[1]);
+        let refusal = seen.iter().find(|m| m.contains("REPRODUCE_FIRST_NOT_FAILING")).unwrap();
+        assert!(refusal.contains("the check already passes; state what was verified or finish with status done and a message"), "{refusal}");
+        assert!(!refusal.contains("Fix it"), "{refusal}");
+        assert_eq!((report.outcome, report.reproduced, report.kernel.steps), (Outcome::AlreadySatisfied, Some(false), 2));
+        assert_eq!(report.kernel.message.as_deref(), Some("ran the check: it passes"));
+        // Without a message it stays refused.
+        let (report, _) = reproduce("silent", "the build is broken", &["true"], vec![FINISH]);
+        assert!(!report.outcome.is_success(), "{:?}", report.outcome);
+        // Having run the check itself, the model may explain at once.
+        let (report, _) = reproduce("told", "it fails", &["true"], vec![r#"{"tool":"run_check","args":{}}"#, EXPLAINED]);
+        assert_eq!((report.outcome, report.kernel.steps), (Outcome::AlreadySatisfied, 2));
+        // Without a message it is refused.
+        let (report, _) = reproduce("ran", "it fails", &["true"], vec![r#"{"tool":"run_check","args":{}}"#, FINISH, EXPLAINED]);
+        assert_eq!((report.outcome, report.reproduced, report.kernel.steps), (Outcome::AlreadySatisfied, Some(false), 3));
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses sh/true")]
+    fn a_blocked_finish_ends_a_bug_run_that_reproduced_nothing() {
+        const BLOCKED: &str = r#"{"tool":"finish","args":{"status":"blocked","message":"cannot see the failure"}}"#;
+        let (report, _) = reproduce("blocked", "fix this bug", &["true"], vec![BLOCKED]);
+        assert!(matches!(&report.outcome, Outcome::NotDone(w) if w.contains("cannot see the failure")), "{:?}", report.outcome);
+        assert_eq!((report.reproduced, report.kernel.steps), (Some(false), 1));
+        // Also right after the refusal.
+        let (report, _) = reproduce("refused-blocked", "fix this bug", &["true"], vec![FINISH, BLOCKED]);
+        assert!(matches!(&report.outcome, Outcome::NotDone(w) if w.contains("cannot see the failure")), "{:?}", report.outcome);
+        assert_eq!((report.reproduced, report.kernel.steps), (Some(false), 2));
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses grep")]
+    fn a_reproduced_bug_is_recorded_and_other_goals_are_left_alone() {
+        const RUN: &str = r#"{"tool":"run_check","args":{}}"#;
+        const EDIT: &str = r#"{"tool":"edit","args":{"path":"x.txt","old":"old","new":"new"}}"#;
+        let (report, _) = reproduce("red", "fix this bug", &["grep", "-q", "new", "x.txt"], vec![RUN, EDIT, FINISH]);
+        assert_eq!((report.outcome, report.reproduced), (Outcome::Done, Some(true)));
+        // Edited first: a later green check reproduces nothing, and the change is still judged as usual.
+        let (report, _) = reproduce("late", "fix this bug", &["true"], vec![EDIT, FINISH]);
+        assert_eq!((report.outcome, report.reproduced), (Outcome::Done, Some(false)));
+        // `prefix` and `debug` are not bug words.
+        let (report, seen) = reproduce("plain", "add a prefix to the debug output", &["true"], vec![EDIT, FINISH]);
+        assert_eq!((report.outcome, report.reproduced), (Outcome::Done, None));
+        assert!(!seen[1].contains("run_check before editing"), "{}", seen[1]);
+    }
+
 }

@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::permission::{Action, Mode, Policy, Rules};
 use crate::plugins::{PluginTool, Plugins};
-use crate::verify::{checks_pass, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
-use crate::workspace::{external, safe_rel};
+use crate::verify::{checks_pass, failed_tests, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
+use crate::workspace::{external, safe_rel, Snapshot};
 
 pub struct Env {
     pub root: PathBuf,
@@ -31,9 +31,30 @@ pub struct Env {
     pub cancel: std::sync::Arc<AtomicBool>,
     /// The model can be sent images.
     pub vision: bool,
+    /// The linters run on a file after a tool writes it.
+    pub lint: crate::lint::Config,
+    /// Set for a run whose goal reports a bug: the first check's `failed` and the files as it saw them.
+    pub first_check: Option<std::cell::OnceCell<(bool, Snapshot)>>,
 }
 
 pub type Shared = Rc<RefCell<Env>>;
+
+impl Env {
+    /// The files the first check of a bug run is about to see; None when not tracked or already recorded.
+    pub(crate) fn before_first_check(&self) -> Option<Snapshot> {
+        self.first_check.as_ref().filter(|c| c.get().is_none())?;
+        crate::workspace::snapshot(&self.root).ok()
+    }
+
+    /// Records whether that check failed. A refused or cancelled check is not a run.
+    pub(crate) fn first_checked(&self, seen: Option<Snapshot>, results: &[CheckResult]) {
+        let failed = results.iter().any(|r| r.timed_out || r.code.is_some_and(|c| c != 0));
+        let ran = failed || (!results.is_empty() && results.iter().all(|r| r.code == Some(0)));
+        if let (Some(cell), Some(seen), true) = (&self.first_check, seen, ran) {
+            let _ = cell.set((failed, seen));
+        }
+    }
+}
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing string argument '{key}'"))
@@ -556,8 +577,9 @@ impl Tool for EditTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let edit = (arg(args, "old")?, arg(args, "new")?);
-        let rel = replace_in_file(&self.0.borrow(), arg(args, "path")?, &[edit])?;
-        Ok(format!("edited {rel}"))
+        let env = self.0.borrow();
+        let rel = replace_in_file(&env, arg(args, "path")?, &[edit])?;
+        Ok(format!("edited {rel}{}", crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -568,8 +590,9 @@ impl Tool for MultiEditTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let edits = edit_list(args)?;
-        let rel = replace_in_file(&self.0.borrow(), arg(args, "path")?, &edits)?;
-        Ok(format!("edited {rel}: {} replacements", edits.len()))
+        let env = self.0.borrow();
+        let rel = replace_in_file(&env, arg(args, "path")?, &edits)?;
+        Ok(format!("edited {rel}: {} replacements{}", edits.len(), crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -595,7 +618,7 @@ impl Tool for WriteTool {
                 return Err(format!("{rel} is hard-linked; refusing to write it"));
             }
             fs::write(target, content).map_err(|e| format!("{rel}: {e}"))?;
-            return Ok(format!("overwrote {rel}"));
+            return Ok(format!("overwrote {rel}{}", crate::lint::after_write(&env, &rel)));
         }
         if !env.contract.allow_new_files {
             return Err(format!("creating {rel} is not allowed for this task (add --allow-new-files)"));
@@ -611,7 +634,7 @@ impl Tool for WriteTool {
             let _ = fs::remove_file(&target);
             return Err(format!("{rel}: {e}"));
         }
-        Ok(format!("created {rel}"))
+        Ok(format!("created {rel}{}", crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -795,10 +818,12 @@ impl Tool for RunCheckTool {
         if env.contract.checks.is_empty() {
             return Err("no checks configured for this task".into());
         }
+        let seen = env.before_first_check();
         let results = run_checks(&env.contract, &env.root, env.check_timeout, &env.cancel);
         if env.cancel.load(Ordering::SeqCst) {
             return Err("check cancelled".into());
         }
+        env.first_checked(seen, &results);
         let mut out = String::new();
         // The command is never shown; the output is redacted so protected test content cannot leak through it.
         for (i, r) in results.iter().enumerate() {
@@ -809,8 +834,13 @@ impl Tool for RunCheckTool {
             } else {
                 format!("FAIL (exit {:?})", r.code)
             };
+            let output = redact(&env.root, &env.contract, &r.output);
+            let mut tests = if r.code == Some(0) { String::new() } else { failed_tests(&output) };
+            if !tests.is_empty() {
+                tests.push('\n');
+            }
             let tail = redact(&env.root, &env.contract, &clip_tail(&r.output, 1500));
-            out.push_str(&format!("check {}: {verdict}\n{tail}\n", i + 1));
+            out.push_str(&format!("check {}: {verdict}\n{tests}{tail}\n", i + 1));
         }
         if let Some(path) = crate::verify::denied_path(&env.root, &env.contract, &results) {
             out.push_str(&format!("{}\n", crate::verify::environment_denied(&path)));
@@ -1236,7 +1266,7 @@ impl ChatTools {
         }
         let policy = Policy { mode, rules: Rules::load(home, &root)?, log: home.map(|h| h.join("audit.log")) };
         let contract = Contract { allow_new_files: true, ..Default::default() };
-        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), vision: false };
+        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: crate::lint::load(home), first_check: None, vision: false };
         let outputs = home.map(|h| h.join("outputs"));
         let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
@@ -1471,6 +1501,13 @@ impl ChatTools {
             verdict.push_str(&format!("\ntests changed in this session: {changed} files (the check used the original tests)"));
         }
         let output = redact(&root, &contract, &output);
+        if !checks_pass(&contract, &results) {
+            let tests = failed_tests(&output);
+            if !tests.is_empty() {
+                verdict.push('\n');
+                verdict.push_str(&tests);
+            }
+        }
         let lines: Vec<&str> = output.lines().collect();
         let tail = lines[lines.len().saturating_sub(CHECK_LINES)..].join("\n");
         let room = self.max_result.saturating_sub(verdict.len() + 40);
@@ -1582,7 +1619,7 @@ impl ChatTools {
         if path.parent() != Some(dir.as_path()) || !ours {
             return None;
         }
-        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default(), vision: self.env.borrow().vision };
+        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default(), lint: Ok(Default::default()), first_check: None, vision: self.env.borrow().vision };
         Some((env, name.to_string()))
     }
 
@@ -1839,7 +1876,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
         let contract = Contract { allowed: vec!["a.txt".into()], ..Default::default() };
-        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), vision: false };
+        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: Ok(Default::default()), first_check: None, vision: false };
         replace_in_file(&env, "a.txt", &[("one\ntwo", "1\n2\n2b")]).unwrap();
         let after = std::fs::read_to_string(root.join("a.txt")).unwrap();
         assert_eq!(after, "1\r\n2\r\n2b\r\nthree\r\n");
@@ -1870,6 +1907,8 @@ mod tests {
             read_only,
             check_timeout: Duration::from_secs(5),
             max_search_hits: 2,
+            lint: Ok(Default::default()),
+            first_check: None,
         }))
     }
 
@@ -2260,6 +2299,8 @@ mod tests {
             read_only: false,
             check_timeout: Duration::from_secs(5),
             max_search_hits: 2,
+            lint: Ok(Default::default()),
+            first_check: None,
         }));
         let out = RunCheckTool(env).run(&json!({})).unwrap();
         assert!(out.starts_with("check 1: FAIL"), "{out}");

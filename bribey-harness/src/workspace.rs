@@ -366,6 +366,8 @@ mod tests {
             read_only: true,
             check_timeout: std::time::Duration::from_secs(10),
             max_search_hits: 30,
+            lint: Ok(Default::default()),
+            first_check: None,
         }));
         let status = crate::tools::GitStatusTool(env).run(&serde_json::json!({})).unwrap();
         assert_eq!(status, "AM src/a.txt");

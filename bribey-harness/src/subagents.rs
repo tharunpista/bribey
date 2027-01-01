@@ -176,6 +176,8 @@ fn run_one(model: &mut dyn Model, scope: &Scope, prompt: &str, cap: u32) -> Done
         check_timeout: scope.check_timeout,
         max_search_hits: 30,
         cancel: scope.cancel.clone(),
+        lint: Ok(Default::default()),
+        first_check: None,
     }));
     let policy = Rc::new(Policy { mode: Mode::Plan, rules: scope.rules.clone(), log: scope.log.clone() });
     // The same gated tools as the lead, minus everything that is not a read: the rest does not exist here.

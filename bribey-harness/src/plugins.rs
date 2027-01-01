@@ -462,6 +462,8 @@ mod tests {
                 check_timeout: Duration::from_secs(5),
                 max_search_hits: 5,
                 cancel: Default::default(),
+                lint: Ok(Default::default()),
+                first_check: None,
             }));
             let policy = Rc::new(Policy { mode: Mode::Ask, rules: Rules::default(), log: Some(home.join("audit.log")) });
             let run = for_run(&load(&ws, Some(&home)), &env, &policy).iter().any(|t| t.name() == "t1");
@@ -599,6 +601,8 @@ mod tests {
             check_timeout: Duration::from_secs(5),
             max_search_hits: 5,
             cancel: Default::default(),
+            lint: Ok(Default::default()),
+            first_check: None,
         }));
         let policy = Rc::new(Policy { mode: Mode::Ask, rules: Rules::default(), log: Some(home.join("audit.log")) });
         let mut tools = for_run(&load(&ws, Some(&home)), &env, &policy);

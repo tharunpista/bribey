@@ -549,6 +549,8 @@ mod tests {
         let env = Rc::new(RefCell::new(Env {
             vision: false,
             cancel: Default::default(),
+            lint: Ok(Default::default()),
+            first_check: None,
             root: d.join("ws"),
             contract: Contract {
                 checks: vec![vec!["env".into(), "K=v".into(), "touch".into(), "ran".into()]],

@@ -188,6 +188,9 @@ pub const HOOK_BLOCKED: &str = "HOOK_BLOCKED: ";
 /// A verifier returns this to end the run.
 pub const STOP_REFUSED: &str = "stop hook refused 3 times";
 
+/// Heads a `NotDone` from a verifier that refuses `finish` although nothing failed, so there is nothing to fix.
+pub const NOT_REPRODUCED: &str = "REPRODUCE_FIRST_NOT_FAILING";
+
 /// This many identical requests in a row end the run.
 const MAX_REPEATS: u32 = 3;
 
@@ -265,7 +268,8 @@ pub fn run(
     model: &mut dyn Model,
     tools: &mut [Box<dyn Tool>],
     limits: Limits,
-    verify: &mut dyn FnMut() -> Outcome,
+    // Given the `finish` arguments.
+    verify: &mut dyn FnMut(&Value) -> Outcome,
 ) -> Report {
     let started = Instant::now();
     let mut report = Report::default();
@@ -464,7 +468,7 @@ pub fn run(
                     continue;
                 }
             }
-            match verify() {
+            match verify(&args) {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
                 Outcome::NotDone(why) if why != NO_REPAIR && why != STOP_REFUSED && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
@@ -478,7 +482,10 @@ pub fn run(
                         report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
                         break;
                     }
-                    let observation = format!("Verification failed: {why}\nFix it, then call finish again.");
+                    let observation = match why.starts_with(NOT_REPRODUCED) {
+                        true => why,
+                        false => format!("Verification failed: {why}\nFix it, then call finish again."),
+                    };
                     observation_at.push(messages.len());
                     messages.push(Message { role: Role::User, content: observation });
                     continue;
@@ -559,7 +566,7 @@ mod tests {
     fn go(script: Vec<Result<Reply, ModelError>>, limits: Limits, verdict: Outcome) -> Report {
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = move || verdict.clone();
+        let mut v = move |_: &Value| verdict.clone();
         run("goal", &mut model, &mut tools, limits, &mut v)
     }
 
@@ -592,7 +599,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut model = Recording { seen: seen.clone(), script };
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Big(big.clone()))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let report = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(report.outcome, Some(Outcome::Done));
         // The last call sees 5 results. The 3 oldest are cut to the limit, the 2 newest are whole.
@@ -766,7 +773,7 @@ mod tests {
         let mut calls = 0;
         let mut model = Scripted(vec![reply(r#"{"tool":"finish","args":{}}"#)]);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = || {
+        let mut v = |_: &Value| {
             calls += 1;
             Outcome::Done
         };
@@ -779,7 +786,7 @@ mod tests {
     fn failed_verification_is_fed_back_and_the_model_repairs_the_work() {
         let fails = std::rc::Rc::new(std::cell::Cell::new(1));
         let f = fails.clone();
-        let mut v = move || {
+        let mut v = move |_: &Value| {
             if f.get() > 0 {
                 f.set(f.get() - 1);
                 Outcome::NotDone("check failed: cargo test".into())
@@ -807,7 +814,7 @@ mod tests {
     #[test]
     fn repair_loop_ends_as_not_done_when_steps_run_out() {
         let limits = Limits { max_steps: 2, ..Limits::default() };
-        let mut v = || Outcome::NotDone("still red".into());
+        let mut v = |_: &Value| Outcome::NotDone("still red".into());
         let script = vec![reply(r#"{"tool":"finish","args":{}}"#), reply(r#"{"tool":"finish","args":{}}"#)];
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
@@ -828,7 +835,7 @@ mod tests {
         let mut calls = 0;
         let mut model = Scripted(vec![bad, reply(r#"{"tool":"finish","args":{}}"#)]);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = || {
+        let mut v = |_: &Value| {
             calls += 1;
             Outcome::Done
         };
@@ -853,7 +860,7 @@ mod tests {
         let script = vec![reply(r#"{"tool":"work","args":{}}"#), reply(r#"{"tool":"finish","args":{}}"#)];
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(SetFlag(flag))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let r = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
         assert_eq!(r.model_calls, 1);
@@ -882,7 +889,7 @@ mod tests {
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
         let mut model = Flagging(flag);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Counted(runs.clone()))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let r = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
         assert_eq!(runs.get(), 0, "tool must not run after cancel");
@@ -899,7 +906,7 @@ mod tests {
             }
         }
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
-        let r = run("goal", &mut Aborted(flag), &mut [], limits, &mut || Outcome::Done);
+        let r = run("goal", &mut Aborted(flag), &mut [], limits, &mut |_: &Value| Outcome::Done);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
     }
 
@@ -908,7 +915,7 @@ mod tests {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
         let mut model = Scripted(vec![reply(r#"{"tool":"finish","args":{}}"#)]);
-        let mut verify = || {
+        let mut verify = |_: &Value| {
             flag.store(true, Ordering::SeqCst);
             Outcome::Done
         };

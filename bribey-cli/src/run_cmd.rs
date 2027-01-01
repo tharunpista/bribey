@@ -390,6 +390,7 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
         "outcome": report.outcome.label(),
         "answer": k.message,
         "fresh_check": fresh_check,
+        "reproduced": report.reproduced,
         "applied": !report.applied.is_empty(),
         "patch": report.patch_path.as_ref().map(|p| p.display().to_string()),
         "reason": match &report.outcome {
