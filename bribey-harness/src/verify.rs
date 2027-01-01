@@ -385,11 +385,15 @@ pub(crate) fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
         .collect();
     env.push(("HOME".into(), root.as_os_str().to_os_string()));
     env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
-    // Windows programs fail to start without these.
+    // Windows programs fail to start without these. USERPROFILE is deliberately not passed: it would expose the real
+    // profile (ssh keys, package-manager tokens) to repository code. RUSTUP_HOME and CARGO_HOME are passed explicitly.
     #[cfg(windows)]
     {
-        env.extend(["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP"].iter().filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))));
-        env.push(("USERPROFILE".into(), root.as_os_str().to_os_string()));
+        env.extend(
+            ["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP", "COMSPEC", "RUSTUP_HOME"]
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
+        );
     }
     env
 }
@@ -408,6 +412,12 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
     if argv.is_empty() {
         return fail("empty check".into());
     }
+    // Windows: resolve the program through PATHEXT (npm -> npm.cmd) and apply its python3/sh fallbacks. Unix: unchanged.
+    let resolved = match bribey_providers::program::check_argv(argv) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let argv = &resolved[..];
     // The single place a check is spawned, so the refusal lives here.
     if let Err(e) = check_gate() {
         return fail(e);

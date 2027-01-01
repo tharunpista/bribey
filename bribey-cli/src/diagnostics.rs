@@ -9,10 +9,13 @@ use bribey_harness::skills;
 use bribey_providers::default_profiles;
 use serde_json::{json, Value};
 
-fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)).is_file()))
-        .unwrap_or(false)
+/// The file `bin` runs as. Windows also finds `.cmd` shims (npm's `codex.cmd`) and, for `python3`, `python`, as checks do.
+fn resolve_bin(bin: &str) -> Option<PathBuf> {
+    let found = bribey_providers::program::resolve(bin);
+    if found.is_some() || !cfg!(windows) || bin != "python3" {
+        return found;
+    }
+    bribey_providers::program::resolve("python")
 }
 
 fn line(status: &str, what: &str, detail: &str) {
@@ -34,8 +37,9 @@ pub fn doctor() -> Result<(), String> {
         None => {}
     }
     for bin in ["python3", "git", "claude", "codex"] {
-        if on_path(bin) {
-            line("OK", bin, "on PATH");
+        if let Some(path) = resolve_bin(bin) {
+            let shown = if cfg!(windows) { format!(" ({})", path.display()) } else { String::new() };
+            line("OK", bin, &format!("on PATH{shown}"));
         } else {
             line("WARN", bin, "not on PATH (only needed for checks or the subscription providers)");
         }
@@ -69,7 +73,9 @@ pub fn doctor() -> Result<(), String> {
     }
     plugins();
     let ledger = PathBuf::from("runs/ledger.jsonl");
-    match std::fs::OpenOptions::new().create(true).append(true).open(&ledger) {
+    // runs/ is created on first use; a fresh folder must not fail the check for lacking it.
+    let opened = std::fs::create_dir_all("runs").and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&ledger));
+    match opened {
         Ok(_) => line("OK", "ledger", &format!("writable: {}", ledger.display())),
         Err(e) => {
             failures += 1;

@@ -18,6 +18,8 @@ pub mod catalog;
 pub mod direct;
 pub mod keys;
 pub mod probe;
+pub mod secret_scan;
+pub mod program;
 pub mod route;
 pub use route::auto_lead;
 use serde_json::{json, Value};
@@ -189,15 +191,19 @@ pub fn scrub_env(cmd: &mut Command) {
     }
 }
 
+/// A credential command that runs longer than this is killed and reported as failed.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub fn token_from_cmd(argv: &[String]) -> Result<String, String> {
     let (bin, args) = argv.split_first().ok_or("empty token command")?;
-    let bin_path = catalog::expand_home(bin);
-    let bin = bin_path.display().to_string();
-    let out = Command::new(&bin_path).args(args).stdin(Stdio::null()).output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || token.is_empty() {
-        return Err(format!("`{}` gave no token (run its sign-in first)", argv.join(" ")));
+    let bin = catalog::expand_home(bin).display().to_string();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_bounded(&bin, &args, "", TOKEN_TIMEOUT, None).map_err(|f| f.msg)?;
+    let token = out.stdout.trim().to_string();
+    if !out.ok || token.is_empty() {
+        let detail = out.stderr.trim();
+        let detail = if detail.is_empty() { String::new() } else { format!(": {}", detail.chars().take(200).collect::<String>()) };
+        return Err(format!("`{}` gave no token (run its sign-in first){detail}", argv.join(" ")));
     }
     Ok(token)
 }
@@ -427,7 +433,7 @@ fn run_bounded_argv(argv: &[String], timeout: Duration) -> Result<bool, String> 
     let (bin, args) = argv.split_first().ok_or("empty status command")?;
     let bin_path = catalog::expand_home(bin);
     let bin = bin_path.display().to_string();
-    let mut command = Command::new(&bin_path);
+    let mut command = Command::new(program::spawn_name(&bin));
     scrub_env(&mut command);
     let mut child = command
         .args(args)
@@ -451,9 +457,7 @@ fn run_bounded_argv(argv: &[String], timeout: Duration) -> Result<bool, String> 
 }
 
 fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
+    program::resolve(bin).is_some()
 }
 
 pub fn default_profiles() -> Vec<Profile> {
@@ -661,7 +665,7 @@ fn run_bounded(program: &str, args: &[&str], input: &str, timeout: Duration, can
     if is_set(cancel) {
         return Err(cancelled());
     }
-    let mut command = Command::new(program);
+    let mut command = Command::new(program::spawn_name(program));
     scrub_env(&mut command);
     // Only a cancellable call gets its own group: a separate group no longer receives the terminal's Ctrl-C.
     let group = cancel.is_some();
@@ -824,7 +828,9 @@ impl ProviderModel {
         }
         let result = match req.send_json(body.clone()) {
             Ok(resp) => resp.into_json::<Value>().map_err(|e| {
-                let kind = if e.kind() == std::io::ErrorKind::TimedOut { ErrorKind::Timeout } else { ErrorKind::Other };
+                // Windows reports a stalled body with a kind other than TimedOut, so the text is checked for a timeout too.
+                let timed_out = e.kind() == std::io::ErrorKind::TimedOut || classify_transport(&e.to_string()) == ErrorKind::Timeout;
+                let kind = if timed_out { ErrorKind::Timeout } else { ErrorKind::Other };
                 Failure::new(kind, format!("bad or unfinished JSON from {url}: {e}"))
             }),
             Err(ureq::Error::Status(code, resp)) => {
@@ -843,6 +849,13 @@ impl ProviderModel {
 
     /// HTTP POST with bounded exponential backoff for retryable failures only.
     fn http_post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> Result<Value, Failure> {
+        // Checked once, before any attempt: a refused body is never sent, not even on retry.
+        if let Some(kind) = secret_scan::scan(&body.to_string(), &secret_scan::loaded_secrets()) {
+            return Err(Failure::new(
+                ErrorKind::Other,
+                format!("refusing to send: the request contains {kind}; remove it from the prompt and try again"),
+            ));
+        }
         let mut attempt = 1;
         loop {
             match self.http_post_once(url, body, headers) {
@@ -1156,6 +1169,11 @@ mod tests {
         assert_eq!(classify_transport("Connection Failed: Connection refused (os error 111)"), ErrorKind::Unavailable);
         assert_eq!(classify_transport("Connection Failed: connect timed out"), ErrorKind::Timeout);
         assert_eq!(classify_transport("Timeout: timed out reading response"), ErrorKind::Timeout);
+        // Windows socket timeout text, with no "timed out" in it.
+        assert_eq!(
+            classify_transport("A connection attempt failed because the connected party did not properly respond after a period of time. (os error 10060)"),
+            ErrorKind::Timeout
+        );
         assert_eq!(classify_transport("certificate verify failed"), ErrorKind::Other);
     }
 
