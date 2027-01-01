@@ -1,0 +1,927 @@
+//! One task, end to end: stage, run the kernel with the tools, verify in the staged copy, then re-verify on a
+//! fresh copy. Only a run that passes both can be applied, and the originals must not have moved.
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bribey_core::kernel::{self, NOTES_HEADING};
+use bribey_core::{Limits, Model, Outcome, Report};
+use serde_json::{json, Value};
+
+use crate::approval::Approver;
+use crate::changes::{self, Changes, Kind, Verified};
+use crate::ledger::Ledger;
+use crate::permission::{self, Action, Decision, Policy, Rules};
+use crate::skills::{self, Skill};
+use crate::subagents::{self, SubReport, Subagents, TaskTool};
+use crate::tools::{default_tools, Ask, AskUserTool, Env};
+use crate::verify::{self, CheckResult, Contract};
+use crate::workspace::{self, Snapshot};
+
+pub struct TaskSpec {
+    pub goal: String,
+    pub source: PathBuf,
+    pub contract: Contract,
+    pub apply: bool,
+    pub limits: Limits,
+    pub check_timeout: Duration,
+    pub scratch: PathBuf,
+    pub ledger: Option<PathBuf>,
+    /// Identifies this run in the ledger so attempts can be grouped (including failed ones).
+    pub run_id: String,
+    /// Deletions are refused unless this is set and a human approves each one.
+    pub allow_delete: bool,
+    /// When set, an accepted run also writes its unified diff here, whether or not it is applied.
+    /// With a ledger, every run with changes keeps its patch and files in `<ledger folder>/<run_id>/` anyway.
+    pub patch: Option<PathBuf>,
+    /// Route name, recorded on every ledger event so stats can total per provider.
+    pub provider: String,
+    /// The identity block of the route that answered (access, wire, model). Recorded on the finished event.
+    pub identity: Value,
+}
+
+pub struct TaskReport {
+    pub outcome: Outcome,
+    pub kernel: Report,
+    pub manifest: Changes,
+    pub applied: Vec<String>,
+    pub checks: Vec<CheckResult>,
+    pub skills_used: Vec<String>,
+    pub wall_ms: u128,
+    pub stage_ms: u128,
+    pub verify_ms: u128,
+    /// None when the fresh-copy check did not run (the run was not accepted by the kernel).
+    pub fresh_pass: Option<bool>,
+    pub patch_path: Option<PathBuf>,
+    /// Folder holding the changed files: under the ledger folder, or the staged copy if saving there failed.
+    pub candidate_path: Option<PathBuf>,
+    /// What passed the fresh-copy check; None when nothing may be applied.
+    pub verified: Option<Verified>,
+    /// The part of `manifest` that needs its own approval (see `verify::is_test_path`).
+    pub test_changes: Changes,
+    /// The original tests fail on this change: it passes only with its own test edits.
+    pub tests_required: bool,
+    /// What each subagent did and cost; empty unless the run offered them.
+    pub subagents: Vec<SubReport>,
+}
+
+/// Write `candidate/` and `change.patch` into a new run folder. An earlier run's folder is never reused.
+fn persist(spec: &TaskSpec, ledger: &Path, changes: &Changes, verified: Option<&Verified>) -> Result<PathBuf, String> {
+    let dir = ledger.parent().unwrap_or(Path::new("")).join(&spec.run_id);
+    let err = |e: std::io::Error| format!("saving result in {}: {e}", dir.display());
+    fs::create_dir(&dir).map_err(err)?;
+    // Files first: the patch needs the originals, which may have gone.
+    changes::keep(&spec.scratch, changes, &dir.join("candidate")).map_err(err)?;
+    let text = changes::patch(&spec.source, &spec.scratch, changes).map_err(err)?;
+    fs::write(dir.join("change.patch"), text).map_err(err)?;
+    if let Some(v) = verified {
+        fs::write(dir.join("verified.json"), v.to_json()).map_err(err)?;
+    }
+    Ok(dir)
+}
+
+/// `<run folder>/trace.jsonl`, private to the user on Unix.
+fn write_trace(dir: &Path, steps: &[Value], plugins: &[String]) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut text = String::new();
+    for step in steps {
+        let mut step = step.clone();
+        // A plugin's error is another program's output, which may quote files.
+        if plugins.iter().any(|p| step["action"] == p.as_str()) {
+            step["error"] = "".into();
+        }
+        text.push_str(&format!("{step}\n"));
+    }
+    std::io::Write::write_all(&mut options.open(dir.join("trace.jsonl"))?, text.as_bytes())
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub const NOTES_CAP: usize = 25 * 1024;
+
+/// BRIBEY.md (else AGENTS.md) from `start` and each parent up to `home`, root first, under a heading; empty
+/// when there is none. Symlinks and other non-regular files are skipped. The file text is at most `cap` bytes.
+pub fn project_notes(start: &Path, home: Option<&Path>, cap: usize) -> String {
+    const CLOSE: &str = "\n</notes>\n";
+    const CUT: &str = "\n[truncated]";
+    let start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    // Outside the home folder only `start` is read: /tmp/BRIBEY.md could be anyone's.
+    let home = home.and_then(|h| fs::canonicalize(h).ok()).filter(|h| start.starts_with(h));
+    let top = home.as_deref().unwrap_or(&start);
+    let mut found = Vec::new();
+    let mut left = cap;
+    // Nearest first, so the cap cuts the most general notes.
+    for dir in start.ancestors().take_while(|d| d.starts_with(top)) {
+        let regular = |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        let Some(path) = ["BRIBEY.md", "AGENTS.md"].iter().map(|n| dir.join(n)).find(regular) else { continue };
+        let mut bytes = Vec::new();
+        if fs::File::open(&path).and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes)).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let open = format!("<notes path=\"{}\">\n", path.display());
+        let room = left.saturating_sub(open.len() + CLOSE.len());
+        let body = if text.len() <= room {
+            text.into_owned()
+        } else if room > CUT.len() {
+            let mut end = room - CUT.len();
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{CUT}", &text[..end])
+        } else {
+            break;
+        };
+        left -= open.len() + body.len() + CLOSE.len();
+        found.push(format!("{open}{body}{CLOSE}"));
+    }
+    if found.is_empty() {
+        return String::new();
+    }
+    found.reverse();
+    format!("\n\n{NOTES_HEADING}:\n{}", found.concat())
+}
+
+pub fn run_task(
+    spec: &TaskSpec,
+    model: &mut dyn Model,
+    available_skills: &[Skill],
+    approver: &mut dyn Approver,
+) -> Result<TaskReport, String> {
+    run_task_with(spec, model, available_skills, approver, None, None)
+}
+
+/// `run_task`, where the lead model may also delegate research to read-only subagents, and `ask` (when the run has
+/// a user to reach) answers `ask_user`.
+pub fn run_task_with(
+    spec: &TaskSpec,
+    model: &mut dyn Model,
+    available_skills: &[Skill],
+    approver: &mut dyn Approver,
+    subagents: Option<Subagents>,
+    ask: Option<Ask>,
+) -> Result<TaskReport, String> {
+    run_task_limited(spec, model, available_skills, approver, subagents, None, ask)
+}
+
+/// `run_task_with`, offering only the tools named in `only` (`None`: all of them).
+pub(crate) fn run_task_limited(
+    spec: &TaskSpec,
+    model: &mut dyn Model,
+    available_skills: &[Skill],
+    approver: &mut dyn Approver,
+    subagents: Option<Subagents>,
+    only: Option<&[String]>,
+    ask: Option<Ask>,
+) -> Result<TaskReport, String> {
+    let started = Instant::now();
+    let started_at = unix_secs();
+    // Read from the originals, before anything runs: a bad rules file stops the run.
+    let (home_dir, mode) = (permission::home(), permission::mode());
+    let rules = Rules::load(home_dir.as_deref(), &spec.source)?;
+    // The rules folder is never shown to the model, and a change to it is never accepted.
+    let mut contract = spec.contract.clone();
+    contract.protected.push(".bribey".into());
+    let ledger = match &spec.ledger {
+        Some(p) => Some(Ledger::open(p).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let log = |event: &str, mut fields: Value| {
+        if let Some(l) = &ledger {
+            fields["run"] = json!(spec.run_id);
+            fields["provider"] = json!(spec.provider);
+            let _ = l.record(event, fields);
+        }
+    };
+    let empty_report = |outcome: Outcome, stage_ms: u128| TaskReport {
+        outcome,
+        kernel: Report::default(),
+        manifest: Changes::new(),
+        applied: vec![],
+        checks: vec![],
+        skills_used: vec![],
+        wall_ms: started.elapsed().as_millis(),
+        stage_ms,
+        verify_ms: 0,
+        fresh_pass: None,
+        patch_path: None,
+        candidate_path: None,
+        verified: None,
+        test_changes: Changes::new(),
+        tests_required: false,
+        subagents: vec![],
+    };
+
+    if spec.contract.checks.is_empty() {
+        log("blocked", json!({"reason": "no checks configured"}));
+        return Ok(empty_report(Outcome::Blocked("no checks configured".into()), 0));
+    }
+
+    // From the originals, like the rules: nothing the run writes can add a plugin.
+    let plugins = crate::plugins::load(&spec.source, home_dir.as_deref());
+
+    // Checks that may not run end the task here: nothing is copied and no model call is spent.
+    let policy = Rc::new(Policy { mode, rules, log: home_dir.map(|h| h.join("audit.log")) });
+    if let Err(why) = policy.permit_checks(&contract.checks) {
+        let why = if mode == permission::Mode::Plan { format!("{why} (plan mode)") } else { why };
+        log("blocked", json!({"reason": why}));
+        return Ok(empty_report(Outcome::Blocked(why), 0));
+    }
+
+    let stage_started = Instant::now();
+    let _ = fs::remove_dir_all(&spec.scratch);
+    fs::create_dir_all(&spec.scratch).map_err(|e| e.to_string())?;
+    let before: Snapshot = workspace::stage(&spec.source, &spec.scratch).map_err(|e| format!("staging: {e}"))?;
+    let stage_ms = stage_started.elapsed().as_millis();
+    log("staged", json!({"files": before.len(), "ms": stage_ms as u64}));
+
+    let chosen: Vec<&Skill> = skills::select(available_skills, &spec.goal);
+    let skills_used: Vec<String> = chosen.iter().map(|s| format!("{}@{}", s.name, s.version)).collect();
+    let mut goal = spec.goal.clone();
+    for s in &chosen {
+        goal.push_str(&format!("\n\nSkill {} (v{}): {}\n{}", s.name, s.version, s.description, s.guidance));
+    }
+    log("skills", json!({"used": skills_used}));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // A quarter of a known window (bytes / 3 = tokens), so the notes cannot crowd out the task.
+    let notes_cap = spec.limits.context_tokens.map_or(NOTES_CAP, |w| NOTES_CAP.min(w * 3 / 4));
+    goal.push_str(&project_notes(&spec.source, home.as_deref(), notes_cap));
+
+    let env = Rc::new(RefCell::new(Env {
+        cancel: spec.limits.cancel.clone().unwrap_or_default(),
+        root: spec.scratch.clone(),
+        contract: {
+            // Files a rule keeps from being read are also kept out of search, listings and git.
+            let hidden = before.keys().filter(|p| !matches!(permission::decide(mode, &policy.rules, Action::Read, p), Decision::Allow(_)));
+            let mut seen = contract.clone();
+            seen.protected.extend(hidden.cloned());
+            seen
+        },
+        read_only: false,
+        check_timeout: spec.check_timeout,
+        max_search_hits: 30,
+    }));
+    let mut tools = permission::gate(default_tools(env.clone()), &env, policy.clone());
+    let added = crate::plugins::for_run(&plugins, &env, &policy);
+    let plugin_names: Vec<String> = added.iter().map(|t| t.name().to_string()).collect();
+    tools.extend(added);
+    if ask.is_some() {
+        tools.retain(|t| t.name() != "ask_user");
+        tools.extend(permission::gate(vec![Box::new(AskUserTool(ask))], &env, policy.clone()));
+    }
+    if let Some(only) = only {
+        tools.retain(|t| only.iter().any(|n| n == t.name()));
+    }
+    let mut limits = spec.limits.clone();
+    let sub_reports: Rc<RefCell<Vec<SubReport>>> = Default::default();
+    if let Some(subagents) = subagents.filter(|s| s.max_jobs > 0) {
+        let scope = subagents::Scope {
+            root: spec.scratch.clone(),
+            contract: env.borrow().contract.clone(),
+            rules: policy.rules.clone(),
+            log: policy.log.clone(),
+            check_timeout: spec.check_timeout,
+            cancel: env.borrow().cancel.clone(),
+            deadline: started + spec.limits.deadline,
+            window: spec.limits.context_tokens,
+            max_output: spec.limits.max_output_tokens,
+        };
+        // In place of the entry that only refuses `task`.
+        tools.retain(|t| t.name() != "task");
+        tools.push(Box::new(TaskTool { subagents, scope, run_id: spec.run_id.clone(), started: 0, reports: sub_reports.clone() }));
+        limits.max_observation_bytes = limits.max_observation_bytes.max(TaskTool::RESULT_BYTES);
+    }
+
+    let mut verify_ms = 0u128;
+    let mut checks_out: Vec<CheckResult> = Vec::new();
+    let mut manifest_out = Changes::new();
+    let scratch = spec.scratch.clone();
+    let verified = contract.clone();
+    let timeout = spec.check_timeout;
+    let cancel = spec.limits.cancel.clone().unwrap_or_default();
+    // The copy as the last failed check left it with that failure's first line, and the `finish` calls since an edit.
+    let (mut failed, mut strikes): (Option<(Snapshot, String)>, u32) = (None, 0);
+    let mut verifier = || {
+        // `finish` runs the checks too. Blocked ends the run: the model cannot repair a refusal.
+        if let Err(why) = policy.permit_checks(&verified.checks) {
+            return Outcome::Blocked(why);
+        }
+        if let Some((_, line)) = failed.as_ref().filter(|(seen, _)| workspace::snapshot(&scratch).is_ok_and(|now| now == *seen)) {
+            strikes += 1;
+            return Outcome::NotDone(if strikes >= 3 { kernel::NO_REPAIR.into() } else { format!("edit before finishing: {line}") });
+        }
+        let t = Instant::now();
+        let results = verify::run_checks(&verified, &scratch, timeout, &cancel);
+        let after = workspace::snapshot(&scratch).unwrap_or_default();
+        let changes = changes::manifest(&before, &after);
+        let mut outcome = verify::decide(&verified, &changes, &results);
+        failed = None;
+        // The env contract also hides what read rules keep from the model.
+        if let Outcome::NotDone(why) = &mut outcome {
+            let failure = (why.starts_with("check ") || why.starts_with("a check "))
+                .then(|| verify::failure_detail(&scratch, &env.borrow().contract, &results))
+                .flatten();
+            if let Some((detail, line)) = failure {
+                why.push('\n');
+                why.push_str(&detail);
+                (failed, strikes) = (Some((after, line)), 1);
+            }
+        }
+        verify_ms += t.elapsed().as_millis();
+        checks_out = results;
+        manifest_out = changes;
+        outcome
+    };
+
+    let report = kernel::run(&goal, model, &mut tools, limits, &mut verifier);
+    let sub_reports = sub_reports.take();
+    for s in &sub_reports {
+        let sum = |f: fn(&bribey_core::Reply) -> Option<u64>| s.replies.iter().filter_map(f).sum::<u64>();
+        log("subagent", json!({
+            "id": s.id, "steps": s.steps, "outcome": s.outcome, "model_calls": s.replies.len(),
+            "prompt_tokens": sum(|r| r.prompt_tokens), "completion_tokens": sum(|r| r.completion_tokens),
+        }));
+    }
+    let outcome = report.outcome.clone().unwrap_or(Outcome::Error("kernel ended without an outcome".into()));
+    log("kernel", json!({
+        "outcome": outcome.label(), "steps": report.steps, "model_calls": report.model_calls,
+        "invalid_actions": report.invalid_actions, "invalid_samples": report.invalid_samples,
+        "prompt_tokens": report.prompt_tokens,
+        "completion_tokens": report.completion_tokens, "tokens_unreported_calls": report.tokens_unreported_calls,
+        "prompt_bytes": report.prompt_bytes, "tool_output_bytes": report.tool_output_bytes,
+        "schema_bytes": report.schema_bytes, "observations_cut": report.observations_cut,
+        "cached_prompt_tokens": report.cached_prompt_tokens, "tool_errors": report.tool_errors,
+    }));
+
+    let mut final_outcome = outcome;
+    let mut applied = Vec::new();
+    let mut fresh_pass = None;
+    let mut patch_path = None;
+
+    let mut verified = None;
+    let mut test_changes = Changes::new();
+    let mut tests_required = false;
+    if final_outcome.is_success() {
+        let (code, tests) = verify::split_tests(&contract, &manifest_out);
+        let cancel = spec.limits.cancel.clone().unwrap_or_default();
+        let fresh = |set: &Changes| {
+            verify::fresh_check(&spec.source, &spec.scratch, set, &contract, spec.check_timeout, &cancel)
+                .map(|results| verify::checks_pass(&spec.contract, &results))
+        };
+        // Sealed before the checks, so a later change to the copy can never count as verified.
+        let checked = Verified::seal(&spec.scratch, &manifest_out).and_then(|seal| {
+            // Acceptance: the code changes alone, against the original tests.
+            let original = fresh(&code)?;
+            log("fresh_check", json!({"result": if original { "PASS" } else { "FAIL" }}));
+            // Test edits are only offered if the whole change passes too.
+            let whole = if tests.is_empty() {
+                original
+            } else {
+                let pass = fresh(&manifest_out)?;
+                log("tests_check", json!({"result": if pass { "PASS" } else { "FAIL" }}));
+                pass
+            };
+            Ok((seal, original, whole))
+        });
+        match checked {
+            Ok((seal, original, whole)) => {
+                fresh_pass = Some(original && whole);
+                if whole {
+                    verified = Some(seal);
+                }
+                if !whole {
+                    final_outcome = Outcome::NotDone("fresh-copy check failed: the change does not pass on its own".into());
+                } else if !original {
+                    tests_required = true;
+                    let names: Vec<&str> = tests.keys().map(String::as_str).collect();
+                    final_outcome = Outcome::NotDone(format!(
+                        "the original tests fail; it passes only with its test changes ({}), which need approval",
+                        names.join(", ")
+                    ));
+                }
+                test_changes = tests;
+            }
+            Err(_) if spec.limits.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) => {
+                final_outcome = Outcome::Cancelled;
+            }
+            Err(e) => final_outcome = Outcome::Error(format!("fresh copy: {e}")),
+        }
+    }
+
+    // A run that was not accepted may have edited after (or without) the last verification: look again.
+    let mut keep_scratch = false;
+    if !report.outcome.as_ref().is_some_and(Outcome::is_success) {
+        match workspace::snapshot(&spec.scratch) {
+            Ok(after) => manifest_out = changes::manifest(&before, &after),
+            Err(_) => keep_scratch = true,
+        }
+    }
+    // Saved before apply, while the originals are still unmodified.
+    let mut candidate_path = keep_scratch.then(|| spec.scratch.clone());
+    if let Some(l) = &spec.ledger {
+        if !keep_scratch && (final_outcome.is_success() || !manifest_out.is_empty()) {
+            match persist(spec, l, &manifest_out, verified.as_ref()) {
+                Ok(dir) => {
+                    patch_path = Some(dir.join("change.patch"));
+                    candidate_path = Some(dir.join("candidate"));
+                }
+                Err(e) => {
+                    log("save_failed", json!({"error": e}));
+                    keep_scratch = true;
+                    candidate_path = Some(spec.scratch.clone());
+                    // Unsaved means no undo data: nothing may be applied or offered.
+                    verified = None;
+                    if final_outcome.is_success() || std::mem::take(&mut tests_required) {
+                        final_outcome = Outcome::Error(format!("{e}; staged copy kept at {}", spec.scratch.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    // After `persist`, which insists on creating the run folder itself.
+    if let Some(l) = spec.ledger.as_ref().filter(|_| spec.limits.trace) {
+        if let Err(e) = write_trace(&l.parent().unwrap_or(Path::new("")).join(&spec.run_id), &report.trace, &plugin_names) {
+            log("trace_failed", json!({"error": e.to_string()}));
+        }
+    }
+
+    if final_outcome.is_success() || tests_required {
+        if let Some(p) = &spec.patch {
+            let written = changes::patch(&spec.source, &spec.scratch, &manifest_out)
+                .map_err(|e| format!("patch: {e}"))
+                .and_then(|text| fs::write(p, text).map_err(|e| format!("patch file {}: {e}", p.display())));
+            match written {
+                Ok(()) => patch_path = Some(p.clone()),
+                Err(e) => {
+                    tests_required = false;
+                    final_outcome = Outcome::Error(e);
+                }
+            }
+        }
+    }
+
+    if (final_outcome.is_success() || tests_required) && spec.apply {
+        let now = workspace::snapshot(&spec.source).map_err(|e| format!("reading originals: {e}"))?;
+        let moved = changes::conflicts(&now, &before, &manifest_out);
+        let deletions: Vec<String> = manifest_out
+            .iter()
+            .filter(|(_, k)| **k == Kind::Delete)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if !moved.is_empty() {
+            final_outcome = Outcome::Conflict(format!("originals changed since staging: {}", moved.join(", ")));
+        } else if !deletions.is_empty() && !spec.allow_delete {
+            final_outcome = Outcome::NotDone(format!("deleting {} needs --allow-delete", deletions.join(", ")));
+        } else if deletions.iter().any(|p| {
+            let approved = approver.approve(&format!("Delete {p} in {}?", spec.source.display()));
+            log("approval", json!({"action": "delete", "path": p, "approved": approved}));
+            !approved
+        }) {
+            final_outcome = Outcome::NotDone("a deletion was not approved".into());
+        } else if let Some(seal) = &verified {
+            let mut set = manifest_out.clone();
+            let mut approved = false;
+            if !test_changes.is_empty() {
+                let names: Vec<&str> = test_changes.keys().map(String::as_str).collect();
+                approved = approver.approve(&format!("Apply the test changes too? {}", names.join(", ")));
+                log("approval", json!({"action": "tests", "paths": names, "approved": approved}));
+                if !approved {
+                    set.retain(|path, _| !test_changes.contains_key(path));
+                }
+            }
+            if set.is_empty() && !test_changes.is_empty() {
+                if !tests_required {
+                    final_outcome = Outcome::NotDone("test changes were not approved; nothing was applied".into());
+                }
+            } else if (approved || !tests_required) && !set.is_empty() {
+                match changes::apply_verified(&spec.source, &spec.scratch, &set, seal) {
+                    Ok(list) => {
+                        applied = list;
+                        final_outcome = Outcome::Done;
+                    }
+                    Err(e) => final_outcome = Outcome::Error(e),
+                }
+            }
+        }
+    }
+    log("finished", json!({
+        "outcome": final_outcome.label(),
+        "applied": applied.len(),
+        "fresh_check": match fresh_pass { Some(true) => "PASS", Some(false) => "FAIL", None => "NOT_RUN" },
+        "patch": patch_path.as_ref().map(|p| p.display().to_string()),
+        "candidate": candidate_path.as_ref().map(|p| p.display().to_string()),
+        "run_id": spec.run_id,
+        "started_at": started_at,
+        "finished_at": unix_secs(),
+        "identity": spec.identity,
+        "wall_ms": started.elapsed().as_millis() as u64,
+    }));
+    if !keep_scratch {
+        let _ = fs::remove_dir_all(&spec.scratch);
+    }
+
+    Ok(TaskReport {
+        outcome: final_outcome,
+        kernel: report,
+        manifest: manifest_out,
+        applied,
+        checks: checks_out,
+        skills_used,
+        wall_ms: started.elapsed().as_millis(),
+        stage_ms,
+        verify_ms,
+        fresh_pass,
+        patch_path,
+        candidate_path,
+        verified,
+        test_changes,
+        tests_required,
+        subagents: sub_reports,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bribey_core::model::{ModelError, ToolSpec};
+    use bribey_core::{Message, Reply};
+
+    fn tree(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("bribey-notes-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        root
+    }
+
+    #[test]
+    fn notes_come_from_parents_root_first_up_to_home() {
+        let root = tree("parents");
+        fs::write(root.join("AGENTS.md"), "from-root").unwrap();
+        fs::write(root.join("a/b/BRIBEY.md"), "from-leaf").unwrap();
+        fs::write(root.join("a/b/AGENTS.md"), "shadowed").unwrap();
+        let notes = project_notes(&root.join("a/b"), Some(&root), NOTES_CAP);
+        assert!(notes.find("from-root").unwrap() < notes.find("from-leaf").unwrap(), "{notes}");
+        assert!(notes.contains("a/b/BRIBEY.md\">") && !notes.contains("shadowed"));
+        assert!(!project_notes(&root.join("a/b"), Some(&root.join("a")), NOTES_CAP).contains("from-root"));
+        assert!(!project_notes(&root.join("a/b"), None, NOTES_CAP).contains("from-root"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_notes_file_is_empty() {
+        let root = tree("missing");
+        assert_eq!(project_notes(&root.join("a/b"), Some(&root), NOTES_CAP), "");
+        assert_eq!(project_notes(&root.join("no/such"), None, NOTES_CAP), "");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn oversized_notes_are_cut_with_a_marker() {
+        let root = tree("big");
+        fs::write(root.join("BRIBEY.md"), "é".repeat(NOTES_CAP)).unwrap();
+        let notes = project_notes(&root, None, NOTES_CAP);
+        assert!(notes.contains("[truncated]") && notes.len() <= NOTES_CAP + 64, "{}", notes.len());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Edits the file a rule denies, then gives up.
+    struct Edits(u32);
+
+    impl Model for Edits {
+        fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            if self.0 > 1 {
+                return Err(ModelError::other("stop"));
+            }
+            let text = r#"{"tool":"edit","args":{"path":"x.txt","old":"old","new":"new"}}"#.into();
+            Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn a_project_rule_denies_the_tool_call_and_a_bad_rules_file_stops_the_run() {
+        let root = tree("rules");
+        let source = root.join("a");
+        fs::create_dir_all(source.join(".bribey")).unwrap();
+        fs::write(source.join("x.txt"), "old").unwrap();
+        let rules = source.join(".bribey/permissions.toml");
+        fs::write(&rules, "[[rule]]\naction = \"edit\"\npattern = \"x.*\"\neffect = \"deny\"\n").unwrap();
+        let spec = TaskSpec {
+            goal: "g".into(),
+            source: source.clone(),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], allowed: vec!["x.txt".into()], ..Default::default() },
+            limits: Limits::default(),
+            apply: true,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        };
+        let report = run_task(&spec, &mut Edits(0), &[], &mut crate::DenyAll).unwrap();
+        assert_eq!(report.kernel.tool_errors, 1);
+        assert!(report.manifest.is_empty());
+        assert_eq!(fs::read_to_string(source.join("x.txt")).unwrap(), "old");
+
+        fs::write(&rules, "nonsense").unwrap();
+        let err = run_task(&spec, &mut Edits(0), &[], &mut crate::DenyAll).err().unwrap();
+        assert!(err.contains("permissions.toml"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    struct Finishes(u32);
+
+    impl Model for Finishes {
+        fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            let text = r#"{"tool":"finish","args":{}}"#.into();
+            Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn a_denied_check_does_not_run_on_finish() {
+        let root = tree("check");
+        let source = root.join("a");
+        fs::create_dir_all(source.join(".bribey")).unwrap();
+        fs::write(source.join(".bribey/permissions.toml"), "[[rule]]\naction = \"check\"\npattern = \"touch *\"\neffect = \"deny\"\n").unwrap();
+        let ran = root.join("ran");
+        let spec = TaskSpec {
+            goal: "g".into(),
+            source,
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["touch".into(), ran.display().to_string()]], ..Default::default() },
+            limits: Limits::default(),
+            apply: false,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        };
+        let mut model = Finishes(0);
+        let report = run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap();
+        assert!(matches!(report.outcome, Outcome::Blocked(_)), "{:?}", report.outcome);
+        // A denied check ends the task before any model call is spent.
+        assert!(model.0 == 0 && !ran.exists() && report.checks.is_empty());
+        // Nor is the project copied and left behind.
+        assert!(!spec.scratch.exists());
+        let log = fs::read_to_string(permission::home().unwrap().join("audit.log")).unwrap();
+        let target = format!("touch {}", ran.display());
+        assert!(log.lines().any(|l| l.contains(&target) && l.contains(r#""decision":"deny""#)), "{log}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_notes_file_is_refused() {
+        let root = tree("link");
+        fs::write(root.join("secret"), "do-not-read").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("BRIBEY.md")).unwrap();
+        assert_eq!(project_notes(&root, None, NOTES_CAP), "");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Replaces one file and creates another, then finishes.
+    struct Writes(u32);
+
+    impl Model for Writes {
+        fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            let text = match self.0 {
+                1 => r#"{"tool":"write","args":{"path":"x.txt","content":"new","overwrite":true}}"#,
+                2 => r#"{"tool":"write","args":{"path":"y.txt","content":"new"}}"#,
+                _ => r#"{"tool":"finish","args":{}}"#,
+            };
+            Ok(Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
+    fn a_write_in_a_run_reaches_only_the_staged_copy() {
+        let root = tree("staged-write");
+        let source = root.join("a");
+        fs::write(source.join("x.txt"), "old").unwrap();
+        let spec = TaskSpec {
+            goal: "g".into(),
+            source: source.clone(),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], allowed: vec!["x.txt".into(), "y.txt".into()], allow_new_files: true, ..Default::default() },
+            limits: Limits::default(),
+            apply: false,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        };
+        let report = run_task(&spec, &mut Writes(0), &[], &mut crate::DenyAll).unwrap();
+        assert_eq!((report.outcome, report.kernel.tool_errors, report.manifest.len()), (Outcome::Done, 0, 2));
+        assert_eq!(fs::read_to_string(source.join("x.txt")).unwrap(), "old");
+        assert!(!source.join("y.txt").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Calls an old name, then stops; keeps the last request.
+    struct Old(Vec<Message>, Vec<ToolSpec>);
+
+    impl Model for Old {
+        fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            let first = self.0.is_empty();
+            (self.0, self.1) = (messages.to_vec(), tools.to_vec());
+            if !first {
+                return Err(ModelError::other("stop"));
+            }
+            let text = r#"{"tool":"search","args":{"text":"x"}}"#.into();
+            Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn a_run_offers_the_new_names_and_points_an_old_one_to_them() {
+        let root = tree("old-name");
+        let spec = TaskSpec {
+            goal: "g".into(),
+            source: root.join("a"),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], ..Default::default() },
+            limits: Limits::default(),
+            apply: false,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        };
+        let mut model = Old(vec![], vec![]);
+        run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap();
+        assert!(model.0.last().unwrap().content.contains("search was renamed: use grep"));
+        let offered: Vec<&str> = model.1.iter().map(|t| t.name.as_str()).collect();
+        assert!(offered.contains(&"grep"), "{offered:?}");
+        for gone in ["search", "create_file", "list_dir", "shell", "shell_output", "shell_stop", "fetch"] {
+            assert!(!offered.contains(&gone), "{gone}");
+        }
+        let system = &model.0[0].content;
+        assert!(system.lines().any(|l| l.starts_with("- grep (") && l.contains("pattern")), "{system}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    struct Seen(Vec<Message>);
+
+    impl Model for Seen {
+        fn complete(&mut self, messages: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 = messages.to_vec();
+            Err(ModelError::other("stop"))
+        }
+    }
+
+    #[test]
+    fn a_run_sends_the_notes_once() {
+        let root = tree("run");
+        fs::write(root.join("a/BRIBEY.md"), "run-note").unwrap();
+        let spec = TaskSpec {
+            goal: "g".into(),
+            source: root.join("a"),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], allowed: vec![], protected: vec![], allow_new_files: false, require_change: false },
+            limits: Limits::default(),
+            apply: false,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        };
+        let mut model = Seen(vec![]);
+        run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap();
+        let all: String = model.0.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(all.matches("run-note").count(), 1, "{all}");
+        assert!(all.contains("Project notes (from BRIBEY.md):"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Never finishes: lists the folder again and again.
+    struct Loops(u32);
+
+    impl Model for Loops {
+        fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            let text = format!(r#"{{"tool":"list","args":{{"depth":{}}}}}"#, self.0);
+            Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    /// Edits one file twice in one call, then finishes.
+    struct Multi;
+
+    impl Model for Multi {
+        fn complete(&mut self, messages: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            let text = if messages.len() == 2 {
+                r#"{"tool":"multi_edit","args":{"path":"x.txt","edits":[{"old":"one","new":"1"},{"old":"two","new":"2"}]}}"#
+            } else {
+                r#"{"tool":"finish","args":{}}"#
+            };
+            Ok(Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    fn plain_spec(root: &Path) -> TaskSpec {
+        TaskSpec {
+            goal: "g".into(),
+            source: root.join("a"),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], allowed: vec!["x.txt".into()], ..Default::default() },
+            limits: Limits { max_steps: 3, ..Limits::default() },
+            apply: true,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        }
+    }
+
+    /// Writes a file that does not exist, then finishes.
+    struct Creates(u32);
+
+    impl Model for Creates {
+        fn complete(&mut self, messages: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            let text = if self.0 == 1 {
+                r#"{"tool":"write","args":{"path":"x.txt","content":"FILEBODY"}}"#
+            } else {
+                assert!(messages.iter().any(|m| m.content.contains("--allow-new-files")));
+                r#"{"tool":"finish","args":{}}"#
+            };
+            Ok(Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn the_trace_file_is_private_holds_no_values_and_is_only_written_when_asked() {
+        let root = tree("trace");
+        let mut spec = plain_spec(&root);
+        spec.ledger = Some(root.join("runs/ledger.jsonl"));
+        spec.apply = false;
+        run_task(&spec, &mut Creates(0), &[], &mut crate::DenyAll).unwrap();
+        assert!(!root.join("runs/t/trace.jsonl").exists());
+        let _ = fs::remove_dir_all(root.join("runs"));
+        spec.limits.trace = true;
+        run_task(&spec, &mut Creates(0), &[], &mut crate::DenyAll).unwrap();
+        let file = root.join("runs/t/trace.jsonl");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("FILEBODY") && !text.contains("x.txt"), "{text}");
+        let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!((&first["action"], &first["arg_keys"], &first["result"]), (&json!("write"), &json!(["content", "path"]), &json!("refused")), "{text}");
+        assert_eq!(first["error"], "creating <arg> is not allowed for this task (add --allow-new-files)");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_looping_model_stops_at_the_step_cap() {
+        let root = tree("loops");
+        let mut model = Loops(0);
+        let report = run_task(&plain_spec(&root), &mut model, &[], &mut crate::DenyAll).unwrap();
+        assert_eq!(report.outcome, Outcome::NotDone("step budget exhausted".into()));
+        assert_eq!((model.0, report.kernel.steps), (3, 3));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
+    fn a_run_can_multi_edit() {
+        let root = tree("multi");
+        fs::write(root.join("a/x.txt"), "one two").unwrap();
+        let report = run_task(&plain_spec(&root), &mut Multi, &[], &mut crate::DenyAll).unwrap();
+        assert_eq!((report.outcome, report.kernel.tool_errors), (Outcome::Done, 0));
+        assert_eq!(fs::read_to_string(root.join("a/x.txt")).unwrap(), "1 2");
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

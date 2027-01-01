@@ -23,7 +23,7 @@ Tests must pass on Linux, macOS and Windows. CI runs the clippy and test command
 Match the existing history: a short area name, a colon, then an imperative summary, with the subject about 70 characters or less.
 
 ```
-ceo-harness: refuse checks on unsupported platforms
+bribey-harness: refuse checks on unsupported platforms
 README: add installer commands for Linux and macOS
 ```
 
@@ -47,4 +47,4 @@ Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-The root `LICENSE` file (PolyForm Noncommercial 1.0.0) applies to contributions. See the README License section for the open conflict with `ceo-vault`.
+The root `LICENSE` file (PolyForm Noncommercial 1.0.0) applies to contributions. See the README License section for the open conflict with `bribey-vault`.
