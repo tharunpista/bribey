@@ -594,8 +594,12 @@ mod tests {
         } else if cfg!(target_os = "macos") {
             assert!(platform_line("seatbelt").ends_with("sandbox: seatbelt; disabled: plugin tools"));
         } else {
-            // This crate's Windows tests run with the shell opt-in on.
-            assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
+            // With a passing AppContainer self-test the shell and plugins are on; otherwise the opt-in decides.
+            if sandbox_mode() == "appcontainer" {
+                assert!(line.ends_with("sandbox: appcontainer; disabled: none"), "{line}");
+            } else {
+                assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
+            }
         }
     }
 
