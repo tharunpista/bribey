@@ -263,7 +263,8 @@ fn a_body_that_stalls_after_headers_is_a_timeout_and_is_retried() {
     let mut m = ProviderModel::new(profile(&url, Wire::OpenAi), Duration::from_millis(300));
     m.retry.sleep = |_| {};
     let err = m.complete(&user("hi"), &[], 5).unwrap_err();
-    assert!(err.message.contains("timed out"), "{err}");
+    // Checked by kind, not by text: Windows and Linux word a stalled socket differently (the task is to keep tests portable).
+    assert_eq!(err.kind, ceo_providers::ErrorKind::Timeout, "{err}");
     assert_eq!(*hits.lock().unwrap(), 3);
 }
 

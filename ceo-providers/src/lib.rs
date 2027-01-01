@@ -828,7 +828,9 @@ impl ProviderModel {
         }
         let result = match req.send_json(body.clone()) {
             Ok(resp) => resp.into_json::<Value>().map_err(|e| {
-                let kind = if e.kind() == std::io::ErrorKind::TimedOut { ErrorKind::Timeout } else { ErrorKind::Other };
+                // Windows reports a stalled body with a kind other than TimedOut, so the text is checked for a timeout too.
+                let timed_out = e.kind() == std::io::ErrorKind::TimedOut || classify_transport(&e.to_string()) == ErrorKind::Timeout;
+                let kind = if timed_out { ErrorKind::Timeout } else { ErrorKind::Other };
                 Failure::new(kind, format!("bad or unfinished JSON from {url}: {e}"))
             }),
             Err(ureq::Error::Status(code, resp)) => {
@@ -1167,6 +1169,11 @@ mod tests {
         assert_eq!(classify_transport("Connection Failed: Connection refused (os error 111)"), ErrorKind::Unavailable);
         assert_eq!(classify_transport("Connection Failed: connect timed out"), ErrorKind::Timeout);
         assert_eq!(classify_transport("Timeout: timed out reading response"), ErrorKind::Timeout);
+        // Windows socket timeout text, with no "timed out" in it.
+        assert_eq!(
+            classify_transport("A connection attempt failed because the connected party did not properly respond after a period of time. (os error 10060)"),
+            ErrorKind::Timeout
+        );
         assert_eq!(classify_transport("certificate verify failed"), ErrorKind::Other);
     }
 

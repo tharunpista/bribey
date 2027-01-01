@@ -5,19 +5,43 @@ use std::time::Duration;
 use ceo_providers::probe::{Outcome, probe};
 use ceo_providers::{Wire, default_profiles};
 
+/// Reads headers and the `Content-Length` body. Closing a socket with unread bytes makes Windows reset the
+/// connection, so the client would see a transport error instead of the reply.
+fn read_whole_request(s: &mut std::net::TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = s.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data).to_lowercase();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let length = text[..head_end]
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0);
+            if data.len() >= head_end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 /// One-request server: sends `reply` (or nothing for a while) and returns what it was sent.
 fn serve(reply: Option<&'static str>) -> (String, std::thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 4096];
-        let n = s.read(&mut buf).unwrap();
+        let request = read_whole_request(&mut s);
         match reply {
             Some(body) => write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap(),
             None => std::thread::sleep(Duration::from_secs(1)),
         }
-        String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        request.to_lowercase()
     });
     (url, server)
 }

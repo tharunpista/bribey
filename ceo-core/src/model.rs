@@ -72,7 +72,8 @@ pub fn classify_status(code: u16) -> ErrorKind {
 /// Transport error text to category. Timeouts are checked first because "connect timed out" also says "connect".
 pub fn classify_transport(text: &str) -> ErrorKind {
     let t = text.to_lowercase();
-    if t.contains("timed out") || t.contains("timeout") {
+    // Windows reports a socket timeout as "os error 10060" with "did not properly respond", not "timed out".
+    if t.contains("timed out") || t.contains("timeout") || t.contains("os error 10060") || t.contains("did not properly respond") {
         ErrorKind::Timeout
     } else if ["refused", "dns", "resolve", "connect", "unreachable"].iter().any(|k| t.contains(k)) {
         ErrorKind::Unavailable
