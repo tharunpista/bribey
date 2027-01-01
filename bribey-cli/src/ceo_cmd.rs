@@ -51,6 +51,11 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         cancel,
     };
     let report = ceo::run(&cfg, &words.join(" "), &mut planner, &mut worker)?;
+    for (role, model, calls) in [("CEO", &planner, report.ceo_calls), ("specialist", &worker, report.worker_calls)] {
+        if calls > 0 {
+            println!("{role}: {}", route.served_line(model.served_by.as_deref()));
+        }
+    }
     println!("{}: {}", if report.done { "DONE" } else { "NEEDS-HUMAN" }, report.reason);
     if !report.detail.is_empty() {
         println!("{}", bribey_harness::tools::visible_text(&report.detail));
@@ -78,5 +83,8 @@ fn lead() -> Result<Profile, String> {
     }
     let choice = route::pick_lead(&candidates, &route::probe_cache(), route::now())?;
     println!("lead: {}", choice.reason);
+    if let Some(w) = &choice.warning {
+        println!("warning: {w}");
+    }
     Ok(choice.profile)
 }

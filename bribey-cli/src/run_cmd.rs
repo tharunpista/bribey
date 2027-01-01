@@ -1,4 +1,4 @@
-//! `ceo run`: one task on a workspace. The model never sees the checks' hidden content and never edits the original.
+//! `bribey run`: one task on a workspace. The model never sees the checks' hidden content and never edits the original.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -197,6 +197,14 @@ impl Model for Watched<'_> {
 
     fn accepts_images(&self) -> bool {
         self.model.accepts_images()
+    }
+
+    fn requested_model(&self) -> Option<String> {
+        self.model.requested_model()
+    }
+
+    fn served_by(&self) -> Option<String> {
+        self.model.served_by()
     }
 
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
@@ -586,7 +594,7 @@ printf '%s\n' '{"result":"{\"tool\":\"finish\",\"args\":{}}","total_cost_usd":0.
             source: dir.join("src"),
             contract: Contract { checks: vec![vec!["true".into()]], allowed: vec![], protected: vec![], require_change: true, allow_new_files: false },
             apply: false,
-            limits: Limits { max_steps: 2, ..Limits::default() },
+            limits: Limits { max_steps: 2, trace: true, ..Limits::default() },
             check_timeout: Duration::from_secs(20),
             scratch: dir.join("scratch"),
             ledger: Some(dir.join("runs/ledger.jsonl")),
@@ -600,6 +608,9 @@ printf '%s\n' '{"result":"{\"tool\":\"finish\",\"args\":{}}","total_cost_usd":0.
         record_route(&mut report, &model, &spec).unwrap();
         assert_eq!(report.kernel.served_by.as_deref(), Some("claude-fake"), "{:?}", report.outcome.label());
         assert_eq!(report.kernel.cost_usd, Some(0.5));
+        let trace = std::fs::read_to_string(dir.join("runs/r1/trace.jsonl")).unwrap();
+        let step: serde_json::Value = serde_json::from_str(trace.lines().next().unwrap()).unwrap();
+        assert_eq!((&step["model"], &step["served_by"]), (&json!("opus"), &json!("claude-fake")), "{step}");
         let ledger = std::fs::read_to_string(dir.join("runs/ledger.jsonl")).unwrap();
         let last: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
         assert_eq!((&last["requested_model"], &last["served_by"], &last["cost_usd"]), (&json!("opus"), &json!("claude-fake"), &json!(0.5)));

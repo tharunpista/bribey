@@ -169,6 +169,14 @@ impl Model for Metered<'_> {
         self.inner.accepts_images()
     }
 
+    fn requested_model(&self) -> Option<String> {
+        self.inner.requested_model()
+    }
+
+    fn served_by(&self) -> Option<String> {
+        self.inner.served_by()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max: u32) -> Result<Reply, ModelError> {
         let route = self.log.route;
         ceo_allowed(Action::CallModel, route, self.paid.daily_cap_usd).map_err(ModelError::other)?;

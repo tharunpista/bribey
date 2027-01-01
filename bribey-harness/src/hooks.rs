@@ -404,6 +404,12 @@ impl Model for Counted<'_> {
     fn accepts_images(&self) -> bool {
         self.model.accepts_images()
     }
+    fn requested_model(&self) -> Option<String> {
+        self.model.requested_model()
+    }
+    fn served_by(&self) -> Option<String> {
+        self.model.served_by()
+    }
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
         self.step.set(self.step.get() + 1);
         self.model.complete(messages, tools, max_tokens)

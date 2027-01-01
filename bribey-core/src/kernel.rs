@@ -202,6 +202,13 @@ fn trace_name(s: &str) -> &str {
     if plain { s } else { "?" }
 }
 
+/// A model name for the trace. Wider than `trace_name`: ids carry `/`, `:` and `[1m]`.
+fn model_name(name: Option<String>) -> String {
+    let Some(name) = name else { return "unknown".into() };
+    let plain = !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:/[]".contains(&b));
+    if plain { name } else { "?".into() }
+}
+
 /// Fills the current step's line. A wrong name or key is what a reader of the trace is looking for.
 fn trace_action(report: &mut Report, name: &str, args: &Value) {
     let Some(line) = report.trace.last_mut() else { return };
@@ -360,6 +367,7 @@ pub fn run(
             report.trace.push(serde_json::json!({
                 "step": report.steps, "action": "none", "arg_keys": [], "arg_bytes": 0,
                 "result": "error", "result_bytes": 0, "error": "",
+                "model": model_name(model.requested_model()), "served_by": "unknown",
             }));
         }
 
@@ -376,6 +384,9 @@ pub fn run(
                 break;
             }
         };
+        if let Some(line) = report.trace.last_mut() {
+            line["served_by"] = model_name(model.served_by()).into();
+        }
         match reply.prompt_tokens {
             Some(p) => report.prompt_tokens = report.prompt_tokens.saturating_add(p),
             None => report.tokens_unreported_calls = report.tokens_unreported_calls.saturating_add(1),

@@ -241,6 +241,33 @@ impl Profile {
         Some(self.model.as_str()).filter(|m| !m.is_empty() && !m.ends_with("-cli-default") && !m.starts_with('-'))
     }
 
+    /// The model name to print for this route. A CLI default is a placeholder, not a model.
+    pub fn model_label(&self) -> &str {
+        if self.access == Access::Subscription && self.chosen_model().is_none() { "CLI default (not pinned)" } else { &self.model }
+    }
+
+    /// The model this route's request names; None when no model flag is sent.
+    fn requested(&self) -> Option<&str> {
+        match self.wire {
+            _ if self.access == Access::Local => Some(&self.model),
+            Wire::GenericCli if !self.is_agy() => None,
+            _ => self.chosen_model(),
+        }
+    }
+
+    /// "requested X, served by Y", with the mismatch marked. Y is only ever what the reply reported.
+    pub fn served_line(&self, served_by: Option<&str>) -> String {
+        let asked = self.requested();
+        let label = asked.unwrap_or("CLI default (not pinned)");
+        // `model = name` is the catalog's placeholder for "whatever the local server loaded".
+        let asked = asked.filter(|a| !(self.access == Access::Local && *a == self.name));
+        match served_by {
+            Some(s) if asked.is_some_and(|a| !same_model(self.wire, a, s)) => format!("requested {label}, served by {s} (mismatch)"),
+            Some(s) => format!("requested {label}, served by {s}"),
+            None => format!("requested {label}, served by: not reported by {}", self.name),
+        }
+    }
+
     /// The models a signed-in subscription CLI offers. Claude has no list command, so its aliases are returned.
     pub fn subscription_models(&self) -> Result<Vec<String>, String> {
         let list = |args: &[&str]| -> Result<String, String> {
@@ -384,6 +411,15 @@ impl Profile {
             Access::Subscription => "run `codex login` and choose ChatGPT sign-in".into(),
         }
     }
+}
+
+/// The same model: equal, or the served id only adds a date or version digits. A Claude CLI alias ("sonnet") is one
+/// segment of the served id. `[1m]` is a context-size suffix, not part of the name.
+fn same_model(wire: Wire, asked: &str, served: &str) -> bool {
+    let plain = |m: &str| m.split('[').next().unwrap_or_default().to_ascii_lowercase();
+    let (asked, served) = (plain(asked), plain(served));
+    let dated = served.strip_prefix(&asked).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    asked == served || dated || (wire == Wire::ClaudeCli && !asked.contains('-') && served.split('-').any(|part| part == asked))
 }
 
 /// `codex debug models`: the slugs the CLI itself shows in its picker.
@@ -759,7 +795,7 @@ pub struct ProviderModel {
     pub json_actions: bool,
     /// Retry policy for HTTP calls. CLI calls are not retried: each one is a full model run.
     pub retry: Retry,
-    /// The model that actually answered, when the provider says so (the claude CLI reports it). None otherwise.
+    /// The model that actually answered, when the reply says so (claude CLI, HTTP APIs). None otherwise.
     pub served_by: Option<String>,
     /// Set to true from any thread to stop the call in flight: the connection is closed, the CLI's process group is
     /// killed, or local generation returns. Share the same flag with `Limits::cancel`.
@@ -904,6 +940,14 @@ impl Model for ProviderModel {
         self.profile.accepts_images()
     }
 
+    fn requested_model(&self) -> Option<String> {
+        Some(self.profile.requested().unwrap_or("cli-default").to_string())
+    }
+
+    fn served_by(&self) -> Option<String> {
+        self.served_by.clone()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
@@ -922,6 +966,7 @@ impl Model for ProviderModel {
                 headers.extend(p.auth_headers()?);
                 let body = openai_body(&p.model, msgs, max_tokens, self.json_actions, tools, p.reasoning_effort.as_deref());
                 let d = self.http_post(&endpoint(&p.url, "/chat/completions"), &body, &headers)?;
+                self.served_by = d["model"].as_str().map(String::from);
                 Ok(parse_openai(&d)?)
             }
             Wire::Anthropic => {
@@ -938,6 +983,7 @@ impl Model for ProviderModel {
                 let mut headers = p.auth_headers()?;
                 headers.push(("anthropic-version", "2023-06-01".into()));
                 let d = self.http_post(&format!("{}/messages", p.url.trim_end_matches('/')), &body, &headers)?;
+                self.served_by = d["model"].as_str().map(String::from);
                 Ok(parse_anthropic(&d)?)
             }
             Wire::ClaudeCli => {
@@ -1059,6 +1105,30 @@ mod tests {
         assert_eq!(content(&p, &message)[1]["source"]["media_type"], "image/png");
         p.wire = Wire::ClaudeCli;
         assert!(content(&p, &message).is_string() && !p.accepts_images());
+    }
+
+    #[test]
+    fn a_mismatch_is_a_different_model_not_a_longer_spelling() {
+        for (wire, asked, served, same) in [
+            (Wire::ClaudeCli, "sonnet", "claude-sonnet-5-6", true),
+            (Wire::ClaudeCli, "sonnet[1m]", "claude-sonnet-5-6", true),
+            (Wire::ClaudeCli, "sonnet", "claude-haiku-5-5", false),
+            (Wire::OpenAi, "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14", true),
+            (Wire::Anthropic, "claude-sonnet-5-6", "claude-sonnet-5-6-20260101", true),
+            (Wire::OpenAi, "gpt-5", "gpt-5-mini", false),
+        ] {
+            assert_eq!(same_model(wire, asked, served), same, "{asked} / {served}");
+        }
+    }
+
+    #[test]
+    fn a_local_route_reports_what_was_sent_and_the_placeholder_is_never_a_mismatch() {
+        let mut p = profile(Access::Local, Wire::OpenAi);
+        (p.name, p.model) = ("local".into(), "local".into());
+        assert_eq!(p.served_line(Some("qwen.gguf")), "requested local, served by qwen.gguf");
+        p.model = "a".into();
+        assert_eq!(p.served_line(Some("a")), "requested a, served by a");
+        assert_eq!(p.served_line(Some("b")), "requested a, served by b (mismatch)");
     }
 
     #[test]
