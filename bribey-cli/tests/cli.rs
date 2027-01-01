@@ -154,7 +154,6 @@ fn bribey(cwd: &Path, home: &Path, providers: &Path, args: &[&str]) -> Output {
 }
 
 /// The JSON report printed by `run`: from its opening `{` line to the closing `}` line. Warnings may follow it.
-/// Only the Windows test reads the report this way, so the helper is Windows-only too.
 #[cfg(windows)]
 fn json_object(report: &str) -> String {
     let lines: Vec<&str> = report.lines().collect();

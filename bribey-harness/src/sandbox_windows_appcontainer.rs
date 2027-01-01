@@ -404,12 +404,17 @@ struct Started {
 
 /// Starts the command in the AppContainer, inside a new job. Stdio is piped. Grants are made first and removed
 /// when the child ends (or when the launch fails).
+/// Names the launch step that failed, so a Windows error says which Win32 call returned it.
+fn step<T>(what: &str, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|e| io::Error::new(e.kind(), format!("{what}: {e}")))
+}
+
 pub fn launch(command: &Command) -> io::Result<(Child, Tree)> {
-    let request = request(command)?;
-    let mut grants = Grants { sid: Sid::profile()?, paths: Vec::new(), journal: None };
-    grants.add(&request.scratch, MODIFY)?;
+    let request = step("building the request", request(command))?;
+    let mut grants = Grants { sid: step("AppContainer profile", Sid::profile())?, paths: Vec::new(), journal: None };
+    step("granting the scratch folder", grants.add(&request.scratch, MODIFY))?;
     if let Some(cwd) = request.cwd.as_deref().filter(|c| c.is_dir()) {
-        grants.add(cwd, READ_AND_RUN)?;
+        step("granting the project folder", grants.add(cwd, READ_AND_RUN))?;
     }
     for folder in &request.read_folders {
         // A folder an administrator owns cannot be edited by this user. Program Files is readable by AppContainers
@@ -420,12 +425,13 @@ pub fn launch(command: &Command) -> io::Result<(Child, Tree)> {
         }
     }
     // pipe() returns (the child's end, our end).
-    let (stdin_child, stdin) = pipe(true)?;
-    let (stdout_child, stdout) = pipe(false)?;
-    let (stderr_child, stderr) = pipe(false)?;
+    let (stdin_child, stdin) = step("creating the stdin pipe", pipe(true))?;
+    let (stdout_child, stdout) = step("creating the stdout pipe", pipe(false))?;
+    let (stderr_child, stderr) = step("creating the stderr pipe", pipe(false))?;
     let inherited = [stdin_child.as_raw_handle(), stdout_child.as_raw_handle(), stderr_child.as_raw_handle()];
-    let tree = super::os::Tree::new()?;
-    let started = spawn_suspended(&request, grants.sid.0, &inherited);
+    let tree = step("creating the job object", super::os::Tree::new())?;
+    let label = format!("starting {} in {}", request.program.display(), request.cwd.as_deref().unwrap_or(&request.scratch).display());
+    let started = step(&label, spawn_suspended(&request, grants.sid.0, &inherited));
     // The child's ends must close here, or the pipes never reach end-of-file.
     drop((stdin_child, stdout_child, stderr_child));
     let started = started?;
@@ -461,6 +467,16 @@ fn spawn_suspended(request: &Request, sid: *mut std::ffi::c_void, inherited: &[H
     // SAFETY: the list was initialised above and is deleted once.
     unsafe { DeleteProcThreadAttributeList(list) };
     result
+}
+
+/// The full path with 8.3 short names expanded, without the `\\?\` prefix CreateProcess rejects. A path that cannot be
+/// resolved is returned as given, so the launch reports the real error.
+fn long_path(path: &Path) -> PathBuf {
+    let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    match full.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => full,
+    }
 }
 
 fn attach_and_create(
@@ -501,9 +517,10 @@ fn attach_and_create(
     startup.StartupInfo.hStdOutput = inherited[1];
     startup.StartupInfo.hStdError = inherited[2];
     startup.lpAttributeList = list;
-    let application = wide(request.program.as_os_str());
+    // Long paths: a DOS 8.3 name (such as RUNNER~1) can fail to resolve under the AppContainer token.
+    let application = wide(long_path(&request.program).as_os_str());
     let working = request.cwd.as_deref().filter(|c| c.is_dir()).unwrap_or(request.scratch.as_path());
-    let working = wide(working.as_os_str());
+    let working = wide(long_path(working).as_os_str());
     let mut command_line = request.command_line.clone();
     // SAFETY: plain C struct, all zeroes is valid for PROCESS_INFORMATION; filled by CreateProcessW on success.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };

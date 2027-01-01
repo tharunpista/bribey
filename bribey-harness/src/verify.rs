@@ -898,6 +898,8 @@ mod tests {
         assert!(stat.is_empty() || stat.contains(") Z "), "grandchild still running: {stat}");
     }
 
+    // Unix only: the check runs `env` and asserts HOME is the staged copy, as Unix shells report it.
+    #[cfg(unix)]
     #[test]
     fn checks_see_only_the_allowlisted_environment() {
         // The parent has a key set; the check must not see it.

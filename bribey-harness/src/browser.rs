@@ -4,9 +4,7 @@
 //! attach, and the browser exits when this process does. The browser is NOT in the file sandbox. Its network is cut to
 //! localhost and 127.0.0.1 by pointing every other address at a proxy that does not exist.
 
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use bribey_core::ToolSpec;
@@ -19,6 +17,7 @@ use crate::workspace::safe_rel;
 
 pub const NAMES: [&str; 6] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval", "browser_inspect"];
 
+// Used only by the Linux implementation below; other platforms get a stub.
 #[cfg(target_os = "linux")]
 const MAX_TEXT_BYTES: usize = 8000;
 #[cfg(target_os = "linux")]
@@ -82,7 +81,7 @@ fn check_js(js: &str) -> Result<(), String> {
     banned.map_or(Ok(()), |w| Err(format!("refused by policy: {w} is not allowed in browser_eval")))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Key {
     key: String,
     code: String,
@@ -281,7 +280,8 @@ fn attempt(
     imp::run(op, root, &|url| allowed(url, root, policy), &mut permit, cancel)
 }
 
-#[cfg(target_os = "linux")]
+// Non-Linux platforms parse no operation; the fields are read only by the Linux implementation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Op {
     Open(String),
     Text,

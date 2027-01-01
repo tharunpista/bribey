@@ -2196,6 +2196,8 @@ mod tests {
     fn chat_tools_are_refused_in_the_home_folder() {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert!(ChatTools::new(&home, Mode::Ask, None).is_err());
+        // "/" is a filesystem root only on Unix; Windows roots are drive letters.
+        #[cfg(unix)]
         assert!(ChatTools::new(Path::new("/"), Mode::Ask, None).is_err());
     }
 
@@ -2826,6 +2828,8 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 
+    // Unix only: the check runs `python3`, which the Windows runner does not have.
+    #[cfg(unix)]
     #[test]
     fn an_edit_reports_only_new_check_errors() {
         let (d, home, mut t) = chat("post-edit", "");

@@ -179,10 +179,11 @@ mod tests {
     #[test]
     fn without_the_setting_the_shell_is_refused_as_before() {
         let setting = load(Some(&home("off", None)));
-        assert_eq!(
-            crate::sandbox::ready(decide(true, false, &setting)).unwrap_err(),
-            format!("no OS sandbox is available on this windows host (needs {}); shell commands do not run", crate::sandbox::NEEDS)
-        );
+        // A failed self-test adds its reason after the "needs" text, so the test checks the start and end only.
+        let refusal = crate::sandbox::ready(decide(true, false, &setting)).unwrap_err();
+        let start = format!("no OS sandbox is available on this windows host (needs {}", crate::sandbox::NEEDS);
+        assert!(refusal.starts_with(&start), "{refusal}");
+        assert!(refusal.ends_with("shell commands do not run"), "{refusal}");
     }
 
     #[test]
