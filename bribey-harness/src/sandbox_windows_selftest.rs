@@ -148,7 +148,8 @@ mod tests {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").map(|_| s));
         let lan = probe.unwrap().local_addr().unwrap().ip();
         assert!(!lan.is_loopback() && !lan.is_unspecified(), "no LAN address: {lan}");
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        // Listen only on the LAN address itself, not on every interface, so no firewall prompt for all networks.
+        let listener = TcpListener::bind((lan, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         TcpStream::connect((lan, port)).expect("control: the host can reach its own LAN address");
