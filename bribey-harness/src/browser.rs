@@ -15,10 +15,14 @@ use crate::workspace::safe_rel;
 
 pub const NAMES: [&str; 5] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval"];
 
+// Used only by the Linux implementation below; other platforms get a stub.
+#[cfg(target_os = "linux")]
 const MAX_TEXT_BYTES: usize = 8000;
+#[cfg(target_os = "linux")]
 const MAX_EVAL_BYTES: usize = 2000;
 const MAX_JS_BYTES: usize = 4000;
 const MAX_HOLD_MS: u64 = 10_000;
+#[cfg(target_os = "linux")]
 const NO_PAGE: &str = "no page is open; call browser_open first";
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -73,6 +77,7 @@ fn check_js(js: &str) -> Result<(), String> {
     banned.map_or(Ok(()), |w| Err(format!("refused by policy: {w} is not allowed in browser_eval")))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Key {
     key: String,
     code: String,
@@ -99,6 +104,7 @@ fn key(name: &str) -> Result<Key, String> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn cut(mut text: String, max: usize) -> String {
     const MARK: &str = "\n[cut]";
     if text.len() > max {
@@ -158,6 +164,8 @@ pub(crate) fn call(
     imp::run(op, root, &|url| allowed(url, root, policy), &mut permit, cancel)
 }
 
+// Non-Linux platforms parse no operation; the fields are read only by the Linux implementation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Op {
     Open(String),
     Text,
