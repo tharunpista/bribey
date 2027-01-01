@@ -213,9 +213,21 @@ pub fn sandbox_mode() -> &'static str {
             probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             probe.status().ok()
         };
-        if sandbox::supported() && probe().is_some_and(|s| s.success()) { sandbox::MODE } else { "none" }
+        // On Windows `wrap` only builds a request that `spawn` confines, so the self-test stands in for this probe.
+        let passed = cfg!(windows) || probe().is_some_and(|s| s.success());
+        if sandbox::supported() && passed { sandbox::MODE } else { "none" }
     })
 }
+
+/// Windows: the temp, home and local-app-data variables name the run's scratch folder, the only folder a confined
+/// command may write. Without LOCALAPPDATA the AppContainer launch fails.
+#[cfg(windows)]
+pub(crate) fn scratch_env(command: &mut Command, scratch: &Path) {
+    command.env("TEMP", scratch).env("TMP", scratch).env("USERPROFILE", scratch).env("HOME", scratch).env("LOCALAPPDATA", scratch);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn scratch_env(_: &mut Command, _: &Path) {}
 
 /// rustc, linkers and mktemp need a temp folder and /tmp is closed to checks. It sits under `target/`, which
 /// snapshots skip, so leftovers never count as model changes.
@@ -245,7 +257,7 @@ pub fn allow_unsandboxed() {
 /// have no fallback; checks can be allowed by the user.
 pub fn platform_line(mode: &str) -> String {
     let off = match mode {
-        "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (Job Object only: no file or network confinement)",
+        "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (the AppContainer self-test did not pass)",
         "none" => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks",
         // Plugins are only wired up on Linux (plugins.rs).
         "seatbelt" => "disabled: plugin tools",
@@ -363,7 +375,10 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
         .stderr(Stdio::piped());
     if sandboxed {
         match sandbox_tmp(root) {
-            Ok(tmp) => command.env("TMPDIR", tmp),
+            Ok(tmp) => {
+                scratch_env(&mut command, &tmp);
+                command.env("TMPDIR", tmp)
+            }
             Err(e) => return fail(format!("cannot sandbox: {e}")),
         };
     }

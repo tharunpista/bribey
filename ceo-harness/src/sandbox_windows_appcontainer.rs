@@ -1,0 +1,463 @@
+//! The AppContainer launch for Windows. The child runs under the `bribey.sandbox` profile, which has no capabilities,
+//! so it has no network. Its files are limited by ACL grants made for one run and removed when the child ends.
+//! `CreateProcessW` starts the child suspended with only the stdio pipes inherited, then the child goes into the job.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{
+    LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+    REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows_sys::Win32::Security::{
+    FreeSid, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+
+use super::os::Tree;
+
+/// The profile every sandboxed command runs as. Its name is also the key the SID is derived from.
+const PROFILE: &str = "bribey.sandbox";
+/// PROC_THREAD_ATTRIBUTE_HANDLE_LIST: children inherit only the handles listed, not every inheritable one.
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+const READ_AND_RUN: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+const MODIFY: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+
+/// The AppContainer SID, freed on drop.
+pub struct Sid(*mut std::ffi::c_void);
+
+impl Sid {
+    /// Derives the SID of the profile; creates the profile first when it does not exist yet.
+    pub fn profile() -> io::Result<Sid> {
+        let name = wide(PROFILE);
+        let mut sid = null_mut();
+        // SAFETY: the name is a NUL-terminated wide string that outlives the call; no capabilities.
+        let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+        if derived != 0 {
+            // SAFETY: as above; the display name and description are the profile name again.
+            let hr = unsafe { CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid) };
+            if hr != 0 {
+                return Err(io::Error::other(format!("cannot create the AppContainer profile (HRESULT {hr:#x})")));
+            }
+        }
+        Ok(Sid(sid))
+    }
+}
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: the SID came from the profile calls above and is freed exactly once.
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+/// Null-terminated UTF-16 for Win32.
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// One ACL edit: grants `access` to the SID on `path` (inherited by children for folders), or revokes it.
+fn edit_acl(path: &Path, sid: *mut std::ffi::c_void, mode: i32, access: u32) -> io::Result<()> {
+    let target = wide(path);
+    let (mut old, mut descriptor) = (null_mut(), null_mut());
+    // SAFETY: the out-pointers are valid; the descriptor is freed below with LocalFree.
+    let err = unsafe {
+        GetNamedSecurityInfoW(target.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut old, null_mut(), &mut descriptor)
+    };
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access,
+        grfAccessMode: mode,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.cast(),
+        },
+    };
+    let mut new = null_mut();
+    // SAFETY: one entry, and `old` stays valid until the descriptor is freed.
+    let err = unsafe { SetEntriesInAclW(1, &entry, old, &mut new) };
+    let result = match err {
+        0 => {
+            // SAFETY: `new` is the ACL just built; the path is NUL-terminated.
+            let set = unsafe { SetNamedSecurityInfoW(target.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), new, null()) };
+            if set == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(set as i32)) }
+        }
+        e => Err(io::Error::from_raw_os_error(e as i32)),
+    };
+    // SAFETY: both were allocated by the Win32 calls above and are freed once.
+    unsafe {
+        LocalFree(new.cast());
+        LocalFree(descriptor);
+    }
+    result
+}
+
+/// The ACL grants of one run. Dropping it removes them, so a run that fails still cleans up.
+pub struct Grants {
+    sid: Sid,
+    paths: Vec<PathBuf>,
+}
+
+impl Grants {
+    fn add(&mut self, path: &Path, access: u32) -> io::Result<()> {
+        edit_acl(path, self.sid.0, GRANT_ACCESS, access)?;
+        self.paths.push(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Best effort: a folder that cannot be edited stays as it was.
+    fn revoke(&mut self) {
+        for path in self.paths.drain(..) {
+            let _ = edit_acl(&path, self.sid.0, REVOKE_ACCESS, 0);
+        }
+    }
+}
+
+impl Drop for Grants {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+/// A running AppContainer process: its handle, and the grants removed when it ends.
+pub struct Process {
+    handle: OwnedHandle,
+    pid: u32,
+    grants: Grants,
+}
+
+/// The child as the rest of the harness sees it: the same fields and methods as `std::process::Child`.
+pub struct Child {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    proc: Proc,
+}
+
+enum Proc {
+    Host(std::process::Child),
+    Confined(Process),
+}
+
+impl Child {
+    /// A command that runs on the host (only after the user's explicit opt-in).
+    pub fn host(mut child: std::process::Child) -> Child {
+        Child { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(), proc: Proc::Host(child) }
+    }
+
+    pub fn id(&self) -> u32 {
+        match &self.proc {
+            Proc::Host(c) => c.id(),
+            Proc::Confined(p) => p.pid,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match &mut self.proc {
+            Proc::Host(c) => c.try_wait(),
+            Proc::Confined(p) => p.wait_for(0),
+        }
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        match &mut self.proc {
+            Proc::Host(c) => c.wait(),
+            Proc::Confined(p) => p.wait_for(INFINITE).map(|s| s.expect("an infinite wait returns a status")),
+        }
+    }
+}
+
+impl Process {
+    /// Waits up to `millis`; None while it still runs. The grants are removed once it has ended.
+    fn wait_for(&mut self, millis: u32) -> io::Result<Option<ExitStatus>> {
+        // SAFETY: the handle is the live process handle owned by this value.
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                // SAFETY: the handle is live and `code` is writable.
+                if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.grants.revoke();
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+/// What a `Command` asks for, read back for the launch. The command only carries the request; nothing runs through it.
+struct Request {
+    program: PathBuf,
+    command_line: Vec<u16>,
+    environment: Vec<u16>,
+    scratch: PathBuf,
+    read_folders: Vec<PathBuf>,
+}
+
+fn quote_into(out: &mut Vec<u16>, arg: &OsStr) {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let plain = !units.is_empty() && !units.iter().any(|&c| c == u16::from(b' ') || c == u16::from(b'\t') || c == u16::from(b'"'));
+    if plain {
+        out.extend(units);
+        return;
+    }
+    out.push(u16::from(b'"'));
+    let mut backslashes = 0usize;
+    for c in units {
+        if c == u16::from(b'\\') {
+            backslashes += 1;
+            continue;
+        }
+        let pad = if c == u16::from(b'"') { backslashes * 2 + 1 } else { backslashes };
+        out.extend(std::iter::repeat_n(u16::from(b'\\'), pad));
+        out.push(c);
+        backslashes = 0;
+    }
+    out.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
+    out.push(u16::from(b'"'));
+}
+
+/// The program as a path: a name is searched on PATH, with .exe and .com tried.
+fn resolve(program: &OsStr, path_var: Option<&OsStr>) -> io::Result<PathBuf> {
+    let direct = Path::new(program);
+    let has_dir = direct.components().count() > 1 || program.to_string_lossy().contains(':');
+    let dirs: Vec<PathBuf> = if has_dir { vec![PathBuf::new()] } else { std::env::split_paths(path_var.unwrap_or(OsStr::new(""))).collect() };
+    for dir in dirs {
+        for ext in ["", ".exe", ".com"] {
+            let mut name = program.to_os_string();
+            name.push(ext);
+            let candidate = if has_dir { PathBuf::from(name) } else { dir.join(name) };
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot find {}", program.to_string_lossy())))
+}
+
+/// The environment block: sorted `NAME=value` pairs, each NUL-ended, with one more NUL at the end.
+fn environment_block(command: &Command) -> Vec<u16> {
+    let mut pairs: Vec<(OsString, OsString)> =
+        command.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_os_string(), v.to_os_string()))).collect();
+    pairs.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in pairs {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn env_value(command: &Command, key: &str) -> Option<OsString> {
+    command.get_envs().find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key)).and_then(|(_, v)| v.map(ToOwned::to_owned))
+}
+
+/// The folders a run may read besides its own scratch: the program's folder, and the cargo and rustup folders that
+/// the command's environment names. The Windows system folder is skipped: AppContainer tokens can already read it.
+fn read_folders(program: &Path, command: &Command) -> Vec<PathBuf> {
+    let system = std::env::var_os("SystemRoot").map(|s| PathBuf::from(s).to_string_lossy().to_lowercase());
+    let mut folders: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
+    if let Some(cargo) = env_value(command, "CARGO_HOME") {
+        folders.push(PathBuf::from(&cargo).join("bin"));
+        folders.push(PathBuf::from(&cargo).join("registry"));
+    }
+    if let Some(rustup) = env_value(command, "RUSTUP_HOME") {
+        folders.push(PathBuf::from(rustup).join("toolchains"));
+    }
+    folders.retain(|f| f.is_dir() && !system.as_ref().is_some_and(|s| f.to_string_lossy().to_lowercase().starts_with(s.as_str())));
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+fn request(command: &Command) -> io::Result<Request> {
+    let path_var = env_value(command, "PATH").or_else(|| std::env::var_os("PATH"));
+    let program = resolve(command.get_program(), path_var.as_deref())?;
+    let mut command_line = Vec::new();
+    quote_into(&mut command_line, program.as_os_str());
+    for arg in command.get_args() {
+        command_line.push(u16::from(b' '));
+        quote_into(&mut command_line, arg);
+    }
+    command_line.push(0);
+    let scratch = env_value(command, "TMP")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("the command has no scratch folder (TMP)"))?;
+    let read_folders = read_folders(&program, command);
+    Ok(Request { environment: environment_block(command), command_line, scratch, read_folders, program })
+}
+
+/// One inheritable pipe: the child's end is inheritable, the parent's end is not.
+fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+    let (mut read, mut write) = (null_mut(), null_mut());
+    // SAFETY: both out-pointers are valid and the attributes live through the call.
+    if unsafe { CreatePipe(&mut read, &mut write, &attrs, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh handles that nothing else owns.
+    let (read, write) = unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) };
+    let (child_end, parent_end) = if child_reads { (read, write) } else { (write, read) };
+    // SAFETY: the parent end is a live handle; clearing its inherit flag keeps it out of the child.
+    if unsafe { SetHandleInformation(parent_end.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((child_end, parent_end))
+}
+
+/// What `spawn_suspended` creates: the process and its first thread, both still suspended.
+struct Started {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    pid: u32,
+}
+
+/// Starts the command in the AppContainer, inside a new job. Stdio is piped. Grants are made first and removed
+/// when the child ends (or when the launch fails).
+pub fn launch(command: &Command) -> io::Result<(Child, Tree)> {
+    let request = request(command)?;
+    let mut grants = Grants { sid: Sid::profile()?, paths: Vec::new() };
+    grants.add(&request.scratch, MODIFY)?;
+    for folder in &request.read_folders {
+        grants.add(folder, READ_AND_RUN)?;
+    }
+    // pipe() returns (the child's end, our end).
+    let (stdin_child, stdin) = pipe(true)?;
+    let (stdout_child, stdout) = pipe(false)?;
+    let (stderr_child, stderr) = pipe(false)?;
+    let inherited = [stdin_child.as_raw_handle(), stdout_child.as_raw_handle(), stderr_child.as_raw_handle()];
+    let tree = super::os::Tree::new()?;
+    let started = spawn_suspended(&request, grants.sid.0, &inherited);
+    // The child's ends must close here, or the pipes never reach end-of-file.
+    drop((stdin_child, stdout_child, stderr_child));
+    let started = started?;
+    tree.adopt(started.process.as_raw_handle())?;
+    // SAFETY: the thread is live and suspended; resuming it starts the child, now inside the job.
+    if unsafe { ResumeThread(started.thread.as_raw_handle()) } == u32::MAX {
+        let err = io::Error::last_os_error();
+        tree.kill();
+        return Err(err);
+    }
+    let child = Child {
+        stdin: Some(ChildStdin::from(stdin)),
+        stdout: Some(ChildStdout::from(stdout)),
+        stderr: Some(ChildStderr::from(stderr)),
+        proc: Proc::Confined(Process { handle: started.process, pid: started.pid, grants }),
+    };
+    Ok((child, tree))
+}
+
+/// CreateProcessW with the AppContainer (no capability SIDs), the three stdio handles, and nothing else inherited.
+fn spawn_suspended(request: &Request, sid: *mut std::ffi::c_void, inherited: &[HANDLE; 3]) -> io::Result<Started> {
+    let mut capabilities = SECURITY_CAPABILITIES { AppContainerSid: sid, Capabilities: null_mut::<SID_AND_ATTRIBUTES>(), CapabilityCount: 0, Reserved: 0 };
+    let mut size = 0usize;
+    // SAFETY: a size query: a null list with two attributes reports the bytes needed.
+    unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
+    // SAFETY: `buffer` holds `size` bytes, aligned for pointers.
+    if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = attach_and_create(request, list, &mut capabilities, inherited);
+    // SAFETY: the list was initialised above and is deleted once.
+    unsafe { DeleteProcThreadAttributeList(list) };
+    result
+}
+
+fn attach_and_create(
+    request: &Request,
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    capabilities: &mut SECURITY_CAPABILITIES,
+    inherited: &[HANDLE; 3],
+) -> io::Result<Started> {
+    // SAFETY: the list has room for two attributes; the values live until CreateProcessW returns.
+    let ok = unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+            (capabilities as *mut SECURITY_CAPABILITIES).cast(),
+            size_of::<SECURITY_CAPABILITIES>(),
+            null_mut(),
+            null(),
+        ) != 0
+            && UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherited.as_ptr().cast(),
+                size_of_val(inherited),
+                null_mut(),
+                null(),
+            ) != 0
+    };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a plain C struct for which all zeroes is the default.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inherited[0];
+    startup.StartupInfo.hStdOutput = inherited[1];
+    startup.StartupInfo.hStdError = inherited[2];
+    startup.lpAttributeList = list;
+    let application = wide(request.program.as_os_str());
+    let scratch = wide(request.scratch.as_os_str());
+    let mut command_line = request.command_line.clone();
+    // SAFETY: plain C struct, all zeroes is valid for PROCESS_INFORMATION; filled by CreateProcessW on success.
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    // SAFETY: every pointer is to a NUL-terminated block or a struct that lives through the call; handles are inherited
+    // only through the handle list above.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags,
+            request.environment.as_ptr().cast(),
+            scratch.as_ptr(),
+            (&startup as *const STARTUPINFOEXW).cast(),
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW returned fresh handles that nothing else owns.
+    let (process, thread) = unsafe { (OwnedHandle::from_raw_handle(info.hProcess), OwnedHandle::from_raw_handle(info.hThread)) };
+    Ok(Started { process, thread, pid: info.dwProcessId })
+}
