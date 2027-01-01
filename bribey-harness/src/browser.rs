@@ -311,15 +311,6 @@ enum Op {
     Eval(String),
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-mod imp {
-    use super::*;
-
-    pub(super) fn run(_: Op, _: &Path, _: &dyn Fn(&str) -> Result<String, String>, _: &mut dyn FnMut() -> Result<(), String>, _: &AtomicBool) -> Result<String, String> {
-        Err("browser tools are not built for this platform yet".into())
-    }
-}
-
 #[cfg(any(target_os = "linux", windows))]
 mod imp {
     use std::fs;
