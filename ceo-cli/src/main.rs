@@ -1,0 +1,574 @@
+//! bribey: terminal front end. Parses commands, picks a provider, and drives the harness.
+//! Usage:
+//!   bribey [--version] [--help]
+//!   bribey chat  [--provider NAME]
+//!   bribey ask   [--provider NAME] TEXT
+//!   bribey run   --workspace DIR --goal TEXT --check CMD --allow PATH ...
+//!   bribey models | login NAME | setup | key set|list|remove | doctor | stats [--ledger FILE]
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ceo_core::{Message, Role};
+use ceo_providers::{default_profiles, Profile, ProviderModel};
+
+mod agent;
+mod context;
+mod diagnostics;
+mod connect;
+mod keys_cmd;
+mod memory;
+mod tui;
+mod run_cmd;
+
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(crate) fn find(name: &str) -> Result<Profile, String> {
+    default_profiles()
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| format!("unknown provider {name}; run `ceo models`"))
+}
+
+/// Running token totals for one chat session. Missing counts are kept as unknown, never added as zero.
+#[derive(Default)]
+pub(crate) struct Totals {
+    fresh_in: u64,
+    cached: u64,
+    out: u64,
+    unreported_replies: u32,
+}
+
+impl Totals {
+    pub(crate) fn add(&mut self, reply: &ceo_core::Reply) {
+        match (reply.prompt_tokens, reply.completion_tokens) {
+            (Some(i), Some(o)) => {
+                self.fresh_in += i;
+                self.out += o;
+                self.cached += reply.cached_prompt_tokens.unwrap_or(0);
+            }
+            _ => self.unreported_replies += 1,
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        let unknown = if self.unreported_replies > 0 { format!(", {} reply(ies) unreported", self.unreported_replies) } else { String::new() };
+        format!("session: {} in / {} out / {} cached{unknown}", self.fresh_in, self.out, self.cached)
+    }
+}
+
+fn usage_line(p: &Profile, shown_model: &str, reply: &ceo_core::Reply, took: Duration) -> String {
+    let counts = match (reply.prompt_tokens, reply.completion_tokens) {
+        (Some(i), Some(o)) => format!("{i} in / {o} out"),
+        _ => "tokens not reported".into(),
+    };
+    format!("[{} · {:?} · {} · {counts} · {:.2}s]", p.name, p.access, shown_model, took.as_secs_f64())
+}
+
+/// The model that answers. A local server that does not list the configured name answers with what it has loaded.
+pub(crate) fn shown_model(p: &Profile) -> String {
+    if p.access != ceo_providers::Access::Local {
+        return p.model.clone();
+    }
+    let ids = p.list_models().unwrap_or_default();
+    let name = ids.iter().find(|id| **id == p.model).or_else(|| ids.first()).unwrap_or(&p.model);
+    name.rsplit('/').next().unwrap_or(name).to_string()
+}
+
+fn cmd_models() {
+    for p in default_profiles() {
+        match p.ready() {
+            Ok(why) => println!("{:12} {:14?} {:22} ready      {why}", p.name, p.access, p.model),
+            Err(why) => println!("{:12} {:14?} {:22} not ready  {why}", p.name, p.access, p.model),
+        }
+    }
+}
+
+/// Guided sign-in. Subscription routes run the vendor's own login in this terminal, then re-check.
+/// API keys stay in the environment: Bribey never writes them to disk.
+pub(crate) fn cmd_login(name: &str) -> Result<(), String> {
+    login(name, None)
+}
+
+/// `email` pre-fills the vendor's sign-in page where the vendor CLI supports it (Claude only).
+pub(crate) fn login(name: &str, email: Option<&str>) -> Result<(), String> {
+    let p = find(name)?;
+    match p.login_command() {
+        Some((bin, mut args)) => {
+            if let Some(e) = email.filter(|_| p.wire == ceo_providers::Wire::ClaudeCli) {
+                args.push(format!("--email={e}"));
+            }
+            if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+                return Err(format!("run `{bin} {}` in a terminal to sign in", args.join(" ")));
+            }
+            println!("starting `{bin} {}` (follow its prompts)...", args.join(" "));
+            let mut command = std::process::Command::new(&bin);
+            ceo_providers::scrub_env(&mut command);
+            let status = command.args(&args).status().map_err(|e| format!("cannot start {bin}: {e}"))?;
+            if !status.success() {
+                return Err(format!("`{bin}` did not finish signing in"));
+            }
+        }
+        None if p.access == ceo_providers::Access::Api => {
+            println!("API keys live in the encrypted vault (bribey key set NAME) or in environment variables.");
+            println!("Set it in your shell, then run `bribey setup`:");
+            println!("  export {}=<your key>", p.key_env);
+        }
+        None if p.access == ceo_providers::Access::Subscription => {
+            println!("{} has no automatic sign-in. Do this, then run `bribey login {}` again:", p.name, p.name);
+            println!("  {}", p.sign_in_hint());
+        }
+        None => {
+            println!("{} is a local server, not a sign-in. Start it, then run `bribey setup`:", p.name);
+            println!("  {}", p.sign_in_hint());
+        }
+    }
+    match p.ready() {
+        Ok(why) => println!("[ready] {}: {why}", p.name),
+        Err(why) => println!("[not ready] {}: {why}", p.name),
+    }
+    Ok(())
+}
+
+/// Lists every route with its state, its models, and the next step. Probes run concurrently, each with a timeout,
+/// so one slow or dead server cannot hold up the others.
+fn cmd_setup() -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    rt.block_on(setup_async())
+}
+
+async fn setup_async() -> Result<(), String> {
+    use tokio::task::JoinSet;
+    use std::time::Duration;
+
+    let profiles = default_profiles();
+    let mut probes = JoinSet::new();
+    for (i, p) in profiles.iter().cloned().enumerate() {
+        probes.spawn(async move {
+            let job = tokio::task::spawn_blocking(move || (p.ready(), p.list_models()));
+            // None means the probe timed out or panicked; the route is then reported as not answering.
+            let done = tokio::time::timeout(Duration::from_secs(10), job).await.ok().and_then(|r| r.ok());
+            (i, done)
+        });
+    }
+    type Probe = (Result<String, String>, Result<Vec<String>, String>);
+    let mut results: Vec<Option<Probe>> = (0..profiles.len()).map(|_| None).collect();
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((i, done)) = joined {
+            results[i] = done;
+        }
+    }
+    let scan = tokio::task::spawn_blocking(find_model_files);
+
+    let mut ready = 0;
+    for (p, result) in profiles.iter().zip(results) {
+        match result {
+            Some((Ok(why), models)) => {
+                ready += 1;
+                println!("[ready]     {:12} {:14?} {:22} {why}", p.name, p.access, p.model);
+                match models {
+                    Ok(ids) if !ids.is_empty() => println!("            models: {}", short_names(&ids, 4)),
+                    Ok(_) => println!("            models: none listed"),
+                    Err(e) => println!("            models: could not list ({e})"),
+                }
+            }
+            Some((Err(why), _)) => {
+                println!("[not ready] {:12} {:14?} {:22} {why}", p.name, p.access, p.model);
+                println!("            to sign in: {}", p.sign_in_hint());
+            }
+            None => {
+                println!("[not ready] {:12} {:14?} {:22} no answer within 10 s", p.name, p.access, p.model);
+                println!("            to sign in: {}", p.sign_in_hint());
+            }
+        }
+    }
+    let files = scan.await.map_err(|e| e.to_string())?;
+    if !files.is_empty() {
+        println!("model files on this machine (not necessarily loaded):");
+        for (path, mb) in files.iter().take(8) {
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            println!("  {name} ({mb} MB)");
+        }
+    }
+    println!("(sign-in state is checked live; a subscription route is ready only when its CLI reports a signed-in account)");
+    println!("{ready} route(s) ready. Pick one with `bribey run --provider NAME` or `/use NAME` in chat.");
+    Ok(())
+}
+
+fn short_names(ids: &[String], n: usize) -> String {
+    ids.iter().take(n).map(|m| m.rsplit('/').next().unwrap_or(m).to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Finds GGUF model files in the usual download locations. Depth-limited, read-only, and never opens the files.
+/// Stores which account a route signs in with. Only the email is written, never a key or token.
+pub(crate) fn save_account(route: &str, email: &str) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
+    let dir = home.join(".config/bribey");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("accounts.toml");
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{route} =")))
+        .map(String::from)
+        .collect();
+    lines.push(format!("{route} = \"{email}\""));
+    std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+}
+
+pub(crate) fn find_model_files() -> Vec<(String, u64)> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return vec![] };
+    let roots = [home.join(".cache/huggingface/hub"), home.join("models"), home.join(".unsloth")];
+    let mut found = Vec::new();
+    for root in roots {
+        walk(&root, 0, &mut found);
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.1));
+    found
+}
+
+fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, u64)>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            walk(&path, depth + 1, out);
+        } else if path.extension().is_some_and(|x| x == "gguf") {
+            // Follow symlinks: Hugging Face cache entries are links to the real blobs.
+            let mb = std::fs::metadata(&path).map(|m| m.len() / 1_048_576).unwrap_or(0);
+            out.push((path.display().to_string(), mb));
+        }
+    }
+}
+
+/// One question, with the history compacted to what the route can take. The time includes any summary call.
+pub(crate) fn ask_once(model: &mut ProviderModel, history: &[Message], summary: &mut context::Summary, text: &str) -> (context::Asked, Duration) {
+    let started = Instant::now();
+    let profile = model.profile.clone();
+    let dir = std::env::current_dir().unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let intro = || context::intro(&profile, &dir, home.as_deref(), memory::home().as_deref());
+    let asked = context::ask(model, &profile, &intro, history, summary, text);
+    (asked, started.elapsed())
+}
+
+fn cmd_ask(provider: &str, text: &str) -> Result<(), String> {
+    let profile = find(provider)?;
+    let mut model = ProviderModel::new(profile.clone(), TIMEOUT);
+    let (asked, took) = ask_once(&mut model, &[], &mut Default::default(), text);
+    let reply = asked.reply?;
+    println!("{}", reply.text);
+    eprintln!("{}", usage_line(&profile, &shown_model(&profile), &reply, took));
+    if let Some(s) = &model.served_by {
+        eprintln!("served by {s}");
+    }
+    Ok(())
+}
+
+/// A switch succeeds only when the target profile exists and is ready, so a switch never fails later at ask time.
+pub(crate) fn switch_target(name: &str) -> Result<Profile, String> {
+    switch_with(name, |p| p.ready())
+}
+
+fn switch_with(name: &str, ready: impl Fn(&Profile) -> Result<String, String>) -> Result<Profile, String> {
+    if name.is_empty() {
+        return Err("usage: /use NAME".into());
+    }
+    let p = find(name)?;
+    ready(&p).map_err(|why| format!("cannot use {}: {why}", p.name))?;
+    Ok(p)
+}
+
+/// The route an opened session starts on: the local model if it answers, else the first route that is ready.
+fn default_route() -> String {
+    let profiles = default_profiles();
+    profiles
+        .iter()
+        .find(|p| p.name == "local" && p.ready().is_ok())
+        .or_else(|| profiles.iter().find(|p| p.ready().is_ok()))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "local".into())
+}
+
+fn cmd_chat(provider: &str) -> Result<(), String> {
+    if io::IsTerminal::is_terminal(&io::stdin()) && io::IsTerminal::is_terminal(&io::stdout()) {
+        return tui::run(provider);
+    }
+    let mut profile = find(provider)?;
+    let mut model = ProviderModel::new(profile.clone(), TIMEOUT);
+    let mut history: Vec<Message> = Vec::new();
+    let mut summary = context::Summary::default();
+    let mut shown = shown_model(&profile);
+    let mut totals = Totals::default();
+    println!("Bribey {} · {} · {}", env!("CARGO_PKG_VERSION"), profile.name, shown);
+    println!("type a message to ask; /use NAME switches route, /models lists them, /help for more, /exit to quit");
+    let stdin = io::stdin();
+    loop {
+        print!("bribey> ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            println!();
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/exit" | "/quit" => break,
+            "/help" => println!("/use NAME  switch route (refused if not ready)\n/models    list routes and their state\n/clear     start a new conversation\n/exit      quit"),
+            "/models" => cmd_models(),
+            "/clear" => {
+                history.clear();
+                summary = Default::default();
+                println!("conversation cleared");
+            }
+            l if l.starts_with("/use ") => {
+                match switch_target(l[5..].trim()) {
+                    Ok(p) => {
+                        profile = p;
+                        model = ProviderModel::new(profile.clone(), TIMEOUT);
+                        shown = shown_model(&profile);
+                        history.clear();
+                        summary = Default::default();
+                        println!("provider: {} · {} (conversation cleared)", profile.name, shown);
+                    }
+                    // A refused switch keeps the current provider and conversation.
+                    Err(e) => println!("{e}; still on {}", profile.name),
+                }
+            }
+            l if l.starts_with('/') => println!("unknown command {l}"),
+            text => {
+                let root = std::env::current_dir().map_err(|e| e.to_string())?;
+                let mut approve = |q: &str| ceo_harness::Approver::approve(&mut ceo_harness::TerminalApprover, q);
+                let mut ui = agent::Ui { approve: &mut approve, note: &mut |n| println!("{n}"), plan: &mut |_| {} };
+                let mode = ceo_harness::permission::mode();
+                let (asked, took) = agent::turn(&mut model, &history, &mut summary, text, mode, &root, &mut ui, &Default::default());
+                asked.notes.iter().for_each(|n| println!("{n}"));
+                asked.spent.iter().for_each(|r| totals.add(r));
+                match asked.reply {
+                    Ok(reply) => {
+                        println!("{}", reply.text);
+                        totals.add(&reply);
+                        println!("{}", usage_line(&profile, &shown, &reply, took));
+                        println!("{}", totals.line());
+                        history.push(Message { role: Role::User, content: text.to_string() });
+                        history.push(Message { role: Role::Assistant, content: reply.text });
+                    }
+                    Err(e) => println!("error from {}: {e}", profile.name),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<i32, String> {
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("bribey {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        _ => {}
+    }
+    // `bribey` with no arguments opens the interactive session, like typing `claude`.
+    if args.first().map(String::as_str) == Some("key") {
+        return keys_cmd::cmd(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("undo") {
+        return cmd_undo(&args[1..]).map(|_| 0);
+    }
+    keys_cmd::unlock_if_stored();
+    if args.is_empty() {
+        return tui::run(&default_route()).map(|_| 0);
+    }
+    if args.first().map(String::as_str) == Some("run") {
+        return cmd_run(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("doctor") {
+        return diagnostics::doctor().map(|_| 0);
+    }
+    if args.first().map(String::as_str) == Some("stats") {
+        return diagnostics::stats(&args[1..]).map(|_| 0);
+    }
+    let mut provider = "local".to_string();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--provider" {
+            provider = args.get(i + 1).cloned().ok_or("--provider needs a name")?;
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    match rest.first().map(String::as_str) {
+        Some("models") => {
+            cmd_models();
+            Ok(0)
+        }
+        Some("login") => match rest.get(1) {
+            Some(name) => cmd_login(name).map(|_| 0),
+            None => Err("usage: bribey login NAME".into()),
+        },
+        Some("setup") => cmd_setup().map(|_| 0),
+        Some("ask") if rest.len() >= 2 => cmd_ask(&provider, &rest[1..].join(" ")).map(|_| 0),
+        Some("chat") => cmd_chat(&provider).map(|_| 0),
+        _ => Err(USAGE.into()),
+    }
+}
+
+const USAGE: &str = "usage:
+  bribey                       interactive session (same as chat in a terminal)
+  bribey chat  [--provider NAME]
+  bribey ask   [--provider NAME] TEXT
+  bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
+               --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
+               [--allow-new-files] [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+  bribey undo RUN_ID           restore what an applied run replaced (from the folder holding runs/)
+  bribey models
+  bribey login NAME
+  bribey setup
+  bribey key set NAME | key list | key remove NAME
+  bribey doctor
+  bribey stats [--ledger FILE]
+  bribey --version
+
+in the session, /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what a task may do;
+rules: ~/.config/bribey/permissions.toml and DIR/.bribey/permissions.toml
+memory: saved automatically from chat; /memory lists it; notes in ~/.config/bribey/memory/";
+
+fn cmd_undo(args: &[String]) -> Result<(), String> {
+    let [id] = args else { return Err("usage: bribey undo RUN_ID".into()) };
+    let files = ceo_harness::changes::undo(std::path::Path::new("runs"), id)?;
+    match files.is_empty() {
+        true => println!("nothing to restore: the files are already as before the run"),
+        false => println!("restored: {}", files.join(", ")),
+    }
+    Ok(())
+}
+
+/// Split a check string on spaces. No shell: quotes and pipes are not interpreted.
+fn cmd_run(args: &[String]) -> Result<i32, String> {
+    let mut r = run_cmd::RunArgs {
+        provider: "local".into(),
+        workspace: PathBuf::new(),
+        goal: String::new(),
+        checks: vec![],
+        allowed: vec![],
+        protected: vec![],
+        apply: false,
+        allow_new_files: false,
+        allow_delete: false,
+        require_sandbox: false,
+        max_steps: 12,
+        skills_dir: PathBuf::from("skills"),
+        keep_recent: None,
+        token_budget: None,
+        time_limit: None,
+        old_bytes: None,
+        patch: None,
+    };
+    let mut it2 = args.iter();
+    while let Some(flag) = it2.next() {
+        match flag.as_str() {
+            "--provider" => r.provider = it2.next().cloned().ok_or("--provider needs a value")?,
+            "--workspace" => r.workspace = PathBuf::from(it2.next().cloned().ok_or("--workspace needs a value")?),
+            "--goal" => r.goal = it2.next().cloned().ok_or("--goal needs a value")?,
+            "--check" => {
+                let s = it2.next().cloned().ok_or("--check needs a value")?;
+                r.checks.push(s.split_whitespace().map(String::from).collect());
+            }
+            "--allow" => r.allowed.push(it2.next().cloned().ok_or("--allow needs a value")?),
+            "--protect" => r.protected.push(it2.next().cloned().ok_or("--protect needs a value")?),
+            "--apply" => r.apply = true,
+            "--allow-new-files" => r.allow_new_files = true,
+            "--keep-recent" => r.keep_recent = it2.next().and_then(|v| v.parse().ok()),
+            "--token-budget" => r.token_budget = it2.next().and_then(|v| v.parse().ok()),
+            "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),
+            "--old-bytes" => r.old_bytes = it2.next().and_then(|v| v.parse().ok()),
+            "--allow-delete" => r.allow_delete = true,
+            "--require-sandbox" => r.require_sandbox = true,
+            "--allow-unsandboxed-checks" => ceo_harness::verify::allow_unsandboxed(),
+            "--patch" => r.patch = Some(PathBuf::from(it2.next().cloned().ok_or("--patch needs a file")?)),
+            "--max-steps" => r.max_steps = it2.next().and_then(|v| v.parse().ok()).ok_or("--max-steps needs a number")?,
+            "--skills" => r.skills_dir = PathBuf::from(it2.next().cloned().ok_or("--skills needs a value")?),
+            other => return Err(format!("unknown option {other}\n{USAGE}")),
+        }
+    }
+    if r.workspace.as_os_str().is_empty() || r.goal.is_empty() || r.allowed.is_empty() {
+        return Err(format!("run needs --workspace, --goal and at least one --allow\n{USAGE}"));
+    }
+    run_cmd::run(r)
+}
+
+fn main() {
+    // Other processes cannot read this one's memory (and no core dump holds the passphrase or keys).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn empty_name_is_a_usage_error() {
+        assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /use NAME");
+    }
+
+    #[test]
+    fn unknown_name_is_refused() {
+        assert!(switch_with("no-such-provider", |_| Ok(String::new())).unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn unready_provider_is_refused_with_its_reason() {
+        let err = switch_with("openai", |_| Err("set OPENAI_API_KEY".into())).unwrap_err();
+        assert_eq!(err, "cannot use openai: set OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn a_local_server_with_several_models_shows_the_chosen_one() {
+        use std::io::Read;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p = find("local").unwrap();
+        p.url = format!("http://{}/v1", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let _ = c.read(&mut [0; 2048]);
+                let body = r#"{"data":[{"id":"first"},{"id":"dir/second"}]}"#;
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        p.model = "dir/second".into();
+        assert_eq!(shown_model(&p), "second");
+        p.model = "not-listed".into();
+        assert_eq!(shown_model(&p), "first");
+    }
+
+    #[test]
+    fn ready_provider_is_accepted() {
+        assert_eq!(switch_with("local", |_| Ok("ok".into())).unwrap().name, "local");
+    }
+}

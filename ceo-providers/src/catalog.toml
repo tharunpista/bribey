@@ -1,0 +1,299 @@
+# Built-in provider catalog. A user file (see catalog::user_path) adds entries or replaces them by name.
+# access: api | local | subscription
+# wire:   openai | anthropic | claude-cli | codex-cli | generic-cli
+# generic-cli runs `bin` with `args`; the text {prompt} is replaced by the conversation. Set unverified = true
+# for a CLI whose flags are not yet confirmed on this machine; such a route is never reported ready.
+
+[[provider]]
+name = "local"
+access = "local"
+wire = "openai"
+model = "local"
+url = "http://127.0.0.1:8080/v1"
+hint = "start a local OpenAI-compatible server, for example: llama-server -m MODEL.gguf --port 8080"
+
+[[provider]]
+name = "ollama"
+access = "local"
+wire = "openai"
+model = "ollama"
+url = "http://127.0.0.1:11434/v1"
+hint = "start Ollama (ollama serve) and pull a model (ollama pull MODEL)"
+
+[[provider]]
+name = "lmstudio"
+access = "local"
+wire = "openai"
+model = "lmstudio"
+url = "http://127.0.0.1:1234/v1"
+hint = "start LM Studio's local server and load a model"
+
+[[provider]]
+name = "openai"
+access = "api"
+wire = "openai"
+model = "gpt-4.1-mini"
+url = "https://api.openai.com/v1"
+key_env = "OPENAI_API_KEY"
+hint = "create a key at platform.openai.com, then export OPENAI_API_KEY"
+
+[[provider]]
+name = "anthropic"
+access = "api"
+wire = "anthropic"
+model = "claude-sonnet-5-6"
+url = "https://api.anthropic.com/v1"
+key_env = "ANTHROPIC_API_KEY"
+hint = "create a key at console.anthropic.com, then export ANTHROPIC_API_KEY"
+
+[[provider]]
+name = "deepseek"
+access = "api"
+wire = "openai"
+model = "deepseek-chat"
+url = "https://api.deepseek.com/v1"
+key_env = "DEEPSEEK_API_KEY"
+hint = "create a key at platform.deepseek.com, then export DEEPSEEK_API_KEY"
+
+[[provider]]
+name = "moonshot"
+access = "api"
+wire = "openai"
+model = "kimi-k2-0905-preview"
+url = "https://api.moonshot.ai/v1"
+key_env = "MOONSHOT_API_KEY"
+hint = "create a key at platform.moonshot.ai, then export MOONSHOT_API_KEY; check the model name for your account"
+
+[[provider]]
+name = "gemini-api"
+access = "api"
+wire = "openai"
+model = "gemini-2.5-flash"
+url = "https://generativelanguage.googleapis.com/v1beta/openai"
+key_env = "GEMINI_API_KEY"
+hint = "create a key in Google AI Studio, then export GEMINI_API_KEY"
+
+[[provider]]
+name = "claude-sub"
+access = "subscription"
+wire = "claude-cli"
+bin = "claude"
+model = "claude-cli-default"
+login = ["claude", "auth", "login"]
+
+[[provider]]
+name = "codex-sub"
+access = "subscription"
+wire = "codex-cli"
+bin = "codex"
+model = "codex-cli-default"
+login = ["codex", "login"]
+
+[[provider]]
+name = "gemini-sub"
+access = "subscription"
+wire = "generic-cli"
+bin = "gemini"
+model = "gemini-cli-default"
+args = ["-p", "{prompt}", "--approval-mode", "plan"]
+auth_file = "~/.gemini/oauth_creds.json"
+unverified = true
+hint = "Gemini CLI refused a personal sign-in on this machine: 'no longer supported for Gemini Code Assist for individuals', and points to Antigravity (antigravity.google). Use gemini-api with a key, or set up Antigravity and then set args in providers.toml"
+
+[[provider]]
+name = "kimi-sub"
+access = "subscription"
+wire = "generic-cli"
+bin = "kimi"
+model = "kimi-cli-default"
+args = []
+unverified = true
+hint = "install the Kimi Code CLI, run `kimi`, then /login; then set args in providers.toml (the non-interactive flags are not verified here)"
+
+# ---- API routes added in step 2. Base URLs and key names taken from vendor docs search results; model ids are
+# marked in their hints where they still need a check against the live model list. ----
+
+[[provider]]
+name = "xai"
+access = "api"
+wire = "openai"
+model = "grok-4.7"
+url = "https://api.x.ai/v1"
+key_env = "XAI_API_KEY"
+hint = "create a key at console.x.ai, then export XAI_API_KEY; model grok-4.7 per docs.x.ai release notes"
+
+[[provider]]
+name = "nvidia"
+access = "api"
+wire = "openai"
+model = "nvidia/llama-3.3-nemotron-super-49b-v1"
+url = "https://integrate.api.nvidia.com/v1"
+key_env = "NVIDIA_API_KEY"
+hint = "create a key at build.nvidia.com/settings, then export NVIDIA_API_KEY; confirm the model id on build.nvidia.com"
+
+[[provider]]
+name = "mistral"
+access = "api"
+wire = "openai"
+model = "mistral-large-latest"
+url = "https://api.mistral.ai/v1"
+key_env = "MISTRAL_API_KEY"
+hint = "create a key at console.mistral.ai, then export MISTRAL_API_KEY"
+
+[[provider]]
+name = "openrouter"
+access = "api"
+wire = "openai"
+model = "openrouter/auto"
+url = "https://openrouter.ai/api/v1"
+key_env = "OPENROUTER_API_KEY"
+hint = "create a key at openrouter.ai/keys, then export OPENROUTER_API_KEY"
+
+[[provider]]
+name = "groq"
+access = "api"
+wire = "openai"
+model = "llama-3.3-70b-versatile"
+url = "https://api.groq.com/openai/v1"
+key_env = "GROQ_API_KEY"
+hint = "create a key at console.groq.com, then export GROQ_API_KEY"
+
+[[provider]]
+name = "together"
+access = "api"
+wire = "openai"
+model = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+url = "https://api.together.ai/v1"
+key_env = "TOGETHER_API_KEY"
+hint = "create a key at api.together.ai, then export TOGETHER_API_KEY; the docs use api.together.ai, not the older .xyz host; confirm the model id"
+
+[[provider]]
+name = "fireworks"
+access = "api"
+wire = "openai"
+model = "accounts/fireworks/models/llama-v3p3-70b-instruct"
+url = "https://api.fireworks.ai/inference/v1"
+key_env = "FIREWORKS_API_KEY"
+hint = "create a key at fireworks.ai, then export FIREWORKS_API_KEY"
+
+[[provider]]
+name = "perplexity"
+access = "api"
+wire = "openai"
+model = "sonar"
+url = "https://api.perplexity.ai"
+key_env = "PERPLEXITY_API_KEY"
+hint = "create a key in the Perplexity API console, then export PERPLEXITY_API_KEY"
+
+[[provider]]
+name = "cohere"
+access = "api"
+wire = "openai"
+model = "command-a-03-2025"
+url = "https://api.cohere.ai/compatibility/v1"
+key_env = "COHERE_API_KEY"
+hint = "Cohere's OpenAI compatibility endpoint (chat only); create a key at dashboard.cohere.com, then export COHERE_API_KEY; confirm the model id"
+
+[[provider]]
+name = "dashscope"
+access = "api"
+wire = "openai"
+model = "qwen-plus"
+url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+key_env = "DASHSCOPE_API_KEY"
+hint = "Singapore (international) region: create a key in Model Studio and export DASHSCOPE_API_KEY; keys differ by region, so the endpoint must match the key"
+
+[[provider]]
+name = "zhipu"
+access = "api"
+wire = "openai"
+model = "glm-4.6"
+url = "https://open.bigmodel.cn/api/paas/v4"
+key_env = "ZHIPU_API_KEY"
+hint = "BigModel (mainland China) endpoint: create a key at open.bigmodel.cn and export ZHIPU_API_KEY; the international Z.ai endpoint is a different root (api.z.ai/api/paas/v4)"
+
+[[provider]]
+name = "bedrock"
+access = "api"
+wire = "openai"
+model = "openai.gpt-oss-120b"
+url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+key_env = "AWS_BEARER_TOKEN_BEDROCK"
+unverified = true
+hint = "Amazon Bedrock OpenAI-compatible endpoint with a Bedrock API key (export AWS_BEARER_TOKEN_BEDROCK). Set url to your region and model to a model enabled in your account; then set unverified = false in providers.toml. SigV4 signing (IAM keys) is not implemented."
+
+[[provider]]
+name = "azure-openai"
+access = "api"
+wire = "openai"
+model = "gpt-4.1-mini"
+url = "https://YOUR-RESOURCE.openai.azure.com/openai/deployments/YOUR-DEPLOYMENT?api-version=2024-10-21"
+key_env = "AZURE_OPENAI_API_KEY"
+auth_header = "api-key"
+unverified = true
+hint = "Azure OpenAI: replace YOUR-RESOURCE and YOUR-DEPLOYMENT in providers.toml, export AZURE_OPENAI_API_KEY; the model field is informational (Azure routes by deployment). Then set unverified = false."
+
+[[provider]]
+name = "vertex"
+access = "api"
+wire = "openai"
+model = "google/gemini-2.5-flash"
+url = "https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION/endpoints/openapi"
+token_cmd = ["gcloud", "auth", "print-access-token"]
+login = ["gcloud", "auth", "login"]
+unverified = true
+hint = "Google Vertex AI: run `gcloud auth login`, set LOCATION and PROJECT in providers.toml, then set unverified = false. The bearer token is read from gcloud at each request and never stored."
+
+# ---- Subscription CLIs added in step 2. None of these is confirmed on this machine. ----
+
+[[provider]]
+name = "antigravity-sub"
+access = "subscription"
+wire = "generic-cli"
+bin = "~/.gemini/bin/agy"
+model = "antigravity-cli-default"
+args = ["-p", "{prompt}", "--output-format", "text"]
+login = ["~/.gemini/bin/agy", "login"]
+status = ["~/.gemini/bin/agy", "login", "--status"]
+hint = "sign in with `agy login` (use --no-browser to paste the code instead); the route was tested with a one-line prompt on agy 1.6.1"
+
+[[provider]]
+name = "grok-sub"
+access = "subscription"
+wire = "generic-cli"
+bin = "grok"
+model = "grok-cli-default"
+args = ["-p", "{prompt}"]
+login = ["grok", "login"]
+unverified = true
+hint = "Grok Build CLI (docs.x.ai/build/cli). Headless `grok -p PROMPT` is documented; `grok login` (or --device-auth) signs in, and SuperGrok may be needed. Set unverified = false in providers.toml after one manual check"
+
+[[provider]]
+name = "qwen-sub"
+access = "subscription"
+wire = "generic-cli"
+bin = "qwen"
+model = "qwen-code-default"
+args = ["-p", "{prompt}"]
+unverified = true
+hint = "Qwen Code: `qwen -p PROMPT` is documented for headless use, but its docs say headless runs need an API key rather than the subscription login. Set unverified = false in providers.toml after one manual check"
+
+[[provider]]
+name = "qwen4-local"
+access = "local"
+wire = "gguf"
+model = "Qwen4-35B-A3B-UD-IQ2_XS"
+model_path = "~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"
+n_gpu_layers = 0
+n_ctx = 4096
+hint = "loads the GGUF file inside Bribey; no server is needed"
+
+[[provider]]
+name = "gguf"
+access = "local"
+wire = "gguf"
+model = "gguf"
+model_path = ""
+n_gpu_layers = 0
+n_ctx = 4096
+hint = "use /model to pick a GGUF file found on this machine"

@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["ceo-core", "ceo-vault", "ceo-providers", "ceo-harness", "ceo-cli"]
+
+# Keep build output small: no debug info in dev builds, stripped release binary.
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

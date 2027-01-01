@@ -1,0 +1,10 @@
+name = "fix-failing-test"
+version = 1
+description = "Make a failing test pass by changing the implementation, never the test."
+triggers = ["fix", "bug", "failing", "broken", "wrong"]
+guidance = """
+1. Read the failing test first to learn the expected behaviour.
+2. Search for the function it calls; read only that function.
+3. Make the smallest edit that fixes the root cause. Do not special-case the test values.
+4. Run the checks, then finish.
+"""

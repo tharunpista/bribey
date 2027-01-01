@@ -1,0 +1,10 @@
+name = "implement-function"
+version = 1
+description = "Write a function that a test or the goal specifies, in the file the goal names."
+triggers = ["implement", "write", "add", "create"]
+guidance = """
+1. Read the file that will hold the function and its tests, if any.
+2. Write the whole function body in one edit replacing the stub.
+3. Run the checks. If they fail, read the output and make one targeted edit.
+4. Finish only after the checks pass.
+"""

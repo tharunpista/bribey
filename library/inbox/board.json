@@ -1,0 +1,65 @@
+[
+  {
+    "id": "dom-text",
+    "tags": [
+      "javascript",
+      "dom",
+      "safe",
+      "task",
+      "labels",
+      "textContent"
+    ],
+    "key_points": [
+      "Render task labels as literal text with textContent."
+    ],
+    "detail": "Set textContent on a dedicated span. Verify that markup in the label appears as text and creates no new element.",
+    "source": "https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent",
+    "check": "literal"
+  },
+  {
+    "id": "board-storage",
+    "tags": [
+      "javascript",
+      "persistence",
+      "localStorage",
+      "offline",
+      "reload"
+    ],
+    "key_points": [
+      "Store JSON strings and reload them from the same origin."
+    ],
+    "detail": "Use a stable HTTP origin for local testing. Serialize the list after each change. Handle storage errors and avoid relying on file URL behavior.",
+    "source": "https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage",
+    "check": "reload"
+  },
+  {
+    "id": "native-button",
+    "tags": [
+      "javascript",
+      "accessibility",
+      "button",
+      "keyboard"
+    ],
+    "key_points": [
+      "Give native buttons a concise accessible name."
+    ],
+    "detail": "Use visible action text or an accessible name for icons. Check the computed name and keyboard activation with Enter.",
+    "source": "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button#icon_buttons",
+    "check": "button"
+  },
+  {
+    "id": "finite-json",
+    "tags": [
+      "python",
+      "json",
+      "serialization",
+      "floats"
+    ],
+    "key_points": [
+      "Use allow_nan=False for strict finite-number JSON export."
+    ],
+    "detail": "Reject non-finite floats before shipping data to a JSON consumer. Test NaN and both infinities as well as a Unicode round trip.",
+    "source": "https://docs.python.org/3/library/json.html#json.dump",
+    "check": "finite"
+  }
+]

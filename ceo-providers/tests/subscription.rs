@@ -1,0 +1,71 @@
+//! Fake vendor CLIs stand in for claude, codex and agy; no network and no real account.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use ceo_core::{Message, Model, Role};
+use ceo_providers::{catalog, subscription_vendors, Profile, ProviderModel};
+
+const CLAUDE: &str = r#"#!/bin/sh
+[ "$1 $2" = "auth status" ] && { echo '{"loggedIn": true}'; exit 0; }
+cat >/dev/null
+printf '{"result":"%s"}' "$*""#;
+
+const CODEX: &str = r#"#!/bin/sh
+[ "$1 $2" = "login status" ] && { echo "Logged in using ChatGPT" >&2; exit 0; }
+[ "$1 $2" = "debug models" ] && { echo '{"models":[{"slug":"c-one","visibility":"list"},{"slug":"c-hidden","visibility":"hide"}]}'; exit 0; }
+cat >/dev/null
+all="$*"
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+echo "$all" > "$out""#;
+
+const AGY: &str = r#"#!/bin/sh
+[ "$1 $2" = "login --status" ] && { echo "Signed in as secret@example.com"; exit 0; }
+[ "$1" = "models" ] && { echo "Fetching available models..."; printf 'g-high\tG (High)\ng-low\tG (Low)\n'; exit 0; }
+echo "$*""#;
+
+// One test: writing a script while another thread forks can fail with "text file busy".
+#[test]
+fn signed_in_clis_are_listed_and_receive_the_chosen_model() {
+    let dir = std::env::temp_dir().join(format!("bribey-fake-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    };
+    let route = |name: &str, bin: String| {
+        let mut p: Profile = catalog::builtin().into_iter().find(|p| p.name == name).unwrap();
+        if !p.status.is_empty() {
+            p.status[0] = bin.clone();
+        }
+        p.bin = bin;
+        p
+    };
+    let agy = route("antigravity-sub", script("agy", AGY));
+    let routes = [route("claude-sub", script("claude", CLAUDE)), route("codex-sub", script("codex", CODEX)), agy];
+    let signed_out = route("claude-sub", script("claude-out", "#!/bin/sh\necho '{\"loggedIn\": false}'"));
+
+    let vendors = subscription_vendors(&routes);
+    let models: Vec<Vec<String>> = vendors.iter().map(|v| v.models.clone().unwrap()).collect();
+    assert_eq!(models, [vec!["fable", "opus", "sonnet"], vec!["c-one"], vec!["g-high", "g-low"]]);
+    assert!(vendors.iter().all(|v| v.signed_in));
+    assert!(!format!("{vendors:?}").contains("secret@"));
+
+    let out = &subscription_vendors(&[signed_out])[0];
+    assert!(!out.signed_in && out.models.is_err());
+
+    for (v, flag) in vendors.iter().zip(["--model opus", "-m c-one", "--model g-low"]) {
+        let mut p = v.profile.clone();
+        p.model = flag.split(' ').nth(1).unwrap().into();
+        let ask = [Message { role: Role::User, content: "hi".into() }];
+        let reply = ProviderModel::new(p, Duration::from_secs(10)).complete(&ask, &[], 100).unwrap();
+        assert!(reply.text.contains(flag), "{}: {}", v.profile.name, reply.text);
+        if v.profile.name == "antigravity-sub" {
+            assert!(reply.text.starts_with(flag), "{}", reply.text);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

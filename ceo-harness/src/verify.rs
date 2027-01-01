@@ -1,0 +1,691 @@
+//! The trusted contract and the outcome decision. The model never chooses the checks or the outcome.
+//! Checks run in their own process group with an allowlisted environment, a time limit and capped output.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ceo_core::Outcome;
+
+use crate::changes::{self, Changes, Kind};
+use crate::{sandbox, workspace};
+
+#[derive(Debug, Clone, Default)]
+pub struct Contract {
+    /// Each check is an argv run with no shell. A first item of `hidden:` marks an acceptance check: it runs only
+    /// on the fresh copy, after the model has finished. List the files it uses in `protected` too.
+    pub checks: Vec<Vec<String>>,
+    /// Files or directories the model may edit.
+    pub allowed: Vec<String>,
+    /// Files or directories the model may never read, search or edit.
+    /// An `ro:` prefix (`ro:tests`) instead means readable but immutable.
+    pub protected: Vec<String>,
+    /// Fail when nothing changed.
+    pub require_change: bool,
+    /// Creating new files is denied unless the task allows it.
+    pub allow_new_files: bool,
+}
+
+impl Contract {
+    pub fn is_protected(&self, rel: &str) -> bool {
+        self.protected.iter().any(|p| under(p, rel))
+    }
+
+    pub fn is_immutable(&self, rel: &str) -> bool {
+        self.protected.iter().filter_map(|p| p.strip_prefix(IMMUTABLE)).any(|p| under(p, rel))
+    }
+
+    fn visible_checks(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.checks.iter().filter(|a| !is_hidden(a))
+    }
+}
+
+const IMMUTABLE: &str = "ro:";
+const HIDDEN: &str = "hidden:";
+
+fn is_hidden(argv: &[String]) -> bool {
+    argv.first().is_some_and(|a| a == HIDDEN)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    pub argv: Vec<String>,
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    pub output: String,
+    /// Judged on the whole captured output, not just the tail kept in `output`.
+    pub zero_tests: bool,
+}
+
+fn under(dir: &str, rel: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    rel == dir || rel.starts_with(&format!("{dir}/"))
+}
+
+/// A change to a test or to a file the contract names as a check input. It needs its own approval.
+pub fn is_test_path(c: &Contract, rel: &str) -> bool {
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let stem = name.split('.').next().unwrap_or(name);
+    dirs.split('/').any(|d| matches!(d, "tests" | "test" | "__tests__" | "spec"))
+        || (name.contains('.') && (stem.starts_with("test_") || name.contains("_test.")))
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name == "conftest.py"
+        || c.protected.iter().any(|p| under(p.strip_prefix(IMMUTABLE).unwrap_or(p), rel))
+}
+
+/// (code changes, test changes)
+pub fn split_tests(c: &Contract, changes: &Changes) -> (Changes, Changes) {
+    changes.clone().into_iter().partition(|(path, _)| !is_test_path(c, path))
+}
+
+pub fn in_scope(c: &Contract, rel: &str) -> Result<(), String> {
+    if c.is_protected(rel) {
+        return Err(format!("{rel} is protected"));
+    }
+    if c.is_immutable(rel) {
+        return Err(format!("{rel} is immutable"));
+    }
+    if c.allowed.iter().any(|a| under(a, rel)) {
+        Ok(())
+    } else {
+        Err(format!("{rel} is outside the editable paths"))
+    }
+}
+
+/// Zero-test runs look green but prove nothing. A run counts as empty only when some runner reported zero and none
+/// reported a positive count: cargo prints "running 0 tests" for empty targets next to real ones.
+pub fn ran_zero_tests(output: &str) -> bool {
+    let mut zero = output.contains("no tests ran");
+    for line in output.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let count = match words.as_slice() {
+            ["running" | "Ran" | "collected", n, "test" | "tests" | "item" | "items", ..] => n,
+            ["#" | "ℹ", "tests", n] | ["tests", n] => n,
+            [n, "passing", ..] => n,
+            [.., n, "passed" | "passed,", _, _] | [.., n, "passed" | "passed,", _, _, _] if line.starts_with('=') => n,
+            _ => continue,
+        };
+        match count.parse::<u64>() {
+            Ok(0) => zero = true,
+            Ok(_) => return false,
+            Err(_) => {}
+        }
+    }
+    zero
+}
+
+/// True when every check ran to completion, exited 0 and did not run zero tests.
+pub fn checks_pass(c: &Contract, results: &[CheckResult]) -> bool {
+    results.len() == c.checks.len()
+        && results.iter().all(|r| !r.timed_out && r.code == Some(0) && !r.zero_tests)
+}
+
+pub fn decide(c: &Contract, changes: &Changes, results: &[CheckResult]) -> Outcome {
+    if c.checks.is_empty() {
+        return Outcome::Blocked("no checks configured".into());
+    }
+    for (path, kind) in changes {
+        if let Err(e) = in_scope(c, path) {
+            return Outcome::NotDone(e);
+        }
+        if *kind == Kind::Delete {
+            return Outcome::NotDone(format!("deleting {path} needs --allow-delete and an approval"));
+        }
+        if *kind == Kind::Add && !c.allow_new_files {
+            return Outcome::NotDone(format!("creating {path} is not allowed for this task"));
+        }
+    }
+    if results.len() != c.visible_checks().count() {
+        return Outcome::NotDone("checks were not all run".into());
+    }
+    // The reason goes back to the model, so it names the check by position, never by its command.
+    if let Some(i) = results.iter().position(|r| r.timed_out || r.code != Some(0)) {
+        let what = if results[i].timed_out { "timed out" } else { "failed" };
+        return Outcome::NotDone(format!("check {} of {} {what}", i + 1, results.len()));
+    }
+    if results.iter().any(|r| r.zero_tests) {
+        return Outcome::NotDone("a check ran zero tests".into());
+    }
+    if changes.is_empty() {
+        return if c.require_change { Outcome::NotDone("no change was made".into()) } else { Outcome::AlreadySatisfied };
+    }
+    Outcome::Done
+}
+
+/// Hides protected paths and the content of protected files from anything the model can see.
+/// Only lines of 8+ characters are matched, so short common tokens are not blanked everywhere.
+pub fn redact(root: &Path, c: &Contract, text: &str) -> String {
+    let mut out = text.to_string();
+    let Ok(files) = workspace::snapshot(root) else { return out };
+    for rel in files.keys().filter(|r| c.is_protected(r)) {
+        out = out.replace(rel.as_str(), "[protected]");
+        if let Ok(body) = fs::read_to_string(root.join(rel)) {
+            for line in body.lines().map(str::trim).filter(|l| l.len() >= 8) {
+                out = out.replace(line, "[protected line]");
+            }
+        }
+    }
+    out
+}
+
+/// Re-runs the checks on a brand-new copy: the original plus the change set written into it.
+/// A pass here means the change works on its own, not because of something left in the working copy.
+pub fn fresh_check(
+    source: &Path,
+    staged: &Path,
+    changes: &Changes,
+    c: &Contract,
+    timeout: Duration,
+) -> Result<Vec<CheckResult>, String> {
+    let mut name = staged.as_os_str().to_owned();
+    name.push("-fresh");
+    let dir = PathBuf::from(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        workspace::stage(source, &dir).map_err(|e| e.to_string())?;
+        changes::apply(&dir, staged, changes)?;
+        // Every check, hidden ones included: the model is finished and sees none of these results.
+        announce_sandbox();
+        Ok(c.checks.iter().map(|argv| run_one(argv, &dir, timeout)).collect())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// Which isolation a check runs under: "landlock+seccomp", or "none" (host filesystem and network; the env
+/// allowlist still applies). Probed once per process by running `true` inside the sandbox.
+pub fn sandbox_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let mut probe = Command::new("true");
+        probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let works = sandbox::supported()
+            && sandbox::confine(&mut probe, Path::new("/dev/null")).is_ok()
+            && probe.status().is_ok_and(|s| s.success());
+        if works { "landlock+seccomp" } else { "none" }
+    })
+}
+
+/// rustc, linkers and mktemp need a temp folder and /tmp is closed to checks. It sits under `target/`, which
+/// snapshots skip, so leftovers never count as model changes.
+fn sandbox_tmp(root: &Path) -> std::io::Result<PathBuf> {
+    let mut dir = fs::canonicalize(root)?;
+    for part in ["target", ".ceo-tmp"] {
+        dir.push(part);
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            // A check could have planted a symlink; never follow it.
+            _ if !fs::symlink_metadata(&dir)?.is_dir() => return Err(std::io::Error::other("target is not a folder")),
+            _ => {}
+        }
+    }
+    Ok(dir)
+}
+
+// Unit-test builds of this crate start allowed, so tests run on hosts without bubblewrap. Release builds start refused.
+static ALLOW_UNSANDBOXED: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Only for the user's explicit `--allow-unsandboxed-checks`. Without it, no check runs when there is no sandbox.
+pub fn allow_unsandboxed() {
+    ALLOW_UNSANDBOXED.store(true, Ordering::SeqCst);
+}
+
+fn gate(mode: &str, allowed: bool) -> Result<(), String> {
+    if mode != "none" || allowed {
+        return Ok(());
+    }
+    Err("refusing to run checks: no OS sandbox is available (needs Linux with Landlock ABI 3+ and seccomp), \
+         and checks execute repository code. Either run on such a kernel, or pass --allow-unsandboxed-checks to run them on this host"
+        .into())
+}
+
+/// Ok when checks may run here; the error says why not and what to do.
+pub fn check_gate() -> Result<(), String> {
+    gate(sandbox_mode(), ALLOW_UNSANDBOXED.load(Ordering::SeqCst))
+}
+
+fn label(mode: &'static str, allowed: bool) -> &'static str {
+    if mode == "none" && allowed { "unsandboxed" } else { mode }
+}
+
+/// What to record for this process: the sandbox mode, or "unsandboxed" when the user opted into host checks.
+pub fn sandbox_label() -> &'static str {
+    label(sandbox_mode(), ALLOW_UNSANDBOXED.load(Ordering::SeqCst))
+}
+
+fn sandbox_line(mode: &str) -> String {
+    if mode == "unsandboxed" {
+        return "sandbox: none\nWARNING: unsandboxed: checks run repository code on this host with your files and network".into();
+    }
+    format!("sandbox: {mode}")
+}
+
+/// Printed once per process, to stderr so JSON on stdout stays clean.
+fn announce_sandbox() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("{}", sandbox_line(sandbox_label())));
+}
+
+/// Run each visible check with no shell, in `root`, with a time limit. Hidden checks are left to `fresh_check`,
+/// because these results reach the model.
+pub fn run_checks(c: &Contract, root: &Path, timeout: Duration) -> Vec<CheckResult> {
+    announce_sandbox();
+    c.visible_checks().map(|argv| run_one(argv, root, timeout)).collect()
+}
+
+/// The only variables a check sees. Everything else, API keys included, is dropped.
+fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = ["PATH", "LANG", "LC_ALL", "TERM", "CARGO_HOME"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+        .collect();
+    env.push(("HOME".into(), root.as_os_str().to_os_string()));
+    env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    env
+}
+
+const KEEP_OUTPUT: usize = 64 * 1024;
+const SHOW_TAIL: usize = 4000;
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+
+fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
+    let full = argv;
+    let fail = |output: String| CheckResult { argv: full.to_vec(), code: None, timed_out: false, output, zero_tests: false };
+    let argv = if is_hidden(argv) { &argv[1..] } else { argv };
+    if argv.is_empty() {
+        return fail("empty check".into());
+    }
+    // The single place a check is spawned, so the refusal lives here.
+    if let Err(e) = check_gate() {
+        return fail(e);
+    }
+    let (program, args) = argv.split_first().expect("checked non-empty above");
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(root)
+        .env_clear()
+        .envs(check_env(root))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0); // its own group, so a timeout can kill everything the check started
+    if sandbox_mode() != "none" {
+        let confined = sandbox_tmp(root).and_then(|tmp| {
+            command.env("TMPDIR", tmp);
+            sandbox::confine(&mut command, root)
+        });
+        if let Err(e) = confined {
+            return fail(format!("cannot sandbox: {e}"));
+        }
+    }
+    let spawned = command.spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return fail(format!("cannot start: {e}")),
+    };
+    let pid = child.id() as i32;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(pump(out, output.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(pump(err, output.clone()));
+    }
+
+    let started = Instant::now();
+    let (code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code(), false),
+            Ok(None) if started.elapsed() >= timeout => break (None, true),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break (None, false),
+        }
+    };
+    // Kill what the check left behind, then give the pipes a moment to close.
+    kill_group(pid);
+    let _ = child.wait();
+    let until = Instant::now() + DRAIN_WAIT;
+    while readers.iter().any(|r| !r.load(Ordering::SeqCst)) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = output.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let tail = &bytes[bytes.len().saturating_sub(SHOW_TAIL)..];
+    CheckResult {
+        argv: full.to_vec(),
+        code,
+        timed_out,
+        output: String::from_utf8_lossy(tail).into_owned(),
+        zero_tests: ran_zero_tests(&String::from_utf8_lossy(&bytes)),
+    }
+}
+
+/// Reads a pipe into the shared buffer, keeping only the newest KEEP_OUTPUT bytes. The flag flips at EOF.
+fn pump<R: Read + Send + 'static>(mut from: R, into: Arc<Mutex<Vec<u8>>>) -> Arc<AtomicBool> {
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = from.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut buf = into.lock().unwrap_or_else(|p| p.into_inner());
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > KEEP_OUTPUT {
+                let excess = buf.len() - KEEP_OUTPUT;
+                buf.drain(..excess);
+            }
+        }
+        flag.store(true, Ordering::SeqCst);
+    });
+    finished
+}
+
+fn kill_group(pid: i32) {
+    // SAFETY: plain syscall on a process group we created. A group that is already gone returns ESRCH.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn contract() -> Contract {
+        Contract {
+            checks: vec![vec!["true".into()]],
+            allowed: vec!["src".into()],
+            protected: vec!["tests".into()],
+            require_change: true,
+            allow_new_files: false,
+        }
+    }
+
+    fn one_change(path: &str) -> Changes {
+        let mut m = BTreeMap::new();
+        m.insert(path.to_string(), Kind::Modify);
+        m
+    }
+
+    fn green() -> Vec<CheckResult> {
+        vec![CheckResult { argv: vec!["true".into()], code: Some(0), timed_out: false, output: "ok".into(), zero_tests: false }]
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ceo-verify-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn no_checks_is_blocked_before_anything_else() {
+        let mut c = contract();
+        c.checks.clear();
+        assert!(matches!(decide(&c, &Changes::new(), &[]), Outcome::Blocked(_)));
+    }
+
+    #[test]
+    fn green_check_with_in_scope_change_is_done() {
+        assert_eq!(decide(&contract(), &one_change("src/a.rs"), &green()), Outcome::Done);
+    }
+
+    #[test]
+    fn change_outside_scope_or_in_protected_path_fails() {
+        assert!(matches!(decide(&contract(), &one_change("docs/a.md"), &green()), Outcome::NotDone(_)));
+        assert!(matches!(decide(&contract(), &one_change("tests/t.rs"), &green()), Outcome::NotDone(_)));
+    }
+
+    #[test]
+    fn failing_or_timed_out_check_is_not_done_and_does_not_name_the_command() {
+        let red = vec![CheckResult { argv: vec!["secret-cmd".into()], code: Some(1), timed_out: false, output: String::new(), zero_tests: false }];
+        let Outcome::NotDone(why) = decide(&contract(), &one_change("src/a.rs"), &red) else { panic!() };
+        assert_eq!(why, "check 1 of 1 failed");
+        let slow = vec![CheckResult { argv: vec!["x".into()], code: None, timed_out: true, output: String::new(), zero_tests: false }];
+        assert!(matches!(decide(&contract(), &one_change("src/a.rs"), &slow), Outcome::NotDone(m) if m.contains("timed out")));
+    }
+
+    #[test]
+    fn zero_test_run_is_not_success() {
+        let zero = vec![CheckResult {
+            argv: vec!["t".into()],
+            code: Some(0),
+            timed_out: false,
+            output: "Ran 0 tests in 0.001s".into(),
+            zero_tests: true,
+        }];
+        assert!(matches!(decide(&contract(), &one_change("src/a.rs"), &zero), Outcome::NotDone(_)));
+        assert!(!checks_pass(&contract(), &zero));
+    }
+
+    #[test]
+    fn no_change_is_rejected_unless_the_task_allows_it() {
+        let mut c = contract();
+        assert!(matches!(decide(&c, &Changes::new(), &green()), Outcome::NotDone(_)));
+        c.require_change = false;
+        assert_eq!(decide(&c, &Changes::new(), &green()), Outcome::AlreadySatisfied);
+    }
+
+    #[test]
+    fn new_file_is_denied_unless_allowed() {
+        let mut add = BTreeMap::new();
+        add.insert("src/new.py".to_string(), Kind::Add);
+        let mut c = contract();
+        assert!(matches!(decide(&c, &add, &green()), Outcome::NotDone(m) if m.contains("creating")));
+        c.allow_new_files = true;
+        assert_eq!(decide(&c, &add, &green()), Outcome::Done);
+    }
+
+    #[test]
+    fn deletion_is_never_done_by_the_verifier_alone() {
+        let mut del = BTreeMap::new();
+        del.insert("src/a.rs".to_string(), Kind::Delete);
+        assert!(matches!(decide(&contract(), &del, &green()), Outcome::NotDone(m) if m.contains("--allow-delete")));
+    }
+
+    #[test]
+    fn run_checks_reports_exit_code_and_timeout() {
+        let dir = scratch("exit");
+        let ok = run_one(&["true".into()], &dir, Duration::from_secs(5));
+        assert_eq!(ok.code, Some(0));
+        let slow = run_one(&["sleep".into(), "5".into()], &dir, Duration::from_millis(200));
+        assert!(slow.timed_out);
+    }
+
+    #[test]
+    fn check_that_sleeps_past_its_timeout_is_killed_and_reported_failed() {
+        let started = Instant::now();
+        let r = run_one(&["sleep".into(), "30".into()], &scratch("check_that_s"), Duration::from_millis(200));
+        assert!(r.timed_out);
+        assert_eq!(r.code, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!checks_pass(&contract(), &[r]));
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        let argv: Vec<String> = ["sh", "-c", "sleep 30 & echo $!; wait"].iter().map(|s| s.to_string()).collect();
+        let r = run_one(&argv, &scratch("timeout_kill"), Duration::from_millis(300));
+        assert!(r.timed_out);
+        let pid: i32 = r.output.trim().parse().expect("grandchild pid printed");
+        thread::sleep(Duration::from_millis(100));
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(stat.is_empty() || stat.contains(") Z "), "grandchild still running: {stat}");
+    }
+
+    #[test]
+    fn checks_see_only_the_allowlisted_environment() {
+        // The parent has a key set; the check must not see it.
+        std::env::set_var("OPENAI_API_KEY", "sk-test-should-not-leak");
+        let root = scratch("env");
+        let r = run_one(&["env".into()], &root, Duration::from_secs(10));
+        assert_eq!(r.code, Some(0));
+        assert!(!r.output.contains("OPENAI_API_KEY"), "{}", r.output);
+        assert!(!r.output.contains("sk-test"), "{}", r.output);
+        assert!(r.output.contains(&format!("HOME={}", root.display())), "{}", r.output);
+        assert!(r.output.contains("PYTHONDONTWRITEBYTECODE=1"), "{}", r.output);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_output_is_capped_to_the_tail() {
+        let argv: Vec<String> = ["sh", "-c", "yes x | head -c 300000"].iter().map(|s| s.to_string()).collect();
+        let r = run_one(&argv, &scratch("check_output"), Duration::from_secs(10));
+        assert_eq!(r.code, Some(0));
+        assert!(r.output.len() <= SHOW_TAIL);
+    }
+
+    #[test]
+    fn redact_hides_protected_paths_and_their_lines() {
+        let root = scratch("redact");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/t.py"), "self.assertEqual(mean([2, 4]), 3)\n").unwrap();
+        let text = "tests/t.py:3: self.assertEqual(mean([2, 4]), 3)\nother";
+        let out = redact(&root, &contract(), text);
+        assert!(!out.contains("tests/t.py") && !out.contains("assertEqual"), "{out}");
+        assert!(out.contains("other"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stray_file_in_working_copy_fails_the_fresh_check() {
+        let base = scratch("fresh");
+        let src = base.join("src");
+        let staged = base.join("staged");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(src.join("ok.txt"), "x").unwrap();
+        fs::write(staged.join("ok.txt"), "x").unwrap();
+        // Only the working copy has this file. The check passes there and must fail on a fresh copy.
+        fs::write(staged.join("stray.flag"), "").unwrap();
+        let mut c = contract();
+        c.checks = vec![vec!["sh".into(), "-c".into(), "test -f stray.flag".into()]];
+        let t = Duration::from_secs(10);
+        assert!(checks_pass(&c, &run_checks(&c, &staged, t)));
+        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap();
+        assert!(!checks_pass(&c, &fresh));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn immutable_files_are_readable_but_not_editable() {
+        let mut c = contract();
+        c.allowed = vec!["src".into()];
+        c.protected = vec!["ro:src/tests".into()];
+        assert!(!c.is_protected("src/tests/t.rs"));
+        assert!(in_scope(&c, "src/a.rs").is_ok());
+        assert!(in_scope(&c, "src/tests/t.rs").unwrap_err().contains("immutable"));
+        assert!(matches!(decide(&c, &one_change("src/tests/t.rs"), &green()), Outcome::NotDone(_)));
+    }
+
+    #[test]
+    fn test_paths_are_recognised() {
+        let mut c = contract();
+        c.protected = vec!["ro:Cargo.toml".into()];
+        for yes in ["tests/a.rs", "a/test/x", "src/__tests__/a.js", "spec/a.rb", "a_test.go", "foo.bar_test.go", "src/test_a.py", "a.test.ts", "conftest.py", "Cargo.toml"] {
+            assert!(is_test_path(&c, yes), "{yes}");
+        }
+        for no in ["src/a.rs", "contest.py", "latest/a", "src/testing.rs", "tests.md"] {
+            assert!(!is_test_path(&c, no), "{no}");
+        }
+    }
+
+    #[test]
+    fn hidden_check_is_kept_from_the_model_and_enforced_on_the_fresh_copy() {
+        let base = scratch("hidden");
+        let (src, staged) = (base.join("src"), base.join("staged"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        let mut c = contract();
+        c.checks = vec![argv(&["true"]), argv(&["hidden:", "false"])];
+        let t = Duration::from_secs(10);
+        let visible = run_checks(&c, &staged, t);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(decide(&c, &one_change("src/a.rs"), &visible), Outcome::Done);
+        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[1].code, Some(1));
+        assert!(!checks_pass(&c, &fresh));
+        c.checks[1] = argv(&["hidden:", "true"]);
+        assert!(checks_pass(&c, &fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap()));
+        assert_eq!(run_one(&argv(&["hidden:"]), &staged, t).code, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_line_names_the_mode() {
+        assert_eq!(sandbox_line("landlock+seccomp"), "sandbox: landlock+seccomp");
+        assert_eq!(sandbox_line("none"), "sandbox: none");
+    }
+
+    #[test]
+    fn no_sandbox_is_refused_by_default_and_the_message_says_how_to_proceed() {
+        let why = gate("none", false).unwrap_err();
+        assert!(why.contains("no OS sandbox"), "{why}");
+        assert!(why.contains("Landlock") && why.contains("--allow-unsandboxed-checks"), "{why}");
+    }
+
+    #[test]
+    fn the_flag_allows_host_checks_and_records_unsandboxed() {
+        assert!(gate("none", true).is_ok());
+        assert_eq!(label("none", true), "unsandboxed");
+        assert_eq!(label("none", false), "none");
+        assert!(sandbox_line("unsandboxed").starts_with("sandbox: none\nWARNING: unsandboxed"));
+    }
+
+    #[test]
+    fn a_sandboxed_mode_runs_without_the_flag() {
+        assert!(gate("landlock+seccomp", false).is_ok());
+        assert_eq!(label("landlock+seccomp", true), "landlock+seccomp");
+    }
+
+    #[test]
+    fn zero_test_outputs_are_detected_per_runner() {
+        for empty in [
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed\nrunning 0 tests",
+            "  0 passing (2ms)",
+            "# tests 0\n# pass 0",
+            "\u{2139} tests 0",
+            "===== no tests ran in 0.01s =====",
+            "collected 0 items",
+            "Ran 0 tests in 0.000s",
+        ] {
+            assert!(ran_zero_tests(empty), "{empty}");
+        }
+        for real in [
+            "running 5 tests\nrunning 0 tests",
+            "  10 passing (2ms)",
+            "# tests 10",
+            "collected 0 items\n===== 3 passed in 0.10s =====",
+            "ok",
+        ] {
+            assert!(!ran_zero_tests(real), "{real}");
+        }
+    }
+
+    #[test]
+    fn test_count_before_the_tail_still_counts() {
+        let cmd = argv(&["sh", "-c", "echo 'running 3 tests'; yes x | head -c 10000; echo; echo 'running 0 tests'"]);
+        let r = run_one(&cmd, &scratch("test_count_b"), Duration::from_secs(10));
+        assert_eq!(r.code, Some(0));
+        assert!(!r.output.contains("running 3"));
+        assert!(!r.zero_tests);
+    }
+}
