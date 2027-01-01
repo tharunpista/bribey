@@ -430,7 +430,8 @@ pub fn launch(command: &Command) -> io::Result<(Child, Tree)> {
     let (stderr_child, stderr) = step("creating the stderr pipe", pipe(false))?;
     let inherited = [stdin_child.as_raw_handle(), stdout_child.as_raw_handle(), stderr_child.as_raw_handle()];
     let tree = step("creating the job object", super::os::Tree::new())?;
-    let started = step("starting the child", spawn_suspended(&request, grants.sid.0, &inherited));
+    let label = format!("starting {} in {}", request.program.display(), request.cwd.as_deref().unwrap_or(&request.scratch).display());
+    let started = step(&label, spawn_suspended(&request, grants.sid.0, &inherited));
     // The child's ends must close here, or the pipes never reach end-of-file.
     drop((stdin_child, stdout_child, stderr_child));
     let started = started?;
