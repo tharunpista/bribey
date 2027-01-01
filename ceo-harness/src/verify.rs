@@ -319,12 +319,12 @@ pub(crate) fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
         .collect();
     env.push(("HOME".into(), root.as_os_str().to_os_string()));
     env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
-    // Windows programs fail to start without these. USERPROFILE stays the real profile (unlike HOME, which is the
-    // staged copy) so rustup, cargo and npm find their own config; RUSTUP_HOME and CARGO_HOME are passed explicitly.
+    // Windows programs fail to start without these. USERPROFILE is deliberately not passed: it would expose the real
+    // profile (ssh keys, package-manager tokens) to repository code. RUSTUP_HOME and CARGO_HOME are passed explicitly.
     #[cfg(windows)]
     {
         env.extend(
-            ["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP", "COMSPEC", "USERPROFILE", "RUSTUP_HOME"]
+            ["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP", "COMSPEC", "RUSTUP_HOME"]
                 .iter()
                 .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
         );
