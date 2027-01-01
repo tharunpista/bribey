@@ -19,6 +19,7 @@ pub mod direct;
 pub mod keys;
 pub mod probe;
 pub mod secret_scan;
+pub mod program;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,15 +189,19 @@ pub fn scrub_env(cmd: &mut Command) {
     }
 }
 
+/// A credential command that runs longer than this is killed and reported as failed.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub fn token_from_cmd(argv: &[String]) -> Result<String, String> {
     let (bin, args) = argv.split_first().ok_or("empty token command")?;
-    let bin_path = catalog::expand_home(bin);
-    let bin = bin_path.display().to_string();
-    let out = Command::new(&bin_path).args(args).stdin(Stdio::null()).output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || token.is_empty() {
-        return Err(format!("`{}` gave no token (run its sign-in first)", argv.join(" ")));
+    let bin = catalog::expand_home(bin).display().to_string();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_bounded(&bin, &args, "", TOKEN_TIMEOUT, None).map_err(|f| f.msg)?;
+    let token = out.stdout.trim().to_string();
+    if !out.ok || token.is_empty() {
+        let detail = out.stderr.trim();
+        let detail = if detail.is_empty() { String::new() } else { format!(": {}", detail.chars().take(200).collect::<String>()) };
+        return Err(format!("`{}` gave no token (run its sign-in first){detail}", argv.join(" ")));
     }
     Ok(token)
 }
@@ -426,7 +431,7 @@ fn run_bounded_argv(argv: &[String], timeout: Duration) -> Result<bool, String> 
     let (bin, args) = argv.split_first().ok_or("empty status command")?;
     let bin_path = catalog::expand_home(bin);
     let bin = bin_path.display().to_string();
-    let mut command = Command::new(&bin_path);
+    let mut command = Command::new(program::spawn_name(&bin));
     scrub_env(&mut command);
     let mut child = command
         .args(args)
@@ -450,9 +455,7 @@ fn run_bounded_argv(argv: &[String], timeout: Duration) -> Result<bool, String> 
 }
 
 fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
+    program::resolve(bin).is_some()
 }
 
 pub fn default_profiles() -> Vec<Profile> {
@@ -660,7 +663,7 @@ fn run_bounded(program: &str, args: &[&str], input: &str, timeout: Duration, can
     if is_set(cancel) {
         return Err(cancelled());
     }
-    let mut command = Command::new(program);
+    let mut command = Command::new(program::spawn_name(program));
     scrub_env(&mut command);
     // Only a cancellable call gets its own group: a separate group no longer receives the terminal's Ctrl-C.
     let group = cancel.is_some();

@@ -151,6 +151,10 @@ fn set_project(app: &mut App, arg: &str) {
 
 /// Checks run with HOME set to the staged copy, so rustup needs to be told where its toolchains are.
 fn rustup_env() -> Vec<String> {
+    // Windows has no `env` program. check_env passes RUSTUP_HOME and CARGO_HOME to checks there instead.
+    if cfg!(windows) {
+        return Vec::new();
+    }
     let mut out = vec!["env".to_string()];
     for (key, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
         if let Some(p) = std::env::var_os(key).map(PathBuf::from).or_else(|| home().map(|h| h.join(dir))) {
@@ -810,5 +814,29 @@ printf '{"result":"%s"}\n' "$A""#;
         let results = ceo_harness::verify::run_checks(&contract, &project, Duration::from_secs(60), &Default::default());
         assert!(ceo_harness::verify::checks_pass(&contract, &results), "{}", results[0].output);
         std::fs::remove_dir_all(&f.dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_check_tests {
+    use super::*;
+
+    #[test]
+    fn cargo_check_has_no_env_prefix_on_windows() {
+        let dir = std::env::temp_dir().join(format!("bribey-checks-cargo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let code = Coding { project: dir.clone(), ..Default::default() };
+        let (list, _) = checks(&code).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(list, vec![vec!["cargo".to_string(), "test".to_string()]]);
+    }
+
+    #[test]
+    fn explicit_cargo_check_has_no_env_prefix_on_windows() {
+        let code = Coding { check: Some(vec!["cargo".into(), "test".into(), "-q".into()]), ..Default::default() };
+        let (list, _) = checks(&code).unwrap();
+        assert_eq!(list, vec![vec!["cargo".to_string(), "test".to_string(), "-q".to_string()]]);
     }
 }
