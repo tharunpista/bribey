@@ -136,10 +136,21 @@ pub(crate) fn trigger(budget: usize) -> usize {
 
 /// Stage 1, no model call: replaces those tool outputs (at `outputs` in `msgs`) that are older than the last
 /// `KEEP` messages with a stub. Returns how many.
+/// A tool output the model still needs to repair from: a failed check, an error or a denied action. Kept whole,
+/// because a stub would hide the exact failure and the model would repeat the same attempt.
+/// shortcut: matched on words in the text, not on the tool that produced it; upgrade when tools return a status field.
+pub(crate) fn needed_for_repair(content: &str) -> bool {
+    const MARKS: [&str; 6] = ["FAILED", "panicked", "error:", "not approved", "denied", "refused"];
+    MARKS.iter().any(|m| content.contains(m))
+}
+
 pub(crate) fn stub_outputs(msgs: &mut [Message], outputs: &[usize]) -> usize {
     let old = msgs.len().saturating_sub(KEEP);
     let mut stubbed = 0;
     for &i in outputs.iter().filter(|i| **i < old) {
+        if needed_for_repair(&msgs[i].content) {
+            continue;
+        }
         if !msgs[i].content.starts_with("[tool output removed, ") {
             msgs[i].content = format!("[tool output removed, {} bytes]", msgs[i].content.len());
             stubbed += 1;
@@ -395,6 +406,20 @@ mod tests {
 
     fn msg(role: Role, content: impl Into<String>) -> Message {
         Message { role, content: content.into() }
+    }
+
+    #[test]
+    fn a_failed_check_output_is_kept_whole_and_the_rest_is_stubbed() {
+        // Six messages: two old tool outputs (index 1 plain, index 3 a failed check), then KEEP recent ones.
+        let mut msgs = vec![msg(Role::User, "q"), msg(Role::User, "ok output"), msg(Role::Assistant, "a"),
+            msg(Role::User, "FAILED: test_x panicked at src/lib.rs:4")];
+        msgs.extend((0..KEEP).map(|i| msg(Role::User, format!("recent {i}"))));
+        let stubbed = stub_outputs(&mut msgs, &[1, 3]);
+        assert_eq!(stubbed, 1);
+        assert!(msgs[1].content.starts_with("[tool output removed, "));
+        assert_eq!(msgs[3].content, "FAILED: test_x panicked at src/lib.rs:4");
+        assert!(needed_for_repair("error: cannot find value"));
+        assert!(!needed_for_repair("wrote 12 lines to src/main.rs"));
     }
 
     fn long_history() -> Vec<Message> {
