@@ -88,7 +88,7 @@ impl Coding {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    ceo_providers::keys::user_home()
 }
 
 /// Model output and file text must not carry terminal escape codes onto the screen.
@@ -158,6 +158,16 @@ fn rustup_env() -> Vec<String> {
         }
     }
     out
+}
+
+/// What the chat's `run_check` runs: the `/check` command, else what `/task` would find, else why there is none.
+pub(super) fn chat_checks(code: &Coding) -> Result<Vec<Vec<String>>, String> {
+    checks(code).map(|(list, _)| list)
+}
+
+/// The same for a folder where no `/check` can be typed.
+pub(crate) fn detected_checks(project: &Path) -> Result<Vec<Vec<String>>, String> {
+    chat_checks(&Coding { project: project.to_path_buf(), ..Default::default() }).map_err(|e| e.replace("; set one with /check ARGV", ""))
 }
 
 /// The checks, and the files that define them (made read-only so the model cannot rewrite its own test).
@@ -500,7 +510,7 @@ pub(super) fn cancel(app: &mut App) {
     if let Some(task) = &app.code.task
         && !task.cancel.swap(true, Ordering::SeqCst)
     {
-        app.note("cancelling (a check that is already running finishes first)");
+        app.note("cancelling (a running check is stopped)");
     }
 }
 
@@ -716,6 +726,28 @@ printf '{"result":"%s"}\n' "$A""#;
     }
 
     #[test]
+    fn a_chat_message_can_run_the_command_set_with_check() {
+        let act = r#"if [ -e $D/called ]; then A=done; else touch $D/called; A='{\"tool\":\"run_check\",\"args\":{}}'; fi
+printf '{"result":"%s"}\n' "$A""#;
+        let mut f = fixture("chat-check", act);
+        let project = f.dir.join("project");
+        f.enter(&format!("/project {}", project.display()));
+        let word = format!("wired{}", std::process::id());
+        f.enter(&format!("/check grep -c {word} a.txt"));
+        f.enter("is it green?");
+        let start = Instant::now();
+        while f.app.turn.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{}", f.text());
+            super::super::poll_turn(&mut f.app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(f.text().contains("tool: run_check") && !f.text().contains("tool: run_check  ->"), "{}", f.text());
+        let log = std::fs::read_to_string(ceo_harness::permission::home().unwrap().join("audit.log")).unwrap();
+        assert!(log.contains(&format!("grep -c {word} a.txt")), "{log}");
+        std::fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[test]
     fn esc_cancels_a_running_task() {
         let mut f = fixture("cancel", "touch $D/called; sleep 30");
         let project = f.dir.join("project");
@@ -770,11 +802,11 @@ printf '{"result":"%s"}\n' "$A""#;
         std::fs::write(project.join("src/lib.rs"), "#[test]\nfn t() {}\n").unwrap();
         f.app.code.project = project.clone();
         let contract = ceo_harness::Contract { checks: checks(&f.app.code).unwrap().0, ..Default::default() };
-        let results = ceo_harness::verify::run_checks(&contract, &project, Duration::from_secs(60));
+        let results = ceo_harness::verify::run_checks(&contract, &project, Duration::from_secs(60), &Default::default());
         assert!(ceo_harness::verify::checks_pass(&contract, &results), "{}", results[0].output);
         f.enter("/check cargo test");
         let contract = ceo_harness::Contract { checks: checks(&f.app.code).unwrap().0, ..Default::default() };
-        let results = ceo_harness::verify::run_checks(&contract, &project, Duration::from_secs(60));
+        let results = ceo_harness::verify::run_checks(&contract, &project, Duration::from_secs(60), &Default::default());
         assert!(ceo_harness::verify::checks_pass(&contract, &results), "{}", results[0].output);
         std::fs::remove_dir_all(&f.dir).unwrap();
     }

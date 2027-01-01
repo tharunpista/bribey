@@ -11,6 +11,11 @@ fn main() {
     println!("cargo:rerun-if-changed=native/bribey_asr.c");
     println!("cargo:rerun-if-env-changed=BRIBEY_LLAMA_DIR");
 
+    // The runtime is built with the host `cc` and links `.so` files: Linux, not cross-compiling.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") || std::env::var("TARGET").ok() != std::env::var("HOST").ok() {
+        return;
+    }
+
     let root = std::env::var_os("BRIBEY_LLAMA_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".unsloth/llama.cpp")));
@@ -76,7 +81,11 @@ fn main() {
         };
         let link = out.join(format!("lib{name}.so"));
         let _ = std::fs::remove_file(&link);
-        if std::os::unix::fs::symlink(&versioned, &link).is_err() {
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&versioned, &link);
+        #[cfg(not(unix))]
+        let linked = std::fs::copy(&versioned, &link); // unreachable: returned above for non-Linux targets
+        if linked.is_err() {
             println!("cargo:warning=could not link lib{name}.so; the direct local route is disabled");
             return;
         }

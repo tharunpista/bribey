@@ -30,6 +30,16 @@ pub fn is_secret_name(name: &str) -> bool {
         || matches!(n.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
 }
 
+/// For rules that refuse: macOS and Windows file systems ignore case, so there `Tests` must match `tests`.
+pub(crate) fn fold_case(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "linux") { s.into() } else { s.to_lowercase().into() }
+}
+
+/// Spellings Windows resolves to another name: trailing dot or space, an NTFS stream, an 8.3 short name.
+fn windows_alias(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || name.contains(':') || name.split('~').skip(1).any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Accept only plain relative paths inside the workspace.
 pub fn safe_rel(rel: &str) -> Result<String, String> {
     let p = Path::new(rel);
@@ -42,7 +52,9 @@ pub fn safe_rel(rel: &str) -> Result<String, String> {
             Component::Normal(s) => {
                 let s = s.to_string_lossy().to_string();
                 // Top-level `runs` is the ledger folder: never staged, so never editable either.
-                if SKIP_DIRS.contains(&s.as_str()) || is_secret_name(&s) || (parts.is_empty() && s == "runs") {
+                // macOS and Windows file systems ignore case, so `.GIT` is `.git` there.
+                let same = |name: &str| if cfg!(target_os = "linux") { s == name } else { s.eq_ignore_ascii_case(name) };
+                if SKIP_DIRS.iter().any(|d| same(d)) || is_secret_name(&s) || (parts.is_empty() && same("runs")) || (cfg!(windows) && windows_alias(&s)) {
                     return Err(format!("path not allowed: {rel:?}"));
                 }
                 parts.push(s);
@@ -98,7 +110,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Snapshot) -> io::Result<()> {
             // Never followed or copied, only reported.
             out.insert(format!("{SYMLINK}:{}", relative(root, &entry.path())), SYMLINK.to_string());
         } else if ft.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) && !is_secret_name(&name) {
+            if !SKIP_DIRS.contains(&&*fold_case(&name)) && !is_secret_name(&name) {
                 walk(root, &entry.path(), out)?;
             }
         } else if ft.is_file() && !is_secret_name(&name) {
@@ -154,6 +166,16 @@ fn copy_git(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_spellings_of_other_names_are_recognised() {
+        for name in [".env.", ".env ", "a.txt::$DATA", "GIT~1"] {
+            assert!(super::windows_alias(name), "{name}");
+        }
+        for name in [".env", "a.txt", "backup~", "~notes"] {
+            assert!(!super::windows_alias(name), "{name}");
+        }
+    }
+
     use super::*;
 
     struct Scripted(Vec<&'static str>);
@@ -171,6 +193,7 @@ mod tests {
         let source = base.join("source");
         fs::create_dir_all(source.join("src")).unwrap();
         fs::write(source.join("src/a.txt"), "old\n").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("a.txt", source.join("src/existing")).unwrap();
         let spec = crate::TaskSpec {
             goal: "change old to new".into(),
@@ -219,6 +242,7 @@ mod tests {
         let _ = fs::remove_dir_all(source.parent().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn staged_copy_of_a_git_repo_answers_git_status() {
         use ceo_core::Tool;
@@ -252,6 +276,7 @@ mod tests {
         }
         assert!(safe_rel("runs/x").is_err() && safe_rel("src/runs/x").is_ok());
         let env = std::rc::Rc::new(std::cell::RefCell::new(crate::tools::Env {
+            cancel: Default::default(),
             root: dest,
             contract: crate::Contract {
                 checks: vec![],

@@ -299,3 +299,63 @@ fn a_failed_save_blocks_an_approved_test_change() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&base);
 }
+
+/// Esc in `/task`: both the model's `run_check` and the verifier's check are stopped.
+#[test]
+fn cancel_stops_a_running_check_and_the_task_ends_cancelled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let src = project("cancel", BUGGY);
+    for tool in ["run_check", "finish"] {
+        let scratch = std::env::temp_dir().join(format!("ceo-e2e-scratch-cancel-{tool}-{}", std::process::id()));
+        let mut s = spec(src.clone(), scratch, true);
+        s.contract.checks = vec![vec!["sleep".into(), "30".into()]];
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        s.limits.cancel = Some(cancel.clone());
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let mut model = Scripted(vec![format!(r#"{{"tool":"{tool}","args":{{}}}}"#)]);
+        let report = run_task(&s, &mut model, &[], &mut Yes).unwrap();
+        setter.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "{tool}: {:?}", started.elapsed());
+        assert_eq!(report.outcome, Outcome::Cancelled, "{tool}");
+        assert!(report.applied.is_empty() && report.fresh_pass.is_none(), "{tool}");
+    }
+    let _ = fs::remove_dir_all(&src);
+}
+
+#[test]
+fn cancel_during_the_fresh_copy_check_ends_cancelled_and_applies_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let src = project("cancel-fresh", BUGGY);
+    let scratch = std::env::temp_dir().join(format!("ceo-e2e-scratch-cancel-fresh-{}", std::process::id()));
+    let mut s = spec(src.clone(), scratch.clone(), true);
+    // Passes on the working copy and sleeps on the fresh one.
+    let script = r#"case "$PWD" in *-fresh) touch started; sleep 30;; esac"#;
+    s.contract.checks = vec![vec!["sh".into(), "-c".into(), script.into()]];
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    s.limits.cancel = Some(cancel.clone());
+    let mut fresh = scratch.into_os_string();
+    fresh.push("-fresh");
+    let setter = std::thread::spawn(move || {
+        let started = PathBuf::from(fresh).join("started");
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.store(true, Ordering::SeqCst);
+        std::time::Instant::now()
+    });
+    let mut model = Scripted(vec![
+        r#"{"tool":"edit","args":{"path":"src/calc.py","old":"(len(xs) + 1)","new":"len(xs)"}}"#.into(),
+        r#"{"tool":"finish","args":{}}"#.into(),
+    ]);
+    let report = run_task(&s, &mut model, &[], &mut Yes).unwrap();
+    assert!(setter.join().unwrap().elapsed() < Duration::from_secs(2));
+    assert_eq!(report.outcome, Outcome::Cancelled);
+    assert!(report.applied.is_empty() && report.fresh_pass.is_none());
+    assert_eq!(fs::read_to_string(src.join("src/calc.py")).unwrap(), BUGGY);
+    let _ = fs::remove_dir_all(&src);
+}

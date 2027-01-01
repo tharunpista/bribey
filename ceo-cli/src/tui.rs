@@ -35,6 +35,7 @@ use crate::{agent, find, shown_model, switch_target, Totals, TIMEOUT};
 pub(crate) mod sessions;
 #[path = "coding.rs"]
 mod coding;
+pub(crate) use coding::detected_checks;
 #[path = "clipboard.rs"]
 mod clipboard;
 
@@ -83,13 +84,27 @@ enum Msg {
     Plan(String),
     /// A tool call that needs a yes or no. Dropping the sender is a no.
     Ask(String, Sender<bool>),
+    /// The `ask_user` question. Dropping the sender cancels it.
+    Question(String, Sender<String>),
     Done(Box<Answer>),
+}
+
+enum Reply {
+    Allow(Sender<bool>),
+    Text(Sender<String>),
+}
+
+/// The worker's side of `ask_user`: show the question, wait for the typed answer.
+fn question_over(tx: &Sender<Msg>, question: &str) -> Option<String> {
+    let (reply, answer) = mpsc::channel();
+    tx.send(Msg::Question(question.to_string(), reply)).ok()?;
+    answer.recv().ok()
 }
 
 struct Turn {
     rx: Receiver<Msg>,
     /// Where the answer to the open question goes.
-    ask: Option<Sender<bool>>,
+    ask: Option<Reply>,
     /// The question this answer belongs to, so the answer is always stored with its own question.
     question: String,
     /// Stops this answer's model call. One per answer, so a queued message does not start cancelled.
@@ -152,7 +167,7 @@ pub fn run(provider: &str) -> Result<(), String> {
     app.note(&format!("Bribey {} · type a message, / for commands, Esc interrupts", env!("CARGO_PKG_VERSION")));
 
     // The harness prints its sandbox line to stderr once; do that now, not over the screen.
-    ceo_harness::verify::run_checks(&Default::default(), std::path::Path::new("."), Duration::ZERO);
+    ceo_harness::verify::run_checks(&Default::default(), std::path::Path::new("."), Duration::ZERO, &Default::default());
     restore_on_panic();
     let mut terminal = enter_screen().map_err(|e| e.to_string())?;
     let result = event_loop(&mut terminal, &mut app);
@@ -355,8 +370,23 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
 /// Only an exact `y` allows the tool call. Anything else typed is a no, and a message is kept for later.
 fn answer_question(app: &mut App, raw: &str) {
     let yes = raw == "y";
-    if let Some(reply) = app.turn.as_mut().and_then(|t| t.ask.take()) {
-        let _ = reply.send(yes);
+    match app.turn.as_mut().and_then(|t| t.ask.take()) {
+        Some(Reply::Allow(reply)) => {
+            let _ = reply.send(yes);
+        }
+        Some(Reply::Text(reply)) => {
+            // An empty Enter keeps the question open.
+            if raw.trim().is_empty() {
+                if let Some(turn) = &mut app.turn {
+                    turn.ask = Some(Reply::Text(reply));
+                }
+            } else {
+                let _ = reply.send(raw.to_string());
+                app.note(&format!("answered: {}", raw.trim()));
+            }
+            return;
+        }
+        None => {}
     }
     app.note(if yes { "allowed" } else { "not allowed" });
     let line = raw.trim();
@@ -436,7 +466,14 @@ fn poll_turn(app: &mut App) {
                 app.note(&format!("{question}\nallow? type y and Enter; anything else is no"));
                 app.scroll_up = 0;
                 if let Some(turn) = &mut app.turn {
-                    turn.ask = Some(reply);
+                    turn.ask = Some(Reply::Allow(reply));
+                }
+            }
+            Ok(Msg::Question(question, reply)) => {
+                app.note(&format!("{question}\ntype your answer and Enter; Esc cancels"));
+                app.scroll_up = 0;
+                if let Some(turn) = &mut app.turn {
+                    turn.ask = Some(Reply::Text(reply));
                 }
             }
             Ok(Msg::Done(answer)) => {
@@ -948,6 +985,7 @@ fn start_turn(app: &mut App, text: String) {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let (mode, root) = (app.mode, project_dir(app));
+    let checks = coding::chat_checks(&app.code);
     std::thread::spawn(move || {
         let mut model = ProviderModel::new(profile, TIMEOUT);
         model.cancel = Some(flag.clone());
@@ -955,14 +993,16 @@ fn start_turn(app: &mut App, text: String) {
             let (reply, answer) = mpsc::channel();
             tx.send(Msg::Ask(q.to_string(), reply)).is_ok() && answer.recv().unwrap_or(false)
         };
+        let asker = tx.clone();
+        let mut ask = |q: &str| question_over(&asker, q);
         let mut note = |n: &str| {
             let _ = tx.send(Msg::Note(n.to_string()));
         };
         let mut plan = |p: &str| {
             let _ = tx.send(Msg::Plan(p.to_string()));
         };
-        let mut ui = agent::Ui { approve: &mut approve, note: &mut note, plan: &mut plan };
-        let (asked, took) = agent::turn(&mut model, &history, &mut summary, &text, mode, &root, &mut ui, &flag);
+        let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan };
+        let (asked, took) = agent::turn(&mut model, &history, &mut summary, &text, mode, &root, checks, &mut ui, &flag);
         let result = asked.reply.map(|reply| (reply, took, shown, model.served_by.clone()));
         let _ = tx.send(Msg::Done(Box::new(Answer { result, notes: asked.notes, spent: asked.spent, summary })));
     });
@@ -972,8 +1012,8 @@ fn start_turn(app: &mut App, text: String) {
 /// The folder `/project` chose, which the status line shows with the home folder as `~`.
 fn project_dir(app: &App) -> PathBuf {
     let label = app.code.project_label();
-    match (label.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+    match (label.strip_prefix('~'), ceo_providers::keys::user_home()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
         _ => PathBuf::from(label),
     }
 }
@@ -981,10 +1021,19 @@ fn project_dir(app: &App) -> PathBuf {
 fn finish_turn(app: &mut App, answer: Answer, question: &str) {
     app.summary = answer.summary;
     answer.notes.iter().for_each(|n| app.note(n));
-    answer.spent.iter().for_each(|r| app.totals.add(r));
+    let model = match &answer.result {
+        _ if app.profile.access == ceo_providers::Access::Local => "local".to_string(),
+        Ok((_, _, shown, served_by)) => served_by.clone().unwrap_or_else(|| shown.clone()),
+        Err(_) => app.shown.clone(),
+    };
+    answer.spent.iter().for_each(|r| {
+        app.totals.add(r);
+        app.totals.cost.add_reply(&model, r);
+    });
     match answer.result {
         Ok((reply, took, shown, served_by)) => {
             app.totals.add(&reply);
+            app.totals.cost.add_reply(&model, &reply);
             let counts = match (reply.prompt_tokens, reply.completion_tokens) {
                 (Some(i), Some(o)) => format!("{i} in / {o} out"),
                 _ => "tokens not reported".into(),
@@ -1182,6 +1231,7 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let left = format!("{} · {} · {} · {}", app.mode.name(), app.profile.name, app.shown, app.code.project_label());
+    let left = format!("{left} · {}", app.totals.cost.line());
     let right = if app.input.starts_with('/') {
         "Enter runs · Esc clears".to_string()
     } else if app.code.running() {
@@ -1193,8 +1243,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         "/ commands · ↑↓ history · Esc clears · Ctrl-C quit".to_string()
     };
     let mut spans = vec![Span::raw(format!(" {left}  ")), Span::styled(right, Style::default().add_modifier(Modifier::DIM))];
-    if app.turn.as_ref().is_some_and(|t| t.ask.is_some()) {
-        spans.insert(0, Span::styled(" allow? y/n ", Style::default().add_modifier(Modifier::BOLD)));
+    if let Some(ask) = app.turn.as_ref().and_then(|t| t.ask.as_ref()) {
+        let label = match ask {
+            Reply::Allow(_) => " allow? y/n ",
+            Reply::Text(_) => " answer? ",
+        };
+        spans.insert(0, Span::styled(label, Style::default().add_modifier(Modifier::BOLD)));
     }
     if app.code.reviewing() {
         spans.insert(0, Span::styled(" apply? y/n ", Style::default().add_modifier(Modifier::BOLD)));
@@ -1289,6 +1343,41 @@ mod resume_tests {
         drop(tx);
         interrupt(&mut a);
         assert!(answer.recv().is_err());
+    }
+
+    #[test]
+    fn a_typed_answer_goes_back_to_the_waiting_tool_and_esc_cancels_it() {
+        for typed in [Some("use blue"), None] {
+            let started = Instant::now();
+            let (mut t, mut a) = (term(), app(claude(), "fable"));
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            a.turn = Some(Turn { rx, ask: None, question: "q".into(), cancel: cancel.clone() });
+            let dir = std::env::temp_dir().join(format!("bribey-ask-{}", std::process::id()));
+            let (root, home) = (dir.join("ws"), dir.join("home"));
+            std::fs::create_dir_all(&root).unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut tools = ceo_harness::tools::ChatTools::new(&root, Mode::Ask, Some(&home)).unwrap();
+                let args = serde_json::json!({"question": "which color?"});
+                tools.ask_user(&args, &mut |q| question_over(&tx, q), &cancel)
+            });
+            while a.turn.as_ref().is_some_and(|t| t.ask.is_none()) {
+                poll_turn(&mut a);
+            }
+            match typed {
+                Some(text) => {
+                    press(&mut t, &mut a, KeyCode::Enter);
+                    assert!(a.turn.as_ref().unwrap().ask.is_some(), "empty Enter keeps it open");
+                    a.input = text.into();
+                    press(&mut t, &mut a, KeyCode::Enter);
+                    assert!(a.queue.is_empty(), "the answer is not queued as a message");
+                }
+                None => press(&mut t, &mut a, KeyCode::Esc),
+            }
+            assert_eq!(worker.join().unwrap(), typed.map(String::from).ok_or_else(|| "cancelled by user".to_string()));
+            eprintln!("ask_user round trip {typed:?}: {:?}", started.elapsed());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

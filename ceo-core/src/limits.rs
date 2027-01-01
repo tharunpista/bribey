@@ -18,6 +18,10 @@ pub struct Limits {
     /// Set to true from any thread to stop the run. Checked before every model call and every tool call.
     /// To also stop a call already in flight, give the same flag to the provider (`ProviderModel::cancel`).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The model's context window in tokens, when known. Every request is then fitted into it before it is sent,
+    /// and a reply may use all the room the prompt leaves (never less than `max_output_tokens`, or a third of a
+    /// window too small for that).
+    pub context_tokens: Option<usize>,
 }
 
 impl Default for Limits {
@@ -32,6 +36,7 @@ impl Default for Limits {
             keep_recent_observations: 4,
             old_observation_bytes: 600,
             cancel: None,
+            context_tokens: None,
         }
     }
 }

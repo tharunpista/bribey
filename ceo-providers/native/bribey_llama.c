@@ -107,7 +107,11 @@ static int chat(bribey_h *h, int n_msg, const char **roles, const char **content
     if (!toks || nt <= 0) { free(toks); set_err(err, errlen, "could not tokenize the prompt"); return 1; }
     if (nt + max_tokens > h->n_ctx) {
         free(toks);
-        set_err(err, errlen, "the conversation is longer than the model context; start a new conversation with /clear");
+        /* context.rs matches on "longer than the model context". */
+        if (err && errlen > 0)
+            snprintf(err, (size_t)errlen,
+                     "the conversation is longer than the model context (prompt %d + reply %d tokens, context %d); "
+                     "start a new conversation with /clear", nt, max_tokens, h->n_ctx);
         return 1;
     }
 

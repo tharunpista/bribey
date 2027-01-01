@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)).is_file()))
         .unwrap_or(false)
 }
 
@@ -23,10 +23,8 @@ fn line(status: &str, what: &str, detail: &str) {
 pub fn doctor() -> Result<(), String> {
     let mut failures = 0;
     line("OK", "bribey", &format!("version {}", env!("CARGO_PKG_VERSION")));
-    match ceo_harness::verify::sandbox_mode() {
-        "none" => line("WARN", "sandbox", "none: checks run with host filesystem and network (env allowlist only); use --require-sandbox to refuse"),
-        mode => line("OK", "sandbox", &format!("{mode}: checks run in bubblewrap")),
-    }
+    let mode = ceo_harness::verify::sandbox_mode();
+    line(if mode == "none" { "WARN" } else { "OK" }, "platform", &ceo_harness::verify::platform_line(mode));
     for bin in ["python3", "git", "claude", "codex"] {
         if on_path(bin) {
             line("OK", bin, "on PATH");

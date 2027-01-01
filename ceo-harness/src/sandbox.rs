@@ -188,23 +188,34 @@ pub fn confine(cmd: &mut Command, root: &Path) -> io::Result<()> {
 pub struct ShellOutput {
     pub code: Option<i32>,
     pub timed_out: bool,
-    /// The last 64 KiB of stdout and stderr together.
+    /// stdout and stderr together; only the last 3 MiB of a longer output.
     pub output: String,
+    /// Bytes lost from the front of `output`.
+    pub dropped: usize,
 }
 
-const KEEP_OUTPUT: usize = 64 * 1024;
+/// Under `read`'s file limit even if every byte becomes a 3-byte replacement character.
+const KEEP_OUTPUT: usize = 3 * 1024 * 1024;
 
-fn drain(pipe: Option<impl std::io::Read + Send + 'static>, into: Arc<Mutex<Vec<u8>>>) {
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>, into: Arc<Mutex<(Vec<u8>, usize)>>) {
     std::thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0u8; 8192];
         while let Ok(n @ 1..) = pipe.read(&mut chunk) {
             let mut all = into.lock().unwrap_or_else(|e| e.into_inner());
-            all.extend_from_slice(&chunk[..n]);
-            let extra = all.len().saturating_sub(KEEP_OUTPUT);
-            all.drain(..extra);
+            all.0.extend_from_slice(&chunk[..n]);
+            // Cut in large steps, so the buffer is not shifted on every read.
+            if all.0.len() > 2 * KEEP_OUTPUT {
+                trim(&mut all);
+            }
         }
     });
+}
+
+fn trim((bytes, dropped): &mut (Vec<u8>, usize)) {
+    let extra = bytes.len().saturating_sub(KEEP_OUTPUT);
+    bytes.drain(..extra);
+    *dropped += extra;
 }
 
 /// `/tmp` is closed inside the sandbox, so temporary files go under the project's `target/`.
@@ -226,8 +237,48 @@ fn temp_inside(root: &Path) -> io::Result<PathBuf> {
 /// fallback, and `--allow-unsandboxed-checks` does not apply here.
 // shortcut: a child that calls setsid outlives the group kill (still confined); use a cgroup if that matters.
 pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<ShellOutput, String> {
+    let mut command = command(argv, root)?;
+    let program = &argv[0];
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let mut child = command.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
+    let group = -(child.id() as i32);
+    let output = Arc::new(Mutex::new((Vec::new(), 0)));
+    drain(child.stdout.take(), output.clone());
+    drain(child.stderr.take(), output.clone());
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(status);
+        }
+        timed_out = started.elapsed() >= timeout;
+        if timed_out || cancel.load(Ordering::SeqCst) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // SAFETY: a plain syscall on the group this child leads; it also ends anything left running in the background.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    let _ = child.wait();
+    let drained = Instant::now() + Duration::from_millis(500);
+    while Arc::strong_count(&output) > 1 && Instant::now() < drained {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if status.is_none() && !timed_out {
+        return Err("cancelled".into());
+    }
+    let mut all = output.lock().unwrap_or_else(|e| e.into_inner());
+    trim(&mut all);
+    let output = String::from_utf8_lossy(&all.0).into_owned();
+    Ok(ShellOutput { code: status.and_then(|s| s.code()), timed_out, output, dropped: all.1 })
+}
+
+/// The confined command, ready to spawn: its own process group, output piped.
+pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
     if crate::verify::sandbox_mode() != "landlock+seccomp" {
-        return Err("no OS sandbox is available here (Linux with Landlock ABI 3+ and seccomp); shell commands do not run".into());
+        return Err("no OS sandbox is available on this linux kernel (Linux with Landlock ABI 3+ and seccomp); shell commands do not run".into());
     }
     let (program, args) = argv.split_first().ok_or("empty command")?;
     let mut command = Command::new(program);
@@ -253,38 +304,7 @@ pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
             confine(&mut command, root)
         })
         .map_err(|e| format!("cannot sandbox: {e}"))?;
-    if cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".into());
-    }
-    let mut child = command.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
-    let group = -(child.id() as i32);
-    let output = Arc::new(Mutex::new(Vec::new()));
-    drain(child.stdout.take(), output.clone());
-    drain(child.stderr.take(), output.clone());
-    let started = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break Some(status);
-        }
-        timed_out = started.elapsed() >= timeout;
-        if timed_out || cancel.load(Ordering::SeqCst) {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    // SAFETY: a plain syscall on the group this child leads; it also ends anything left running in the background.
-    unsafe { libc::kill(group, libc::SIGKILL) };
-    let _ = child.wait();
-    let drained = Instant::now() + Duration::from_millis(500);
-    while Arc::strong_count(&output) > 1 && Instant::now() < drained {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if status.is_none() && !timed_out {
-        return Err("cancelled".into());
-    }
-    let output = String::from_utf8_lossy(&output.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
-    Ok(ShellOutput { code: status.and_then(|s| s.code()), timed_out, output })
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -308,7 +328,7 @@ mod tests {
     fn check(root: &Path, argv: &[&str]) -> CheckResult {
         assert_eq!(sandbox_mode(), "landlock+seccomp", "these tests need Landlock ABI 3 and seccomp");
         let c = Contract { checks: vec![argv.iter().map(|s| s.to_string()).collect()], ..Default::default() };
-        run_checks(&c, root, Duration::from_secs(20)).remove(0)
+        run_checks(&c, root, Duration::from_secs(20), &Default::default()).remove(0)
     }
 
     fn refused(r: &CheckResult) {

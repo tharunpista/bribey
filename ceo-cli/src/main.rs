@@ -38,6 +38,7 @@ pub(crate) struct Totals {
     cached: u64,
     out: u64,
     unreported_replies: u32,
+    pub(crate) cost: ceo_harness::cost::Total,
 }
 
 impl Totals {
@@ -54,7 +55,7 @@ impl Totals {
 
     pub(crate) fn line(&self) -> String {
         let unknown = if self.unreported_replies > 0 { format!(", {} reply(ies) unreported", self.unreported_replies) } else { String::new() };
-        format!("session: {} in / {} out / {} cached{unknown}", self.fresh_in, self.out, self.cached)
+        format!("session: {} in / {} out / {} cached{unknown} · {}", self.fresh_in, self.out, self.cached, self.cost.line())
     }
 }
 
@@ -203,8 +204,7 @@ fn short_names(ids: &[String], n: usize) -> String {
 /// Finds GGUF model files in the usual download locations. Depth-limited, read-only, and never opens the files.
 /// Stores which account a route signs in with. Only the email is written, never a key or token.
 pub(crate) fn save_account(route: &str, email: &str) -> Result<(), String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
-    let dir = home.join(".config/bribey");
+    let dir = ceo_providers::keys::config_dir().ok_or("no home folder is set")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("accounts.toml");
     let mut lines: Vec<String> = std::fs::read_to_string(&path)
@@ -218,7 +218,7 @@ pub(crate) fn save_account(route: &str, email: &str) -> Result<(), String> {
 }
 
 pub(crate) fn find_model_files() -> Vec<(String, u64)> {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return vec![] };
+    let Some(home) = ceo_providers::keys::user_home() else { return vec![] };
     let roots = [home.join(".cache/huggingface/hub"), home.join("models"), home.join(".unsloth")];
     let mut found = Vec::new();
     for root in roots {
@@ -250,7 +250,7 @@ pub(crate) fn ask_once(model: &mut ProviderModel, history: &[Message], summary: 
     let started = Instant::now();
     let profile = model.profile.clone();
     let dir = std::env::current_dir().unwrap_or_default();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = ceo_providers::keys::user_home();
     let intro = || context::intro(&profile, &dir, home.as_deref(), memory::home().as_deref());
     let asked = context::ask(model, &profile, &intro, history, summary, text);
     (asked, started.elapsed())
@@ -346,15 +346,33 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
             text => {
                 let root = std::env::current_dir().map_err(|e| e.to_string())?;
                 let mut approve = |q: &str| ceo_harness::Approver::approve(&mut ceo_harness::TerminalApprover, q);
-                let mut ui = agent::Ui { approve: &mut approve, note: &mut |n| println!("{n}"), plan: &mut |_| {} };
+                // End of input counts as a cancel, and so does a pipe: its next line is a message, not an answer.
+                let mut ask = |q: &str| {
+                    if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+                        return None;
+                    }
+                    print!("{q}\nanswer> ");
+                    io::stdout().flush().ok();
+                    let mut answer = String::new();
+                    (io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
+                };
+                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {} };
                 let mode = ceo_harness::permission::mode();
-                let (asked, took) = agent::turn(&mut model, &history, &mut summary, text, mode, &root, &mut ui, &Default::default());
+                // Ctrl-C during a check stops the check; anywhere else in line mode it still quits.
+                let cancel = run_cmd::cancel_on_ctrl_c();
+                cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+                let (asked, took) = agent::turn(&mut model, &history, &mut summary, text, mode, &root, tui::detected_checks(&root), &mut ui, &cancel);
                 asked.notes.iter().for_each(|n| println!("{n}"));
-                asked.spent.iter().for_each(|r| totals.add(r));
+                let label = if profile.access == ceo_providers::Access::Local { "local".to_string() } else { model.served_by.clone().unwrap_or_else(|| shown.clone()) };
+                asked.spent.iter().for_each(|r| {
+                    totals.add(r);
+                    totals.cost.add_reply(&label, r);
+                });
                 match asked.reply {
                     Ok(reply) => {
                         println!("{}", reply.text);
                         totals.add(&reply);
+                        totals.cost.add_reply(&label, &reply);
                         println!("{}", usage_line(&profile, &shown, &reply, took));
                         println!("{}", totals.line());
                         history.push(Message { role: Role::User, content: text.to_string() });
@@ -445,8 +463,17 @@ const USAGE: &str = "usage:
   bribey --version
 
 in the session, /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what a task may do;
-rules: ~/.config/bribey/permissions.toml and DIR/.bribey/permissions.toml
-memory: saved automatically from chat; /memory lists it; notes in ~/.config/bribey/memory/";
+rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml
+memory: saved automatically from chat; /memory lists it; notes in SETTINGS/memory/
+SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribey (Windows)
+
+platform limits (`bribey doctor` shows this machine):
+  Linux    shell and checks run under Landlock+seccomp (needs Landlock ABI 3+); without it they are refused
+  macOS    no sandbox: shell, shell_output, shell_stop are off; checks need --allow-unsandboxed-checks
+  Windows  as macOS; also no 0600: files are only as private as their folder, so keep BRIBEY_HOME inside your
+           user profile; a timeout cannot catch processes left behind by a finished command; subscription
+           CLIs must be .exe files on PATH; Ctrl-C does not cancel gracefully
+  the in-process llama.cpp and speech-to-text routes are built on Linux only";
 
 fn cmd_undo(args: &[String]) -> Result<(), String> {
     let [id] = args else { return Err("usage: bribey undo RUN_ID".into()) };

@@ -4,10 +4,9 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,11 +34,11 @@ pub struct Contract {
 
 impl Contract {
     pub fn is_protected(&self, rel: &str) -> bool {
-        self.protected.iter().any(|p| under(p, rel))
+        self.protected.iter().any(|p| under(&crate::workspace::fold_case(p), &crate::workspace::fold_case(rel)))
     }
 
     pub fn is_immutable(&self, rel: &str) -> bool {
-        self.protected.iter().filter_map(|p| p.strip_prefix(IMMUTABLE)).any(|p| under(p, rel))
+        self.protected.iter().filter_map(|p| p.strip_prefix(IMMUTABLE)).any(|p| under(&crate::workspace::fold_case(p), &crate::workspace::fold_case(rel)))
     }
 
     fn visible_checks(&self) -> impl Iterator<Item = &Vec<String>> {
@@ -71,6 +70,7 @@ fn under(dir: &str, rel: &str) -> bool {
 
 /// A change to a test or to a file the contract names as a check input. It needs its own approval.
 pub fn is_test_path(c: &Contract, rel: &str) -> bool {
+    let rel = &*crate::workspace::fold_case(rel);
     let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let stem = name.split('.').next().unwrap_or(name);
     dirs.split('/').any(|d| matches!(d, "tests" | "test" | "__tests__" | "spec"))
@@ -78,7 +78,7 @@ pub fn is_test_path(c: &Contract, rel: &str) -> bool {
         || name.contains(".test.")
         || name.contains(".spec.")
         || name == "conftest.py"
-        || c.protected.iter().any(|p| under(p.strip_prefix(IMMUTABLE).unwrap_or(p), rel))
+        || c.protected.iter().any(|p| under(&crate::workspace::fold_case(p.strip_prefix(IMMUTABLE).unwrap_or(p)), rel))
 }
 
 /// (code changes, test changes)
@@ -184,6 +184,7 @@ pub fn fresh_check(
     changes: &Changes,
     c: &Contract,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<Vec<CheckResult>, String> {
     let mut name = staged.as_os_str().to_owned();
     name.push("-fresh");
@@ -195,7 +196,8 @@ pub fn fresh_check(
         changes::apply(&dir, staged, changes)?;
         // Every check, hidden ones included: the model is finished and sees none of these results.
         announce_sandbox();
-        Ok(c.checks.iter().map(|argv| run_one(argv, &dir, timeout)).collect())
+        let results = c.checks.iter().map(|argv| run_one(argv, &dir, timeout, cancel)).collect();
+        if cancel.load(Ordering::SeqCst) { Err("check cancelled".into()) } else { Ok(results) }
     })();
     let _ = fs::remove_dir_all(&dir);
     result
@@ -239,13 +241,25 @@ pub fn allow_unsandboxed() {
     ALLOW_UNSANDBOXED.store(true, Ordering::SeqCst);
 }
 
+/// One line for `doctor`: the platform, its sandbox, and the tools that cannot run without one. The shell tools
+/// have no fallback; checks can be allowed by the user.
+pub fn platform_line(mode: &str) -> String {
+    let off = match mode {
+        "none" => "disabled: shell, shell_output, shell_stop; run_check needs --allow-unsandboxed-checks",
+        _ => "disabled: none",
+    };
+    format!("{} {}; sandbox: {mode}; {off}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
 fn gate(mode: &str, allowed: bool) -> Result<(), String> {
     if mode != "none" || allowed {
         return Ok(());
     }
-    Err("refusing to run checks: no OS sandbox is available (needs Linux with Landlock ABI 3+ and seccomp), \
-         and checks execute repository code. Either run on such a kernel, or pass --allow-unsandboxed-checks to run them on this host"
-        .into())
+    Err(format!(
+        "refusing to run checks: no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp), \
+         and checks execute repository code. Either run on such a kernel, or pass --allow-unsandboxed-checks to run them on this host",
+        std::env::consts::OS
+    ))
 }
 
 /// Ok when checks may run here; the error says why not and what to do.
@@ -277,9 +291,21 @@ fn announce_sandbox() {
 
 /// Run each visible check with no shell, in `root`, with a time limit. Hidden checks are left to `fresh_check`,
 /// because these results reach the model.
-pub fn run_checks(c: &Contract, root: &Path, timeout: Duration) -> Vec<CheckResult> {
+/// When `cancel` turns true the running check's process group is killed and no later check starts; a cancelled
+/// check has no exit code, so it never passes.
+pub fn run_checks(c: &Contract, root: &Path, timeout: Duration, cancel: &AtomicBool) -> Vec<CheckResult> {
     announce_sandbox();
-    c.visible_checks().map(|argv| run_one(argv, root, timeout)).collect()
+    c.visible_checks().map(|argv| run_one(argv, root, timeout, cancel)).collect()
+}
+
+/// Checks running now. A check has its own process group, so Ctrl-C must cancel it rather than kill only us.
+pub static CHECKING: AtomicUsize = AtomicUsize::new(0);
+
+struct Checking;
+impl Drop for Checking {
+    fn drop(&mut self) {
+        CHECKING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The only variables a check sees. Everything else, API keys included, is dropped.
@@ -290,6 +316,12 @@ fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
         .collect();
     env.push(("HOME".into(), root.as_os_str().to_os_string()));
     env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    // Windows programs fail to start without these.
+    #[cfg(windows)]
+    {
+        env.extend(["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP"].iter().filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))));
+        env.push(("USERPROFILE".into(), root.as_os_str().to_os_string()));
+    }
     env
 }
 
@@ -297,7 +329,7 @@ const KEEP_OUTPUT: usize = 64 * 1024;
 const SHOW_TAIL: usize = 4000;
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
-fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
+fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> CheckResult {
     let full = argv;
     let fail = |output: String| CheckResult { argv: full.to_vec(), code: None, timed_out: false, output, zero_tests: false };
     let argv = if is_hidden(argv) { &argv[1..] } else { argv };
@@ -317,8 +349,10 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
         .envs(check_env(root))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0); // its own group, so a timeout can kill everything the check started
+        .stderr(Stdio::piped());
+    // Its own group, so a timeout can kill everything the check started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     if sandbox_mode() != "none" {
         let confined = sandbox_tmp(root).and_then(|tmp| {
             command.env("TMPDIR", tmp);
@@ -328,12 +362,17 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
             return fail(format!("cannot sandbox: {e}"));
         }
     }
+    CHECKING.fetch_add(1, Ordering::SeqCst);
+    let _checking = Checking;
+    if cancel.load(Ordering::SeqCst) {
+        return fail("cancelled".into());
+    }
     let spawned = command.spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => return fail(format!("cannot start: {e}")),
     };
-    let pid = child.id() as i32;
+    let pid = child.id();
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -344,7 +383,12 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
     }
 
     let started = Instant::now();
+    let mut cancelled = false;
     let (code, timed_out) = loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break (None, false);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false),
             Ok(None) if started.elapsed() >= timeout => break (None, true),
@@ -353,7 +397,7 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
         }
     };
     // Kill what the check left behind, then give the pipes a moment to close.
-    kill_group(pid);
+    ceo_providers::kill_tree(pid);
     let _ = child.wait();
     let until = Instant::now() + DRAIN_WAIT;
     while readers.iter().any(|r| !r.load(Ordering::SeqCst)) && Instant::now() < until {
@@ -361,6 +405,9 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration) -> CheckResult {
     }
     let bytes = output.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let tail = &bytes[bytes.len().saturating_sub(SHOW_TAIL)..];
+    if cancelled {
+        return fail("cancelled".into());
+    }
     CheckResult {
         argv: full.to_vec(),
         code,
@@ -390,13 +437,6 @@ fn pump<R: Read + Send + 'static>(mut from: R, into: Arc<Mutex<Vec<u8>>>) -> Arc
         flag.store(true, Ordering::SeqCst);
     });
     finished
-}
-
-fn kill_group(pid: i32) {
-    // SAFETY: plain syscall on a process group we created. A group that is already gone returns ESRCH.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
 }
 
 #[cfg(test)]
@@ -499,16 +539,16 @@ mod tests {
     #[test]
     fn run_checks_reports_exit_code_and_timeout() {
         let dir = scratch("exit");
-        let ok = run_one(&["true".into()], &dir, Duration::from_secs(5));
+        let ok = run_one(&["true".into()], &dir, Duration::from_secs(5), &Default::default());
         assert_eq!(ok.code, Some(0));
-        let slow = run_one(&["sleep".into(), "5".into()], &dir, Duration::from_millis(200));
+        let slow = run_one(&["sleep".into(), "5".into()], &dir, Duration::from_millis(200), &Default::default());
         assert!(slow.timed_out);
     }
 
     #[test]
     fn check_that_sleeps_past_its_timeout_is_killed_and_reported_failed() {
         let started = Instant::now();
-        let r = run_one(&["sleep".into(), "30".into()], &scratch("check_that_s"), Duration::from_millis(200));
+        let r = run_one(&["sleep".into(), "30".into()], &scratch("check_that_s"), Duration::from_millis(200), &Default::default());
         assert!(r.timed_out);
         assert_eq!(r.code, None);
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -516,9 +556,61 @@ mod tests {
     }
 
     #[test]
+    fn platform_line_matches_the_compile_target() {
+        let line = platform_line(sandbox_mode());
+        assert!(line.starts_with(std::env::consts::OS), "{line}");
+        if cfg!(target_os = "linux") {
+            assert!(platform_line("landlock+seccomp").ends_with("sandbox: landlock+seccomp; disabled: none"));
+        } else {
+            assert!(line.contains("sandbox: none; disabled: shell, shell_output, shell_stop"), "{line}");
+        }
+    }
+
+    #[test]
+    fn cancel_kills_the_check_and_its_children_and_it_never_passes() {
+        let dir = scratch("cancel");
+        let mut c = contract();
+        // The second check must not start.
+        c.checks = vec![
+            vec!["sh".into(), "-c".into(), "sleep 30 & echo $! > pid; wait".into()],
+            vec!["touch".into(), "second".into()],
+        ];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (flag, pid_file) = (cancel.clone(), dir.join("pid"));
+        let watcher = thread::spawn(move || {
+            let pid = loop {
+                if let Ok(Ok(pid)) = fs::read_to_string(&pid_file).map(|s| s.trim().parse::<i32>()) {
+                    break pid;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            let asked = Instant::now();
+            flag.store(true, Ordering::SeqCst);
+            // Gone, or a zombie waiting to be reaped.
+            while fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")) {
+                assert!(asked.elapsed() < Duration::from_secs(5), "the child survived");
+                thread::sleep(Duration::from_millis(1));
+            }
+            (asked, asked.elapsed())
+        });
+        let results = run_checks(&c, &dir, Duration::from_secs(60), &cancel);
+        let returned = Instant::now();
+        let (asked, killed) = watcher.join().unwrap();
+        println!("cancel to child gone: {} ms; cancel to return: {} ms", killed.as_millis(), (returned - asked).as_millis());
+        assert!(returned - asked < Duration::from_secs(1));
+        assert!(results.iter().all(|r| r.code.is_none() && r.output == "cancelled"));
+        assert!(!checks_pass(&c, &results) && !dir.join("second").exists());
+        assert!(matches!(decide(&c, &one_change("src/a.rs"), &results[..1]), Outcome::NotDone(_)));
+        let staged = scratch("cancel-staged");
+        c.checks = vec![vec!["true".into()]];
+        let fresh = fresh_check(&dir, &staged, &Changes::new(), &c, Duration::from_secs(5), &cancel);
+        assert_eq!(fresh.unwrap_err(), "check cancelled");
+    }
+
+    #[test]
     fn timeout_kills_the_whole_process_group() {
         let argv: Vec<String> = ["sh", "-c", "sleep 30 & echo $!; wait"].iter().map(|s| s.to_string()).collect();
-        let r = run_one(&argv, &scratch("timeout_kill"), Duration::from_millis(300));
+        let r = run_one(&argv, &scratch("timeout_kill"), Duration::from_millis(300), &Default::default());
         assert!(r.timed_out);
         let pid: i32 = r.output.trim().parse().expect("grandchild pid printed");
         thread::sleep(Duration::from_millis(100));
@@ -531,7 +623,7 @@ mod tests {
         // The parent has a key set; the check must not see it.
         std::env::set_var("OPENAI_API_KEY", "sk-test-should-not-leak");
         let root = scratch("env");
-        let r = run_one(&["env".into()], &root, Duration::from_secs(10));
+        let r = run_one(&["env".into()], &root, Duration::from_secs(10), &Default::default());
         assert_eq!(r.code, Some(0));
         assert!(!r.output.contains("OPENAI_API_KEY"), "{}", r.output);
         assert!(!r.output.contains("sk-test"), "{}", r.output);
@@ -543,7 +635,7 @@ mod tests {
     #[test]
     fn check_output_is_capped_to_the_tail() {
         let argv: Vec<String> = ["sh", "-c", "yes x | head -c 300000"].iter().map(|s| s.to_string()).collect();
-        let r = run_one(&argv, &scratch("check_output"), Duration::from_secs(10));
+        let r = run_one(&argv, &scratch("check_output"), Duration::from_secs(10), &Default::default());
         assert_eq!(r.code, Some(0));
         assert!(r.output.len() <= SHOW_TAIL);
     }
@@ -574,8 +666,8 @@ mod tests {
         let mut c = contract();
         c.checks = vec![vec!["sh".into(), "-c".into(), "test -f stray.flag".into()]];
         let t = Duration::from_secs(10);
-        assert!(checks_pass(&c, &run_checks(&c, &staged, t)));
-        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap();
+        assert!(checks_pass(&c, &run_checks(&c, &staged, t, &Default::default())));
+        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t, &Default::default()).unwrap();
         assert!(!checks_pass(&c, &fresh));
         let _ = fs::remove_dir_all(&base);
     }
@@ -616,16 +708,16 @@ mod tests {
         let mut c = contract();
         c.checks = vec![argv(&["true"]), argv(&["hidden:", "false"])];
         let t = Duration::from_secs(10);
-        let visible = run_checks(&c, &staged, t);
+        let visible = run_checks(&c, &staged, t, &Default::default());
         assert_eq!(visible.len(), 1);
         assert_eq!(decide(&c, &one_change("src/a.rs"), &visible), Outcome::Done);
-        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap();
+        let fresh = fresh_check(&src, &staged, &Changes::new(), &c, t, &Default::default()).unwrap();
         assert_eq!(fresh.len(), 2);
         assert_eq!(fresh[1].code, Some(1));
         assert!(!checks_pass(&c, &fresh));
         c.checks[1] = argv(&["hidden:", "true"]);
-        assert!(checks_pass(&c, &fresh_check(&src, &staged, &Changes::new(), &c, t).unwrap()));
-        assert_eq!(run_one(&argv(&["hidden:"]), &staged, t).code, None);
+        assert!(checks_pass(&c, &fresh_check(&src, &staged, &Changes::new(), &c, t, &Default::default()).unwrap()));
+        assert_eq!(run_one(&argv(&["hidden:"]), &staged, t, &Default::default()).code, None);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -683,7 +775,7 @@ mod tests {
     #[test]
     fn test_count_before_the_tail_still_counts() {
         let cmd = argv(&["sh", "-c", "echo 'running 3 tests'; yes x | head -c 10000; echo; echo 'running 0 tests'"]);
-        let r = run_one(&cmd, &scratch("test_count_b"), Duration::from_secs(10));
+        let r = run_one(&cmd, &scratch("test_count_b"), Duration::from_secs(10), &Default::default());
         assert_eq!(r.code, Some(0));
         assert!(!r.output.contains("running 3"));
         assert!(!r.zero_tests);

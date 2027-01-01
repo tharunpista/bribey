@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::memory;
+use crate::tui::sessions;
 
 pub(crate) const REPLY_TOKENS: u32 = 1_200;
 const SUMMARY_TOKENS: usize = 800;
@@ -99,9 +100,7 @@ pub(crate) fn budget(p: &Profile) -> usize {
     }
 }
 
-pub(crate) fn estimate(text: &str) -> usize {
-    text.len() / 3 + 8
-}
+pub(crate) use ceo_core::kernel::estimate;
 
 pub(crate) fn total(msgs: &[Message]) -> usize {
     msgs.iter().map(|m| estimate(&m.content)).sum()
@@ -156,11 +155,42 @@ pub(crate) fn stub_outputs(msgs: &mut [Message], outputs: &[usize]) -> usize {
     stubbed
 }
 
-/// One audit line per compaction, counts only. Returns the transcript line, which says so if the log failed.
-pub(crate) fn record(line: String, count: usize, how: &str) -> String {
-    match permission::home().map(|h| permission::memory_audit(&h, "chat.compact", &count.to_string(), how)) {
-        Some(Err(e)) => format!("{line}; {e}"),
-        _ => line,
+#[cfg(test)]
+thread_local!(pub(crate) static EVENT_LOG: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) });
+
+/// `<bribey home>/sessions/events.jsonl`; `/resume` lists only `.json`, so it is not taken for a conversation.
+fn event_log() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = EVENT_LOG.with(|p| p.borrow().clone()) {
+        return Some(path);
+    }
+    permission::home().map(|h| h.join("sessions/events.jsonl"))
+}
+
+/// The fields of one compaction: counts only, never message text. `model` is set for summaries.
+pub(crate) fn compaction(stage: &str, messages: (usize, usize), bytes: (usize, usize), model: Option<&str>) -> Value {
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut event = json!({"time": time, "event": "compaction", "stage": stage,
+        "messages_before": messages.0, "messages_after": messages.1, "bytes_before": bytes.0, "bytes_after": bytes.1});
+    if let Some(model) = model {
+        event["model"] = model.into();
+    }
+    event
+}
+
+/// The durable record of one compaction.
+pub(crate) fn log_compaction(event: &Value) -> Result<(), String> {
+    match event_log() {
+        Some(path) => sessions::append(&path, event).map_err(|e| format!("cannot write the compaction log: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// Logs the event and returns the transcript line, which says so if the log failed.
+pub(crate) fn record(line: String, event: &Value) -> String {
+    match log_compaction(event) {
+        Err(e) => format!("{line}; {e}"),
+        Ok(()) => line,
     }
 }
 
@@ -211,7 +241,7 @@ pub(crate) fn ask_with(
     let before = summary.clone();
     let reply = send(model, profile, (intro, history), summary, question, &mut notes, &mut spent, (reserve, call));
     // A server that is down must not replace a written summary with a trimmed one for good.
-    if reply.as_ref().is_err_and(|e| !is_context_error(e)) && notes.iter().any(|n| n.ends_with("(trimmed)")) {
+    if reply.as_ref().is_err_and(|e| !is_context_error(e)) && notes.iter().any(|n| n.contains("(trimmed)")) {
         *summary = before;
     }
     Asked { reply, notes, spent }
@@ -314,7 +344,17 @@ fn compact(
     };
     let how = if written.is_empty() { "trimmed" } else { "summary" };
     let count = cut - summary.covered;
-    notes.push(record(format!("compacted {count} older messages ({how})"), count, how));
+    // Sizes of what is sent for the history: the summary text plus the messages after it.
+    let size = |text: &str, from: usize| text.len() + history[from..].iter().map(|m| m.content.len()).sum::<usize>();
+    let (stage, name) = if written.is_empty() { ("fallback", None) } else { ("summary", Some(profile.chosen_model().unwrap_or(&profile.model))) };
+    let after = if written.is_empty() { &summary.text } else { &written };
+    let event = compaction(
+        stage,
+        (history.len() - summary.covered, history.len() - cut),
+        (size(&summary.text, summary.covered), size(after, cut)),
+        name,
+    );
+    notes.push(record(format!("compacted {count} older messages ({how})"), &event));
     // Without a model the earlier summary stays; the first request and recent turns are sent as they are.
     if !written.is_empty() {
         summary.text = written;
@@ -529,6 +569,42 @@ mod tests {
         let asked = ask(&mut fake(&[Err("boom"), Err("boom")]), &gguf(3400), &long_history(), &mut s, "next");
         assert!(asked.reply.is_err() && asked.notes[0].ends_with("(trimmed)"));
         assert_eq!(s, before);
+    }
+
+    #[cfg(unix)]
+    fn events(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_compaction_writes_one_private_event_without_message_text() {
+        use std::os::unix::fs::PermissionsExt;
+        for (reply, stage) in [(Ok("SECRET-notes"), "summary"), (Err("boom"), "fallback")] {
+            let base = temp(&format!("event-{stage}"));
+            let log = base.join("sessions/events.jsonl");
+            EVENT_LOG.with(|p| *p.borrow_mut() = Some(log.clone()));
+            let mut h = long_history();
+            h[2].content.push_str("SECRET-history");
+            let (mut m, mut s) = (fake(&[reply]), Summary::default());
+            let p = gguf(3400);
+            assert!(ask(&mut m, &p, &h, &mut s, "next").reply.is_ok());
+            let found = events(&log);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let e = &found[0];
+            let bytes = |from: usize| h[from..].iter().map(|m| m.content.len()).sum::<usize>();
+            assert_eq!(
+                (e["stage"].as_str(), e["messages_before"].as_u64(), e["messages_after"].as_u64()),
+                (Some(stage), Some(h.len() as u64), Some(KEEP as u64))
+            );
+            assert_eq!(e["bytes_before"].as_u64(), Some(bytes(0) as u64));
+            assert_eq!(e["bytes_after"].as_u64(), Some((bytes(h.len() - KEEP) + s.text.len()) as u64));
+            assert_eq!(e["model"].as_str().is_some(), stage == "summary");
+            assert!(e["time"].as_u64().unwrap() > 0 && !std::fs::read_to_string(&log).unwrap().contains("SECRET"));
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(log.parent().unwrap()), mode(&log)), (0o700, 0o600));
+            std::fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]

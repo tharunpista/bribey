@@ -80,18 +80,18 @@ pub fn load() -> Result<Vec<Profile>, String> {
     Ok(profiles)
 }
 
-/// Where the user file lives: `$BRIBEY_PROVIDERS`, else `$HOME/.config/bribey/providers.toml`.
+/// Where the user file lives: `$BRIBEY_PROVIDERS`, else `providers.toml` in `keys::config_dir()`.
 pub fn user_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BRIBEY_PROVIDERS") {
         return Some(PathBuf::from(p));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bribey/providers.toml"))
+    crate::keys::config_dir().map(|d| d.join("providers.toml"))
 }
 
 /// Expands a leading `~/` to the home directory.
 pub fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+    match (path.strip_prefix("~/"), crate::keys::user_home()) {
+        (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
     }
 }

@@ -201,9 +201,12 @@ pub fn run_task(
     }
     log("skills", json!({"used": skills_used}));
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    goal.push_str(&project_notes(&spec.source, home.as_deref(), NOTES_CAP));
+    // A quarter of a known window (bytes / 3 = tokens), so the notes cannot crowd out the task.
+    let notes_cap = spec.limits.context_tokens.map_or(NOTES_CAP, |w| NOTES_CAP.min(w * 3 / 4));
+    goal.push_str(&project_notes(&spec.source, home.as_deref(), notes_cap));
 
     let env = Rc::new(RefCell::new(Env {
+        cancel: spec.limits.cancel.clone().unwrap_or_default(),
         root: spec.scratch.clone(),
         contract: {
             // Files a rule keeps from being read are also kept out of search, listings and git.
@@ -224,13 +227,14 @@ pub fn run_task(
     let scratch = spec.scratch.clone();
     let verified = contract.clone();
     let timeout = spec.check_timeout;
+    let cancel = spec.limits.cancel.clone().unwrap_or_default();
     let mut verifier = || {
         // `finish` runs the checks too. Blocked ends the run: the model cannot repair a refusal.
         if let Err(why) = policy.permit_checks(&verified.checks) {
             return Outcome::Blocked(why);
         }
         let t = Instant::now();
-        let results = verify::run_checks(&verified, &scratch, timeout);
+        let results = verify::run_checks(&verified, &scratch, timeout, &cancel);
         let after = workspace::snapshot(&scratch).unwrap_or_default();
         let changes = changes::manifest(&before, &after);
         let outcome = verify::decide(&verified, &changes, &results);
@@ -262,8 +266,9 @@ pub fn run_task(
     let mut tests_required = false;
     if final_outcome.is_success() {
         let (code, tests) = verify::split_tests(&contract, &manifest_out);
+        let cancel = spec.limits.cancel.clone().unwrap_or_default();
         let fresh = |set: &Changes| {
-            verify::fresh_check(&spec.source, &spec.scratch, set, &contract, spec.check_timeout)
+            verify::fresh_check(&spec.source, &spec.scratch, set, &contract, spec.check_timeout, &cancel)
                 .map(|results| verify::checks_pass(&spec.contract, &results))
         };
         // Sealed before the checks, so a later change to the copy can never count as verified.
@@ -298,6 +303,9 @@ pub fn run_task(
                     ));
                 }
                 test_changes = tests;
+            }
+            Err(_) if spec.limits.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) => {
+                final_outcome = Outcome::Cancelled;
             }
             Err(e) => final_outcome = Outcome::Error(format!("fresh copy: {e}")),
         }
@@ -655,7 +663,7 @@ mod tests {
         assert!(model.0.last().unwrap().content.contains("search was renamed: use grep"));
         let offered: Vec<&str> = model.1.iter().map(|t| t.name.as_str()).collect();
         assert!(offered.contains(&"grep"), "{offered:?}");
-        for gone in ["search", "create_file", "list_dir", "shell", "fetch"] {
+        for gone in ["search", "create_file", "list_dir", "shell", "shell_output", "shell_stop", "fetch"] {
             assert!(!offered.contains(&gone), "{gone}");
         }
         let system = &model.0[0].content;
@@ -696,6 +704,69 @@ mod tests {
         let all: String = model.0.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(all.matches("run-note").count(), 1, "{all}");
         assert!(all.contains("Project notes (from BRIBEY.md):"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Never finishes: lists the folder again and again.
+    struct Loops(u32);
+
+    impl Model for Loops {
+        fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            self.0 += 1;
+            let text = r#"{"tool":"list","args":{}}"#.into();
+            Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    /// Edits one file twice in one call, then finishes.
+    struct Multi;
+
+    impl Model for Multi {
+        fn complete(&mut self, messages: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+            let text = if messages.len() == 2 {
+                r#"{"tool":"multi_edit","args":{"path":"x.txt","edits":[{"old":"one","new":"1"},{"old":"two","new":"2"}]}}"#
+            } else {
+                r#"{"tool":"finish","args":{}}"#
+            };
+            Ok(Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    fn plain_spec(root: &Path) -> TaskSpec {
+        TaskSpec {
+            goal: "g".into(),
+            source: root.join("a"),
+            scratch: root.join("scratch"),
+            contract: Contract { checks: vec![vec!["true".into()]], allowed: vec!["x.txt".into()], ..Default::default() },
+            limits: Limits { max_steps: 3, ..Limits::default() },
+            apply: true,
+            allow_delete: false,
+            ledger: None,
+            run_id: "t".into(),
+            provider: "t".into(),
+            patch: None,
+            check_timeout: Duration::from_secs(5),
+            identity: Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_looping_model_stops_at_the_step_cap() {
+        let root = tree("loops");
+        let mut model = Loops(0);
+        let report = run_task(&plain_spec(&root), &mut model, &[], &mut crate::DenyAll).unwrap();
+        assert_eq!(report.outcome, Outcome::NotDone("step budget exhausted".into()));
+        assert_eq!((model.0, report.kernel.steps), (3, 3));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_run_can_multi_edit() {
+        let root = tree("multi");
+        fs::write(root.join("a/x.txt"), "one two").unwrap();
+        let report = run_task(&plain_spec(&root), &mut Multi, &[], &mut crate::DenyAll).unwrap();
+        assert_eq!((report.outcome, report.kernel.tool_errors), (Outcome::Done, 0));
+        assert_eq!(fs::read_to_string(root.join("a/x.txt")).unwrap(), "1 2");
         fs::remove_dir_all(&root).unwrap();
     }
 }

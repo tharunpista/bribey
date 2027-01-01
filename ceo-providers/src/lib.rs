@@ -622,16 +622,32 @@ fn cancelled() -> Failure {
     Failure::other("cancelled")
 }
 
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
 
 /// Kills the child and, when it leads its own process group, everything it started.
-fn stop(child: &mut Child, group: bool) {
-    if group {
+/// Kills `pid` and what it started. Unix: the process group `pid` leads. Windows: `taskkill /T`, which finds
+/// children only while `pid` is still running.
+// shortcut: use a Windows job object if processes outliving a finished parent matter.
+pub fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
         const SIGKILL: i32 = 9;
-        // SAFETY: a plain syscall; the child is not yet reaped, so its pid still names its own group.
-        unsafe { kill(-(child.id() as i32), SIGKILL) };
+        // SAFETY: a plain syscall on a group we created; a group already gone returns ESRCH.
+        unsafe { kill(-(pid as i32), SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+fn stop(child: &mut Child, group: bool) {
+    // Windows has no process group to ask for, so the tree is always walked there.
+    if group || cfg!(windows) {
+        kill_tree(child.id());
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -648,6 +664,7 @@ fn run_bounded(program: &str, args: &[&str], input: &str, timeout: Duration, can
     // Only a cancellable call gets its own group: a separate group no longer receives the terminal's Ctrl-C.
     let group = cancel.is_some();
     if group {
+        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
     }
     let mut child = command
@@ -853,6 +870,8 @@ impl ProviderModel {
     }
 }
 
+const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message.";
+
 impl Model for ProviderModel {
     fn supports_tools(&self) -> bool {
         matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic)
@@ -895,7 +914,8 @@ impl Model for ProviderModel {
                 Ok(parse_anthropic(&d)?)
             }
             Wire::ClaudeCli => {
-                let mut args = vec!["-p", "--tools", "", "--output-format", "json"];
+                // A bare model: without these the CLI adds the user's CLAUDE.md, plugins, hooks and MCP tools to every call.
+                let mut args = vec!["-p", "--tools", "", "--output-format", "json", "--safe-mode", "--system-prompt", BARE_SYSTEM];
                 if let Some(m) = p.chosen_model() {
                     args.extend(["--model", m]);
                 }
@@ -1244,6 +1264,7 @@ mod cancel_tests {
         (call.join().unwrap(), at.elapsed())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_cancelled_cli_child_and_its_grandchild_are_killed() {
         use std::os::unix::fs::PermissionsExt;

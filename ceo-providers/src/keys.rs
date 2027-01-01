@@ -94,12 +94,24 @@ pub fn missing_hint(name: &str) -> String {
     }
 }
 
-/// Where the names-only index lives: `$BRIBEY_HOME` or `~/.config/bribey`.
-pub fn home() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("BRIBEY_HOME") {
-        return Some(PathBuf::from(h));
+/// The user's home folder: `HOME`, and on Windows `USERPROFILE` when `HOME` is unset.
+pub fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE") } else { None }).map(PathBuf::from)
+}
+
+/// The per-user settings folder: `%APPDATA%\bribey` on Windows, `~/.config/bribey` on Linux and macOS. macOS keeps
+/// the Linux path (not `~/Library/Application Support`) so one documented path works and nothing has to move.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("bribey"))
+    } else {
+        user_home().map(|h| h.join(".config").join("bribey"))
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bribey"))
+}
+
+/// `$BRIBEY_HOME`, else `config_dir()`.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("BRIBEY_HOME").map(PathBuf::from).or_else(config_dir)
 }
 
 fn index_path() -> Option<PathBuf> {

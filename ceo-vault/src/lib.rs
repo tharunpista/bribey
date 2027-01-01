@@ -605,12 +605,10 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let existed = path.is_dir();
     builder.create(path)?;
     #[cfg(windows)]
-    if !existed {
-        // An empty directory left with the inherited ACL would never be restricted later.
-        if let Err(e) = acl::restrict_to_owner(path, true) {
-            let _ = fs::remove_dir(path);
-            return Err(e);
-        }
+    // An empty directory left with the inherited ACL would never be restricted later.
+    if !existed && let Err(e) = acl::restrict_to_owner(path, true) {
+        let _ = fs::remove_dir(path);
+        return Err(e);
     }
     Ok(())
 }
@@ -622,12 +620,10 @@ pub(crate) fn open_private(options: &fs::OpenOptions, path: &Path) -> io::Result
     let existed = path.exists();
     let file = options.open(path)?;
     #[cfg(windows)]
-    if !existed {
-        if let Err(e) = acl::restrict_to_owner(path, false) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(e);
-        }
+    if !existed && let Err(e) = acl::restrict_to_owner(path, false) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
     }
     Ok(file)
 }

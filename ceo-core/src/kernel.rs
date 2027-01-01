@@ -77,8 +77,64 @@ fn clip(text: String, max: usize) -> String {
     format!("{}\n[truncated: {} bytes omitted]", &text[..end], text.len() - end)
 }
 
+/// Estimated tokens of one message.
+// shortcut: 3 bytes a token; text denser than that reaches the provider's own limit check. Use the model's
+// tokenizer if that happens.
+pub fn estimate(text: &str) -> usize {
+    text.len() / 3 + 8
+}
+
+/// Tokens of the window left unused, for the chat template and estimate error.
+const CONTEXT_MARGIN: usize = 200;
+/// What is left of a message cut to fit the window, and of an invalid reply kept in the history.
+const STUB_BYTES: usize = 200;
+
+/// Cuts `view` (built from `messages`) until it is within `limit` tokens: old tool results and replies first,
+/// oldest first, then the recent tool results. The system message and the goal are never cut, and no message is
+/// removed, so indexes stay valid. The error names the parts when even that is not enough.
+fn fit(view: &mut [Message], messages: &[Message], observation_at: &[usize], limits: &Limits, limit: usize, report: &mut Report) -> Result<(), String> {
+    let total = |v: &[Message]| v.iter().map(|m| estimate(&m.content)).sum::<usize>();
+    let recent = &observation_at[observation_at.len().saturating_sub(limits.keep_recent_observations)..];
+    let order = (2..view.len()).filter(|i| !recent.contains(i)).chain(recent.iter().copied());
+    for i in order {
+        let over = total(view).saturating_sub(limit);
+        if over == 0 {
+            return Ok(());
+        }
+        // 80 bytes for the marker.
+        let keep = view[i].content.len().saturating_sub(over * 3 + 80).max(STUB_BYTES);
+        let label = if observation_at.contains(&i) { "[earlier tool result, cut] " } else { "[earlier reply, cut] " };
+        let original = messages[i].content.clone();
+        if original.len() > keep {
+            let cut = format!("{label}{}", clip(original, keep));
+            if cut.len() < view[i].content.len() {
+                view[i].content = cut;
+                report.observations_cut += 1;
+            }
+        }
+    }
+    let all = total(view);
+    if all <= limit {
+        return Ok(());
+    }
+    let (system, goal) = (estimate(&view[0].content), estimate(&view[1].content));
+    Err(format!(
+        "not sent: the prompt needs about {all} tokens and this model's context leaves {limit} for it after the reply \
+         (system and tools {system}, goal and notes {goal}, history after cutting {}). Shorten the goal or the project \
+         notes, or use a model with a larger context",
+        all - system - goal
+    ))
+}
+
+/// True when the reply holds a JSON object that never ends.
+fn unfinished_json(text: &str) -> bool {
+    text.find('{').is_some_and(|start| {
+        matches!(serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>().next(), Some(Err(e)) if e.is_eof())
+    })
+}
+
 /// The messages sent to the model this call. Old tool results are cut; the newest stay whole.
-/// Assistant turns and the goal are never cut, so the model always sees what it asked for.
+/// `fit` cuts further when the context window is known.
 pub fn compact_view(messages: &[Message], observation_at: &[usize], limits: &Limits, report: &mut Report) -> Vec<Message> {
     let keep_from = observation_at.len().saturating_sub(limits.keep_recent_observations);
     let old: std::collections::HashSet<usize> = observation_at[..keep_from].iter().copied().collect();
@@ -183,13 +239,26 @@ pub fn run(
             report.outcome = Some(Outcome::NotDone("token budget exhausted".into()));
             break;
         }
+        let mut view = compact_view(&messages, &observation_at, &limits, &mut report);
+        let mut max_output = limits.max_output_tokens;
+        if let Some(window) = limits.context_tokens {
+            // Native tool schemas travel beside the messages; otherwise they are already in the system text.
+            let beside = if model.supports_tools() { schema_len as usize / 3 } else { 0 };
+            let room = window.saturating_sub(CONTEXT_MARGIN + beside);
+            let floor = (max_output as usize).min(window / 3);
+            if let Err(why) = fit(&mut view, &messages, &observation_at, &limits, room.saturating_sub(floor), &mut report) {
+                report.outcome = Some(Outcome::NotDone(why));
+                break;
+            }
+            let used: usize = view.iter().map(|m| estimate(&m.content)).sum();
+            max_output = u32::try_from(room - used).unwrap_or(u32::MAX);
+        }
         report.steps = report.steps.saturating_add(1);
         report.model_calls = report.model_calls.saturating_add(1);
-        let view = compact_view(&messages, &observation_at, &limits, &mut report);
         report.prompt_bytes = report.prompt_bytes.saturating_add(view.iter().map(|m| m.content.len() as u64).sum::<u64>());
         report.schema_bytes = report.schema_bytes.saturating_add(schema_len);
 
-        let reply = match model.complete(&view, &specs, limits.max_output_tokens) {
+        let reply = match model.complete(&view, &specs, max_output) {
             Ok(r) => r,
             Err(e) => {
                 // The category leads the message, so the user sees "Auth: ..." and not a bare provider string.
@@ -223,7 +292,6 @@ pub fn run(
             Some(tc) => format!("{{\"tool\": \"{}\", \"args\": {}}}", tc.name, tc.args),
             None => reply.text.clone(),
         };
-        messages.push(Message { role: Role::Assistant, content: shown });
 
         // Structured call first. Text JSON is only a fallback for servers without native tool calls.
         // A structured call with an empty name or non-object args is invalid, so it never reaches finish.
@@ -233,16 +301,23 @@ pub fn run(
             None => parse_action(&reply.text),
         };
         let Some(action) = action else {
+            // A broken reply is not worth the room it takes: only its start stays in the history.
+            let cut_off = reply.completion_tokens.is_some_and(|n| n >= u64::from(max_output)) || unfinished_json(&reply.text);
+            messages.push(Message { role: Role::Assistant, content: clip(shown, STUB_BYTES) });
             report.invalid_actions = report.invalid_actions.saturating_add(1);
             if report.invalid_samples.len() < 5 {
                 report.invalid_samples.push(reply.text.chars().take(300).collect());
             }
-            messages.push(Message {
-                role: Role::User,
-                content: "Invalid: reply with one JSON object {\"tool\": NAME, \"args\": {...}}.".into(),
-            });
+            let why = if cut_off {
+                "Your reply was cut off at the output limit, so nothing was run. Reply with the JSON object only, no other \
+                 text. Make it much shorter: write a small first version, then add to it with edit."
+            } else {
+                "Invalid: reply with one JSON object {\"tool\": NAME, \"args\": {...}}."
+            };
+            messages.push(Message { role: Role::User, content: why.into() });
             continue;
         };
+        messages.push(Message { role: Role::Assistant, content: shown });
         let name = action["tool"].as_str().unwrap_or_default().to_string();
         let args = action.get("args").cloned().unwrap_or(Value::Null);
 

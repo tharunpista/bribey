@@ -371,6 +371,7 @@ name = "ceo-harness"
 version = "0.1.0"
 dependencies = [
  "ceo-core",
+ "ceo-providers",
  "libc",
  "regex",
  "serde",
@@ -380,6 +381,7 @@ dependencies = [
  "toml",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -10,8 +10,10 @@ use ceo_core::model::{ModelError, ToolSpec};
 use ceo_core::{Limits, Message, Model, Reply};
 use ceo_harness::ledger::Ledger;
 use ceo_harness::{run_task, skills, Approver, Contract, TaskReport, TaskSpec, TerminalApprover};
-use ceo_providers::{default_profiles, Profile, ProviderModel};
+use ceo_providers::{default_profiles, Profile, ProviderModel, Wire};
 use serde_json::json;
+
+use crate::context;
 
 pub struct RunArgs {
     pub provider: String,
@@ -43,20 +45,20 @@ fn record_route(report: &mut TaskReport, model: &ProviderModel, spec: &TaskSpec)
         .and_then(|l| l.record("route", json!({
             "run": spec.run_id, "provider": spec.provider,
             "requested_model": model.profile.chosen_model(),
-            "served_by": report.kernel.served_by, "cost_usd": report.kernel.cost_usd,
+            "served_by": report.kernel.served_by,
+            "cost_usd": ceo_harness::cost::for_run(if model.profile.access == ceo_providers::Access::Local { "local" } else { report.kernel.served_by.as_deref().or(model.profile.chosen_model()).unwrap_or("unknown") }, &report.kernel).0.usd,
         })))
         .map_err(|e| format!("ledger: {e}"))
 }
 
 static CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
-/// First Ctrl-C during the model loop asks it to stop. A second one, or one outside the loop (staging, fresh
-/// check, approval, apply), kills the process as usual, because nothing there reads the flag.
-// shortcut: a check already running finishes (or times out) first; pass the flag to the harness to stop it.
-#[cfg(target_os = "linux")]
+/// First Ctrl-C during the model loop or a check asks it to stop. A second one, or one anywhere else (staging,
+/// approval, apply), kills the process as usual, because nothing there reads the flag.
+#[cfg(unix)]
 extern "C" fn on_interrupt(_: libc::c_int) {
     // Only atomics, signal and raise: all safe inside a signal handler.
-    let watched = ceo_core::kernel::ACTIVE.load(Ordering::SeqCst);
+    let watched = ceo_core::kernel::ACTIVE.load(Ordering::SeqCst) || ceo_harness::verify::CHECKING.load(Ordering::SeqCst) > 0;
     if !watched || CANCEL.get().is_none_or(|c| c.swap(true, Ordering::SeqCst)) {
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -65,9 +67,9 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     }
 }
 
-fn cancel_on_ctrl_c() -> Arc<AtomicBool> {
+pub(crate) fn cancel_on_ctrl_c() -> Arc<AtomicBool> {
     let flag = CANCEL.get_or_init(Arc::default).clone();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
     }
@@ -81,6 +83,38 @@ struct Watched<'a> {
     progress: &'a mut dyn FnMut(String),
     /// The task list last reported, so an unchanged one is not printed again.
     plan: String,
+    /// The run ledger and id, for compaction events.
+    log: (PathBuf, String),
+    /// Message lengths of the last request, to log each cut once.
+    sent: Vec<usize>,
+}
+
+impl Watched<'_> {
+    /// The kernel cuts old tool results and replies in what it sends; this records the ones cut since the last request.
+    fn record_cuts(&mut self, messages: &[Message]) {
+        let (mut cuts, mut omitted, mut added) = (0, 0, 0);
+        for (i, m) in messages.iter().enumerate() {
+            if self.sent.get(i) == Some(&m.content.len()) {
+                continue;
+            }
+            let Some(rest) = m.content.strip_prefix("[earlier tool result, cut] ").or_else(|| m.content.strip_prefix("[earlier reply, cut] ")) else { continue };
+            let Some((head, n)) = rest.strip_suffix(" bytes omitted]").and_then(|r| r.rsplit_once("\n[truncated: ")) else { continue };
+            let Ok(n) = n.parse::<usize>() else { continue };
+            cuts += 1;
+            omitted += head.len() + n;
+            added += m.content.len();
+        }
+        self.sent = messages.iter().map(|m| m.content.len()).collect();
+        if cuts == 0 {
+            return;
+        }
+        let after: usize = self.sent.iter().sum();
+        let mut event = context::compaction("cut", (messages.len(), messages.len()), (after + omitted - added, after), None);
+        event["run"] = self.log.1.clone().into();
+        if let Err(e) = Ledger::open(&self.log.0).and_then(|l| l.record("compaction", event)) {
+            (self.progress)(format!("compaction not logged: {e}"));
+        }
+    }
 }
 
 impl Model for Watched<'_> {
@@ -92,6 +126,7 @@ impl Model for Watched<'_> {
         if !std::mem::replace(&mut self.started, true) {
             (self.progress)("project staged; model working".into());
         }
+        self.record_cuts(messages);
         let reply = self.model.complete(messages, tools, max_tokens)?;
         let action = match &reply.tool_call {
             Some(tc) => Some((tc.name.clone(), tc.args.clone())),
@@ -132,7 +167,7 @@ pub(crate) fn execute(
     progress: &mut dyn FnMut(String),
 ) -> Result<(TaskReport, Option<String>), String> {
     if args.require_sandbox && ceo_harness::verify::sandbox_mode() == "none" {
-        return Err("no OS sandbox is available here (bubblewrap cannot create namespaces), and --require-sandbox was given".into());
+        return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp), and --require-sandbox was given", std::env::consts::OS));
     }
     // Refuse before any model call is spent.
     ceo_harness::verify::check_gate()?;
@@ -144,6 +179,8 @@ pub(crate) fn execute(
         "sandbox": ceo_harness::verify::sandbox_label(),
     });
     let provider = profile.name.clone();
+    // Only an in-process model's window is known.
+    let window = (profile.wire == Wire::Gguf).then(|| profile.n_ctx.max(0) as usize);
     let mut model = ProviderModel::for_actions(profile, Duration::from_secs(600));
     model.cancel = Some(cancel.clone());
     let available = skills::load_dir(&args.skills_dir).unwrap_or_default();
@@ -167,6 +204,7 @@ pub(crate) fn execute(
             if let Some(s) = args.time_limit { l.deadline = std::time::Duration::from_secs(s); }
             if let Some(b) = args.old_bytes { l.old_observation_bytes = b; }
             l.cancel = Some(cancel);
+            l.context_tokens = window;
             l
         },
         check_timeout: Duration::from_secs(120),
@@ -178,7 +216,8 @@ pub(crate) fn execute(
         run_id,
         allow_delete: args.allow_delete,
     };
-    let mut watched = Watched { model, started: false, progress, plan: String::new() };
+    let log = (spec.ledger.clone().unwrap_or_default(), spec.run_id.clone());
+    let mut watched = Watched { model, started: false, progress, plan: String::new(), log, sent: Vec::new() };
     let mut report = run_task(&spec, &mut watched, &available, approver)?;
     // Not fatal: the run may already be applied, so its summary must still be shown.
     let warning = record_route(&mut report, &watched.model, &spec).err();
@@ -218,6 +257,8 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
         Some(false) => "FAIL",
         None => "NOT_RUN",
     };
+    let label = if profile.access == ceo_providers::Access::Local { "local" } else { k.served_by.as_deref().or(profile.chosen_model()).unwrap_or("unknown") };
+    let (cost, unreported) = ceo_harness::cost::for_run(label, k);
     let summary = json!({
         "run_id": run_id,
         "provider": profile.name,
@@ -228,7 +269,7 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
         },
         "requested_model": profile.chosen_model(),
         "served_by": k.served_by,
-        "cost_usd": k.cost_usd,
+        "cost_usd": cost.usd, "cost_basis": cost.basis, "cost_line": cost.line(), "cost_unreported_calls": unreported,
         "outcome": report.outcome.label(),
         "fresh_check": fresh_check,
         "applied": !report.applied.is_empty(),
@@ -261,6 +302,25 @@ mod tests {
 
     use super::*;
 
+    /// The window of an in-process route reaches the kernel: a task too large for it is refused, not sent.
+    #[test]
+    fn a_gguf_route_runs_with_its_window() {
+        let dir = std::env::temp_dir().join(format!("bribey-window-route-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        ceo_harness::verify::allow_unsandboxed();
+        let mut profile = default_profiles().into_iter().find(|p| p.name == "gguf").unwrap();
+        profile.n_ctx = 300;
+        let args = RunArgs {
+            provider: "gguf".into(), workspace: dir.join("ws"), goal: "go".into(), checks: vec![vec!["true".into()]], allowed: vec![],
+            protected: vec![], apply: false, allow_new_files: true, allow_delete: false, require_sandbox: false, max_steps: 2,
+            skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None,
+        };
+        let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}).unwrap();
+        assert_eq!(report.kernel.model_calls, 0);
+        assert!(matches!(&report.outcome, ceo_core::Outcome::NotDone(why) if why.starts_with("not sent: ")), "{:?}", report.outcome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_unchanged_task_list_is_printed_once() {
         let dir = std::env::temp_dir().join(format!("bribey-plan-run-{}", std::process::id()));
@@ -268,6 +328,7 @@ mod tests {
         let cli = dir.join("claude.sh");
         std::fs::write(&cli, r#"#!/bin/sh
 if [ "$1" = auth ]; then echo '{"loggedIn": true}'; exit 0; fi
+echo "$*" >"$0.args"
 cat >/dev/null
 printf '%s\n' '{"result":"{\"tool\":\"todo\",\"args\":{\"items\":[{\"text\":\"a\",\"status\":\"doing\"}]}}"}'
 "#).unwrap();
@@ -277,12 +338,28 @@ printf '%s\n' '{"result":"{\"tool\":\"todo\",\"args\":{\"items\":[{\"text\":\"a\
         let model = ProviderModel::for_actions(profile, Duration::from_secs(20));
         let mut lines = Vec::new();
         let mut progress = |l: String| lines.push(l);
-        let mut watched = Watched { model, started: true, progress: &mut progress, plan: String::new() };
+        let log = dir.join("ledger.jsonl");
+        let mut watched = Watched { model, started: true, progress: &mut progress, plan: String::new(), log: (log.clone(), "r1".into()), sent: vec![] };
         let ask = [Message { role: ceo_core::Role::User, content: "go".into() }];
         for _ in 0..2 {
             watched.complete(&ask, &[], 100).unwrap();
         }
+        // Two requests with the same cut result: one event.
+        let limits = Limits { keep_recent_observations: 0, old_observation_bytes: 10, ..Limits::default() };
+        let full = [ask[0].clone(), Message { role: ceo_core::Role::User, content: "SECRET".repeat(100) }];
+        let view = ceo_core::kernel::compact_view(&full, &[1], &limits, &mut Default::default());
+        for _ in 0..2 {
+            watched.complete(&view, &[], 100).unwrap();
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let e: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((&e["event"], &e["stage"], &e["run"], &e["bytes_before"]), (&json!("compaction"), &json!("cut"), &json!("r1"), &json!(602)));
+        assert_eq!(e["bytes_after"], json!(2 + view[1].content.len()));
+        assert!(!text.contains("SECRET"));
         assert_eq!(lines, ["plan: 0 of 1 done"]);
+        // A bare model: the user's CLAUDE.md, plugins and MCP tools stay out of the request.
+        let argv = std::fs::read_to_string(format!("{}.args", cli.display())).unwrap();
+        assert!(argv.contains("--safe-mode --system-prompt You are a model behind a program."), "{argv}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

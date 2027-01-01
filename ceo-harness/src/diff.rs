@@ -12,6 +12,7 @@ enum Op<'a> {
     Ins(&'a str),
 }
 
+// Lines keep their `\r`, so a patch for a CRLF file still applies.
 /// Patch text for one file. `None` old means the file is new, `None` new means it is deleted.
 pub fn file_patch(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
     let a = if old.is_some() { format!("a/{path}") } else { "/dev/null".into() };
@@ -19,8 +20,8 @@ pub fn file_patch(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String 
     let (Ok(o), Ok(n)) = (decode(old), decode(new)) else {
         return format!("Binary files {a} and {b} differ\n");
     };
-    let o_lines: Vec<&str> = o.map(|t| t.lines().collect()).unwrap_or_default();
-    let n_lines: Vec<&str> = n.map(|t| t.lines().collect()).unwrap_or_default();
+    let o_lines: Vec<&str> = o.map(|t| t.split_terminator('\n').collect()).unwrap_or_default();
+    let n_lines: Vec<&str> = n.map(|t| t.split_terminator('\n').collect()).unwrap_or_default();
     let ops = line_ops(&o_lines, &n_lines);
     let mut out = format!("--- {a}\n+++ {b}\n");
     out.push_str(&hunks(&ops));

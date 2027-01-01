@@ -7,8 +7,6 @@ edition = "2024"
 ceo-vault = { path = "../ceo-vault" }
 rpassword = "7.5"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 ceo-core = { version = "0.1.0", path = "../ceo-core" }
 ceo-harness = { version = "0.1.0", path = "../ceo-harness" }
 ceo-providers = { version = "0.1.0", path = "../ceo-providers" }
@@ -20,3 +18,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 [[bin]]
 name = "bribey"
 path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

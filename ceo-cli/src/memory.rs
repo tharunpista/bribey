@@ -355,7 +355,8 @@ pub(crate) fn tool(home: &Path, args: &Value, local: bool) -> Result<String, Str
     }
 }
 
-#[cfg(test)]
+// Unix only: these assert file modes and symlinks.
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 

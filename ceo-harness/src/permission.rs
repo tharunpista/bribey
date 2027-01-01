@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -13,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::tools::{self, Context, Shared};
-use crate::workspace::safe_rel;
+use crate::workspace::{fold_case, safe_rel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -180,6 +179,7 @@ impl Rule {
             && match (self.effect, action) {
                 (Effect::Allow, Action::Shell) => self.pattern == target || (!chained(target) && matches(&self.pattern, target)),
                 (Effect::Allow, Action::Web) => url_matches(&self.pattern, target),
+                (_, Action::Read | Action::Write | Action::Edit) => matches(&fold_case(&self.pattern), &fold_case(target)),
                 _ => matches(&self.pattern, target),
             }
     }
@@ -231,18 +231,18 @@ pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decisi
     }
 }
 
-/// `$BRIBEY_HOME`, else `~/.config/bribey`.
+/// `$BRIBEY_HOME`, else the platform's settings folder (`ceo_providers::keys::config_dir`).
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("BRIBEY_HOME")
         .map(PathBuf::from)
         .or_else(test_home)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bribey")))
+        .or_else(ceo_providers::keys::config_dir)
 }
 
 /// Cargo names test binaries `name-<16 hex digits>`; those must never write the user's audit log or read their rules.
 fn test_home() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let (_, hash) = exe.file_name()?.to_str()?.rsplit_once('-')?;
+    let (_, hash) = exe.file_stem()?.to_str()?.rsplit_once('-')?;
     let test = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
     test.then(|| std::env::temp_dir().join(format!("bribey-test-home-{}", std::process::id())))
 }
@@ -257,7 +257,12 @@ fn audit(log: &Path, action: &str, target: &str, decision: &str, reason: &str) -
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let target: String = target.chars().take(MAX_TARGET_CHARS).collect();
     let line = json!({"time": time, "action": action, "target": target, "decision": decision, "reason": reason});
-    let mut file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    // On Windows the file is private only through its folder.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(log)?;
     file.write_all(format!("{line}\n").as_bytes())
 }
 
@@ -381,7 +386,7 @@ impl Gate {
             "list" | "git_status" | "git_diff" => (Action::Read, args.get("path").and_then(Value::as_str).unwrap_or(".")),
             "glob" | "grep" => (Action::Search, text("pattern")),
             "find_symbol" | "find_references" => (Action::Search, text("name")),
-            "edit" => (Action::Edit, text("path")),
+            "edit" | "multi_edit" => (Action::Edit, text("path")),
             "write" => {
                 // Replacing a file is also an edit, so a rule that denies editing it applies.
                 let replace = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
@@ -395,6 +400,7 @@ impl Gate {
                 return policy.permit_checks(&self.env.borrow().contract.checks);
             }
             "todo" => return policy.record("todo", "", "allow", "changes no files"),
+            "ask_user" => return policy.record("ask_user", "", "allow", "changes no files"),
             other => {
                 policy.record("unknown", other, "deny", "tool has no permission mapping")?;
                 return Err(format!("permission denied: {other} has no permission mapping"));
@@ -537,6 +543,7 @@ mod tests {
 
     fn gated(d: &Path, mode: Mode, list: Rules) -> (Shared, Vec<Box<dyn Tool>>) {
         let env = Rc::new(RefCell::new(Env {
+            cancel: Default::default(),
             root: d.join("ws"),
             contract: Contract {
                 checks: vec![vec!["env".into(), "K=v".into(), "touch".into(), "ran".into()]],
@@ -607,6 +614,18 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("ws/a.txt")).unwrap(), "OLD");
         let log = fs::read_to_string(d.join("home/audit.log")).unwrap();
         assert!(log.lines().count() == 1 && log.contains(r#""decision":"deny""#), "{log}");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_coding_run_answers_ask_user_without_a_user_and_writes_nothing() {
+        let d = scratch("ask-run");
+        let (_, mut tools) = gated(&d, Mode::Plan, Rules::default());
+        let out = call(&mut tools, "ask_user", json!({"question": "SECRETQ"})).unwrap();
+        assert_eq!(out, "Result of ask_user: no user to answer during a run; state the assumption and continue");
+        assert_eq!(fs::read_dir(d.join("ws")).unwrap().count(), 1, "only .bribey");
+        let log = fs::read_to_string(d.join("home/audit.log")).unwrap();
+        assert!(log.lines().count() == 1 && !log.contains("SECRETQ"), "{log}");
         fs::remove_dir_all(d).unwrap();
     }
 
