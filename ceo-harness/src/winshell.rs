@@ -39,15 +39,21 @@ fn setting() -> &'static Result<bool, String> {
 }
 
 /// How the shell runs here; `None` is the usual refusal.
+/// The opt-in matters only when nothing confines the shell: a working sandbox wins over it.
 pub fn decide(windows: bool, confined: bool, setting: &Result<bool, String>) -> Result<Option<Shell>, String> {
     if windows {
         match setting {
             Err(e) => return Err(e.clone()),
-            Ok(true) => return Ok(Some(Shell::JobObject)),
-            Ok(false) => {}
+            Ok(true) if !confined => return Ok(Some(Shell::JobObject)),
+            Ok(_) => {}
         }
     }
     Ok(confined.then_some(Shell::Confined))
+}
+
+/// Windows: whether a sandbox confines the shell now. Elsewhere the answer is never used.
+fn confined_now() -> bool {
+    cfg!(windows) && crate::verify::sandbox_mode() != "none"
 }
 
 pub(crate) fn here(confined: bool) -> Result<Option<Shell>, String> {
@@ -56,11 +62,11 @@ pub(crate) fn here(confined: bool) -> Result<Option<Shell>, String> {
 
 /// True when shell commands run with no file or network confinement.
 pub fn unconfined() -> bool {
-    matches!(here(false), Ok(Some(Shell::JobObject)))
+    matches!(decide(cfg!(windows), confined_now(), setting()), Ok(Some(Shell::JobObject)))
 }
 
-fn status_of(windows: bool, setting: &Result<bool, String>) -> Option<Result<&'static str, String>> {
-    match decide(windows, false, setting) {
+fn status_of(windows: bool, confined: bool, setting: &Result<bool, String>) -> Option<Result<&'static str, String>> {
+    match decide(windows, confined, setting) {
         Ok(Some(Shell::JobObject)) => Some(Ok(NOTICE)),
         Ok(_) => None,
         Err(e) => Some(Err(e)),
@@ -69,7 +75,7 @@ fn status_of(windows: bool, setting: &Result<bool, String>) -> Option<Result<&'s
 
 /// For `doctor` and the banner: nothing while off, the notice while on, or what is wrong with the settings.
 pub fn status() -> Option<Result<&'static str, String>> {
-    status_of(cfg!(windows), setting())
+    status_of(cfg!(windows), confined_now(), setting())
 }
 
 pub(crate) fn description(unconfined: bool) -> &'static str {
@@ -143,15 +149,18 @@ mod tests {
         assert_eq!(decide(true, false, &off), Ok(None));
         assert_eq!(decide(true, false, &on), Ok(Some(Shell::JobObject)));
         assert_eq!(decide(true, false, &bad), Err("bad value".into()));
+        // A working sandbox confines the shell even with the opt-in on, so nothing says "no confinement".
+        assert_eq!(decide(true, true, &on), Ok(Some(Shell::Confined)));
+        assert_eq!(status_of(true, true, &on), None);
         // Elsewhere the setting changes nothing: confined stays confined, and no sandbox stays refused.
         for setting in [&off, &on, &bad] {
             assert_eq!(decide(false, true, setting), Ok(Some(Shell::Confined)));
             assert_eq!(decide(false, false, setting), Ok(None));
-            assert_eq!(status_of(false, setting), None);
+            assert_eq!(status_of(false, false, setting), None);
         }
-        assert_eq!(status_of(true, &off), None);
-        assert_eq!(status_of(true, &on), Some(Ok("shell: ON, no file or network confinement (Windows)")));
-        assert_eq!(status_of(true, &bad), Some(Err("bad value".into())));
+        assert_eq!(status_of(true, false, &off), None);
+        assert_eq!(status_of(true, false, &on), Some(Ok("shell: ON, no file or network confinement (Windows)")));
+        assert_eq!(status_of(true, false, &bad), Some(Err("bad value".into())));
         assert!(description(true).contains("NOT sandboxed") && !description(true).contains("in a sandbox"));
         assert!(!how(true, false).contains("sandbox") && !how(true, true).contains("sandbox"));
         assert_eq!((how(false, false), how(false, true)), ("in the sandbox", "in the background in the sandbox"));
@@ -172,7 +181,7 @@ mod tests {
         let setting = load(Some(&home("off", None)));
         assert_eq!(
             crate::sandbox::ready(decide(true, false, &setting)).unwrap_err(),
-            "no OS sandbox is available on this windows host (needs Linux with Landlock, or macOS; on Windows only an opt-in to unsandboxed execution runs commands); shell commands do not run"
+            format!("no OS sandbox is available on this windows host (needs {}); shell commands do not run", crate::sandbox::NEEDS)
         );
     }
 

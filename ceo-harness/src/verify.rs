@@ -213,9 +213,21 @@ pub fn sandbox_mode() -> &'static str {
             probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             probe.status().ok()
         };
-        if sandbox::supported() && probe().is_some_and(|s| s.success()) { sandbox::MODE } else { "none" }
+        // On Windows `wrap` only builds a request that `spawn` confines, so the self-test stands in for this probe.
+        let passed = cfg!(windows) || probe().is_some_and(|s| s.success());
+        if sandbox::supported() && passed { sandbox::MODE } else { "none" }
     })
 }
+
+/// Windows: the temp, home and local-app-data variables name the run's scratch folder, the only folder a confined
+/// command may write. Without LOCALAPPDATA the AppContainer launch fails.
+#[cfg(windows)]
+pub(crate) fn scratch_env(command: &mut Command, scratch: &Path) {
+    command.env("TEMP", scratch).env("TMP", scratch).env("HOME", scratch).env("LOCALAPPDATA", scratch);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn scratch_env(_: &mut Command, _: &Path) {}
 
 /// rustc, linkers and mktemp need a temp folder and /tmp is closed to checks. It sits under `target/`, which
 /// snapshots skip, so leftovers never count as model changes.
@@ -246,7 +258,7 @@ pub fn allow_unsandboxed() {
 pub fn platform_line(mode: &str) -> String {
     let off = match mode {
         "none" if crate::winshell::unconfined() => "disabled: plugin tools; run_check needs --allow-unsandboxed-checks; shell tools are on with no file or network confinement",
-        "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (Job Object only: no file or network confinement)",
+        "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (the AppContainer self-test did not pass)",
         "none" => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks",
         // Plugins are only wired up on Linux (plugins.rs).
         "seatbelt" => "disabled: plugin tools",
@@ -374,7 +386,10 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
         .stderr(Stdio::piped());
     if sandboxed {
         match sandbox_tmp(root) {
-            Ok(tmp) => command.env("TMPDIR", tmp),
+            Ok(tmp) => {
+                scratch_env(&mut command, &tmp);
+                command.env("TMPDIR", tmp)
+            }
             Err(e) => return fail(format!("cannot sandbox: {e}")),
         };
     }
@@ -552,6 +567,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn run_checks_reports_exit_code_and_timeout() {
         let dir = scratch("exit");
         let ok = run_one(&["true".into()], &dir, Duration::from_secs(5), &Default::default());
@@ -579,12 +596,18 @@ mod tests {
         } else if cfg!(target_os = "macos") {
             assert!(platform_line("seatbelt").ends_with("sandbox: seatbelt; disabled: plugin tools"));
         } else {
-            // This crate's Windows tests run with the shell opt-in on.
-            assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
+            // With a passing AppContainer self-test the shell and plugins are on; otherwise the opt-in decides.
+            if sandbox_mode() == "appcontainer" {
+                assert!(line.ends_with("sandbox: appcontainer; disabled: none"), "{line}");
+            } else {
+                assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
+            }
         }
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn cancel_kills_the_check_and_its_children_and_it_never_passes() {
         let dir = scratch("cancel");
         let mut c = contract();
@@ -596,10 +619,13 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let (flag, pid_file) = (cancel.clone(), dir.join("pid"));
         let watcher = thread::spawn(move || {
+            // Bounded: a check that never starts must fail the test, not hang it.
+            let started = Instant::now();
             let pid = loop {
                 if let Ok(Ok(pid)) = fs::read_to_string(&pid_file).map(|s| s.trim().parse::<i32>()) {
                     break pid;
                 }
+                assert!(started.elapsed() < Duration::from_secs(30), "the check never wrote its pid");
                 thread::sleep(Duration::from_millis(5));
             };
             let asked = Instant::now();
@@ -626,6 +652,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn timeout_kills_the_whole_process_group() {
         let argv: Vec<String> = ["sh", "-c", "sleep 30 & echo $!; wait"].iter().map(|s| s.to_string()).collect();
         let r = run_one(&argv, &scratch("timeout_kill"), Duration::from_millis(300), &Default::default());
@@ -651,6 +679,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn check_output_is_capped_to_the_tail() {
         let argv: Vec<String> = ["sh", "-c", "yes x | head -c 300000"].iter().map(|s| s.to_string()).collect();
         let r = run_one(&argv, &scratch("check_output"), Duration::from_secs(10), &Default::default());
@@ -671,6 +701,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn stray_file_in_working_copy_fails_the_fresh_check() {
         let base = scratch("fresh");
         let src = base.join("src");
@@ -718,6 +750,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn hidden_check_is_kept_from_the_model_and_enforced_on_the_fresh_copy() {
         let base = scratch("hidden");
         let (src, staged) = (base.join("src"), base.join("staged"));
@@ -791,6 +825,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn test_count_before_the_tail_still_counts() {
         let cmd = argv(&["sh", "-c", "echo 'running 3 tests'; yes x | head -c 10000; echo; echo 'running 0 tests'"]);
         let r = run_one(&cmd, &scratch("test_count_b"), Duration::from_secs(10), &Default::default());

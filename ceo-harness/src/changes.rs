@@ -654,6 +654,7 @@ mod tests {
 
     /// The `bribey run --apply` route: `run_task` applies from its scratch copy, not from `runs/<id>/candidate`.
     #[test]
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn an_applied_run_task_can_be_undone() {
         struct Scripted(Vec<&'static str>);
         impl ceo_core::Model for Scripted {

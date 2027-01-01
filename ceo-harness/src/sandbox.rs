@@ -26,6 +26,12 @@ mod os;
 #[cfg(windows)]
 #[path = "sandbox_windows.rs"]
 mod os;
+#[cfg(windows)]
+#[path = "sandbox_windows_appcontainer.rs"]
+mod appcontainer;
+#[cfg(windows)]
+#[path = "sandbox_windows_selftest.rs"]
+mod selftest;
 
 pub use os::*;
 
@@ -158,7 +164,23 @@ pub(crate) fn ready(shell: Result<Option<crate::winshell::Shell>, String>) -> Re
 }
 
 pub(crate) fn refusal() -> String {
-    format!("no OS sandbox is available on this {} host (needs {NEEDS}); shell commands do not run", std::env::consts::OS)
+    format!("no OS sandbox is available on this {} host (needs {NEEDS}){}; shell commands do not run", std::env::consts::OS, self_test_reason())
+}
+
+/// Windows names the self-test failure that refused the sandbox; the other platforms add nothing.
+#[cfg(windows)]
+fn self_test_reason() -> String {
+    os::reason().map(|r| format!("; self-test: {r}")).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn self_test_reason() -> String {
+    String::new()
+}
+
+/// Windows without a passing self-test: the only commands that run are the user's opt-in, on the host.
+fn host_opt_in() -> bool {
+    cfg!(windows) && !supported()
 }
 
 /// The confined command, ready to `spawn`: output piped, environment cleared.
@@ -172,7 +194,7 @@ pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
         crate::winshell::settings_outside(root, crate::permission::home().as_deref())?;
         (dir, tmp) = (crate::winshell::windows_dir(&dir)?, crate::winshell::windows_dir(&tmp)?);
     }
-    let mut command = if MODE == "none" {
+    let mut command = if MODE == "none" || host_opt_in() {
         let mut host = Command::new(program);
         host.args(&argv[1..]);
         host
@@ -203,6 +225,8 @@ pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
             }
         }
         command.env("TEMP", &tmp).env("TMP", &tmp).env("USERPROFILE", &tmp);
+        // AppContainer launches fail with ERROR_ENVVAR_NOT_FOUND unless LOCALAPPDATA is set; point it at the scratch.
+        command.env("LOCALAPPDATA", &tmp);
     }
     // Caches tools drop in HOME must not land among the project's files.
     command.env("TMPDIR", &tmp).env("HOME", &tmp);

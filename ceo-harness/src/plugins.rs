@@ -252,12 +252,12 @@ impl PluginTool {
 /// (exit code, or None for a timeout; stdout; stderr). Each stream keeps its first 64 KiB.
 type Finished = (Option<i32>, Vec<u8>, Vec<u8>);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn execute(_: &[String], _: &Path, _: String, _: Duration, _: &AtomicBool) -> Result<Finished, String> {
     Err(crate::sandbox::refusal())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn execute(argv: &[String], root: &Path, input: String, timeout: Duration, cancel: &AtomicBool) -> Result<Finished, String> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -281,7 +281,11 @@ fn execute(argv: &[String], root: &Path, input: String, timeout: Duration, cance
     // The shell's sandbox and refusal, with `run_check`'s environment.
     let mut command = crate::sandbox::command(argv, root)?;
     let tmp = command.get_envs().find(|(k, _)| *k == "TMPDIR").and_then(|(_, v)| v.map(ToOwned::to_owned));
-    command.env_clear().envs(crate::verify::check_env(root)).envs(tmp.map(|t| ("TMPDIR", t)));
+    command.env_clear().envs(crate::verify::check_env(root));
+    if let Some(t) = &tmp {
+        crate::verify::scratch_env(&mut command, Path::new(t));
+    }
+    command.envs(tmp.map(|t| ("TMPDIR", t)));
     command.stdin(std::process::Stdio::piped());
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
