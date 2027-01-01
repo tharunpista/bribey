@@ -36,6 +36,8 @@ use super::os::Tree;
 
 /// The profile every sandboxed command runs as. Its name is also the key the SID is derived from.
 const PROFILE: &str = "bribey.sandbox";
+/// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the profile was created earlier on this account.
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 /// Right to wait on a process; it is the only right a liveness check asks for.
 const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST: children inherit only the handles listed, not every inheritable one.
@@ -47,18 +49,24 @@ const MODIFY: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUT
 pub struct Sid(*mut std::ffi::c_void);
 
 impl Sid {
-    /// Derives the SID of the profile; creates the profile first when it does not exist yet.
+    /// Creates the profile, or derives its SID when it already exists. Deriving does not need the profile to exist,
+    /// so deriving first would leave a fresh machine without a profile, and CreateProcessW then fails with ERROR_FILE_NOT_FOUND.
     pub fn profile() -> io::Result<Sid> {
+        // Parallel callers in one process race on the create; one at a time, the second sees ALREADY_EXISTS.
+        static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = wide(PROFILE);
         let mut sid = null_mut();
         // SAFETY: the name is a NUL-terminated wide string that outlives the call; no capabilities.
-        let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-        if derived != 0 {
-            // SAFETY: as above; the display name and description are the profile name again.
-            let hr = unsafe { CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid) };
-            if hr != 0 {
-                return Err(io::Error::other(format!("cannot create the AppContainer profile (HRESULT {hr:#x})")));
+        let created = unsafe { CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid) };
+        if created == HRESULT_ALREADY_EXISTS {
+            // SAFETY: as above; the derived SID is freed by Sid::drop.
+            let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+            if derived != 0 {
+                return Err(io::Error::other(format!("cannot derive the AppContainer SID (HRESULT {derived:#x})")));
             }
+        } else if created != 0 {
+            return Err(io::Error::other(format!("cannot create the AppContainer profile (HRESULT {created:#x})")));
         }
         Ok(Sid(sid))
     }
