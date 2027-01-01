@@ -496,6 +496,8 @@ mod tests {
         root
     }
 
+    // Unix only: the assertions match '/' paths in the notes; Windows paths differ.
+    #[cfg(unix)]
     #[test]
     fn notes_come_from_parents_root_first_up_to_home() {
         let root = tree("parents");
@@ -575,6 +577,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    // Only the Unix-only denied-check test builds it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct Finishes(u32);
 
     impl Model for Finishes {
@@ -585,6 +589,8 @@ mod tests {
         }
     }
 
+    // Unix only: the check runs `touch`, and the audit log matches '/' paths.
+    #[cfg(unix)]
     #[test]
     fn a_denied_check_does_not_run_on_finish() {
         let root = tree("check");

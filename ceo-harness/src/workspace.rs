@@ -223,6 +223,8 @@ mod tests {
         (crate::run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap(), source)
     }
 
+    // Unix only: creating symlinks on Windows needs Developer Mode or admin, which the runner does not grant.
+    #[cfg(unix)]
     #[test]
     fn candidate_with_a_symlink_is_not_applied() {
         let (report, source) = run_with_check("linked", "ln -sfn /etc/hostname src/link.txt");
