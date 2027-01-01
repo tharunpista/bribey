@@ -36,6 +36,8 @@ fn tree(name: &str) -> PathBuf {
 }
 
 fn run(base: &Path, check: &[&str], say: &[Value]) -> (TaskReport, String, String) {
+    // No sandbox on a Windows runner without AppContainer: checks are refused unless the host is allowed, as in the other integration tests.
+    bribey_harness::verify::allow_unsandboxed();
     let spec = TaskSpec {
         goal: "g".into(),
         source: base.join("project"),
@@ -157,7 +159,7 @@ fn finish_that_cannot_is_not_done_and_never_already_satisfied() {
     let _ = fs::remove_dir_all(base.join("runs"));
     let (report, seen, _) = run(&base, passing(), &[call("finish", json!({"status": "failed"})), call("finish", json!({}))]);
     assert!(seen.contains("FINISH_BAD_STATUS"), "{seen}");
-    assert_eq!(report.outcome, Outcome::AlreadySatisfied);
+    assert_eq!(report.outcome, Outcome::AlreadySatisfied, "{seen}");
     let _ = fs::remove_dir_all(base);
 }
 
@@ -233,8 +235,8 @@ fn a_bad_finish_status_repeated_ends_the_run_and_null_means_done() {
     assert_eq!(report.outcome, Outcome::NotDone("repeated action: finish".into()));
     assert_eq!(report.kernel.model_calls, 3);
     let _ = fs::remove_dir_all(base.join("runs"));
-    let (report, _, _) = run(&base, passing(), &[call("finish", json!({"status": null}))]);
-    assert_eq!(report.outcome, Outcome::AlreadySatisfied);
+    let (report, seen, _) = run(&base, passing(), &[call("finish", json!({"status": null}))]);
+    assert_eq!(report.outcome, Outcome::AlreadySatisfied, "{seen}");
     let _ = fs::remove_dir_all(base);
 }
 
