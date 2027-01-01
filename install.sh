@@ -1,7 +1,9 @@
 #!/bin/sh
-# Installs the prebuilt `bribey` binary on Linux and macOS.
+# Installs `bribey` on Linux and macOS. Uses the prebuilt release when one exists; otherwise builds from source.
 #   curl -fsSL https://raw.githubusercontent.com/tharunpista/bribey/main/install.sh | sh
+# Run the same line again to update.
 # BRIBEY_BASE_URL=<url>  download from here instead of the latest GitHub release (for testing)
+# BRIBEY_SOURCE=<path>   build from this checkout instead of GitHub (for testing)
 set -eu
 
 REPO=https://github.com/tharunpista/bribey
@@ -42,9 +44,11 @@ main() {
     trap 'exit 1' HUP INT TERM
     tmp=$(mktemp -d) || die "cannot create a temporary folder"
 
-    step "Downloading $asset"
-    fetch "$asset" || die "could not download $base/$asset (is there a release for $target?)"
-    fetch SHA256SUMS || die "could not download $base/SHA256SUMS"
+    if [ -n "${BRIBEY_SOURCE:-}" ] || ! { step "Downloading $asset" && fetch "$asset" && fetch SHA256SUMS; } 2>/dev/null; then
+        install_from_source
+        next_steps
+        return
+    fi
 
     step "Verifying the checksum"
     want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
@@ -73,13 +77,47 @@ main() {
         *:"$dir":*) ;;
         *) add_to_path ;;
     esac
+    next_steps
+}
 
-    step "Done. Next steps"
+# No release for this system: build the same code with Rust, installing the missing tools first.
+install_from_source() {
+    step "No prebuilt release for $target; building from source (about 5-10 minutes the first time)"
+    command -v git >/dev/null 2>&1 || die "git is required: install git, then run this again"
+    if ! command -v cargo >/dev/null 2>&1; then
+        step "Installing Rust with rustup (stable, minimal)"
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+            || die "rustup failed; install Rust from https://rustup.rs, then run this again"
+    fi
+    # shellcheck disable=SC1091
+    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+    command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH; open a new terminal and run this again"
+    case $os in
+        Linux) command -v cc >/dev/null 2>&1 || die "a C compiler is needed: install build-essential (Debian/Ubuntu) or gcc (Fedora), then run this again" ;;
+        Darwin) xcode-select -p >/dev/null 2>&1 || die "Xcode Command Line Tools are needed: run 'xcode-select --install', then run this again" ;;
+    esac
+    step "Building bribey (cargo install --locked, replaces an older build)"
+    if [ -n "${BRIBEY_SOURCE:-}" ]; then
+        cargo install --path "$BRIBEY_SOURCE/bribey-cli" --locked --force --root "$HOME/.local" || die "build failed"
+    else
+        cargo install --git "$REPO" bribey-cli --locked --force --root "$HOME/.local" || die "build failed"
+    fi
+    dir=$HOME/.local/bin
+    "$dir/bribey" --version </dev/null || die "the built binary does not run"
+    case :$PATH: in
+        *:"$dir":*) ;;
+        *) add_to_path ;;
+    esac
+}
+
+next_steps() {
+    step "Done. Open a new terminal, then run:"
     echo "1. Run:        bribey"
     echo "2. Set up:     bribey setup"
     echo "3. Add a key:  bribey key set NAME"
     echo "4. Docs:       $REPO#readme"
-    echo "5. Uninstall:  rm ~/.local/bin/bribey   (settings stay in ~/.config/bribey)"
+    echo "5. Update:     run the install line again"
+    echo "6. Uninstall:  rm ~/.local/bin/bribey   (settings stay in ~/.config/bribey)"
 }
 
 add_to_path() {
