@@ -86,7 +86,7 @@ fn connect_script(host: &str, port: u16) -> String {
 }
 
 /// TEMP DIAGNOSTIC: .NET only, so it does not depend on module auto-loading.
-const DIAG_SCRIPT: &str = "$out = [Collections.Generic.List[string]]::new(); $dll = [IO.Path]::Combine($PSHOME, 'Microsoft.PowerShell.Commands.Utility.dll'); try { $out.Add('dll bytes ' + [IO.File]::ReadAllBytes($dll).Length) } catch { $out.Add('dll read ERR ' + $_.Exception.Message) }; try { $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2(); $rs = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss); $rs.Open(); $out.Add('runspace open ok'); $p = [Management.Automation.PowerShell]::Create(); $p.Runspace = $rs; $res = $p.AddScript('(Get-Command Write-Output).Module.Path').Invoke(); foreach ($x in $res) { $out.Add('cmd ' + $x) }; foreach ($e in $p.Streams.Error) { $out.Add('rs err ' + $e.Exception.Message) } } catch { $out.Add('runspace ERR ' + $_.Exception.ToString()) }; [Console]::Out.WriteLine(($out -join ' ;; '))";
+const DIAG_SCRIPT: &str = "$out = [Collections.Generic.List[string]]::new(); foreach ($root in $env:PSModulePath.Split(';')) { if ($root -eq '') { continue }; try { $subs = [IO.Directory]::GetDirectories($root); $out.Add('root ok ' + $root + ' subs=' + $subs.Length); foreach ($sub in $subs) { try { $null = [IO.Directory]::GetFiles($sub) } catch { $out.Add('  sub ERR ' + $sub + ' ' + $_.Exception.Message) } } } catch { $out.Add('root ERR ' + $root + ' ' + $_.Exception.Message) } }; [Console]::Out.WriteLine(($out -join ' ;; '))";
 
 /// Runs the self-test. Ok when all four properties hold; otherwise the reason, naming the property.
 pub fn run() -> Result<(), String> {
