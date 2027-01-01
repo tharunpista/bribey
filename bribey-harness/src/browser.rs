@@ -19,6 +19,12 @@ use crate::workspace::safe_rel;
 
 pub const NAMES: [&str; 6] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval", "browser_inspect"];
 
+/// Every spawn in this process takes this lock while a browser's pipe ends are inheritable (see `os::with_inheritable`).
+/// Windows hands a child every inheritable handle unless a handle list is given, so an unlocked spawn inside that window
+/// would receive the pipe ends.
+#[cfg(windows)]
+pub(crate) static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Used only by the Linux and Windows implementations below; other platforms get a stub.
 #[cfg(any(target_os = "linux", windows))]
 const MAX_TEXT_BYTES: usize = 8000;
@@ -863,6 +869,7 @@ mod imp {
         use std::path::{Path, PathBuf};
         use std::ptr::{null, null_mut};
 
+        use crate::browser::SPAWN_LOCK;
         use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
         use windows_sys::Win32::System::JobObjects::{
@@ -907,9 +914,9 @@ mod imp {
             io::Error::last_os_error()
         }
 
-        /// (read, write), both inheritable until the caller clears the side it keeps.
+        /// (read, write). Neither end is inheritable: `with_inheritable` makes the child's end inheritable for one spawn.
         fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
-            let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+            let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 0 };
             let (mut read, mut write) = (null_mut(), null_mut());
             // SAFETY: both out-pointers are valid and the attributes live through the call.
             if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
@@ -919,13 +926,24 @@ mod imp {
             Ok(unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) })
         }
 
-        /// The parent's end of a pipe: a child must not inherit it, or the pipe never reports its end.
-        fn not_inherited(handle: &OwnedHandle) -> io::Result<()> {
-            // SAFETY: the handle is open; clearing its inherit flag changes nothing else.
-            if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
-                return Err(last_error());
-            }
-            Ok(())
+        /// Runs `spawn` with `handles` inheritable, under SPAWN_LOCK, and clears the flag before the lock is released.
+        /// The flag is cleared even when the spawn fails.
+        fn with_inheritable<T>(handles: &[HANDLE], spawn: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+            let _spawn = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let set = |flag: u32| -> io::Result<()> {
+                for &handle in handles {
+                    // SAFETY: the handles are open pipe ends owned by the caller; only their inherit flag changes.
+                    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flag) } == 0 {
+                        return Err(last_error());
+                    }
+                }
+                Ok(())
+            };
+            let spawned = set(HANDLE_FLAG_INHERIT).and_then(|()| spawn());
+            let cleared = set(0);
+            let value = spawned?;
+            cleared?;
+            Ok(value)
         }
 
         /// A job that kills its processes when the last handle to it closes. This process holds the only handle.
@@ -1073,25 +1091,28 @@ mod imp {
             let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
             let environment = environment(dir);
             let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
-            // SAFETY: every pointer names a NUL-terminated block or a struct that lives through the call. Handles are
-            // inherited only through the handle list.
-            let created = unsafe {
-                CreateProcessW(
-                    application.as_ptr(),
-                    line.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    flags,
-                    environment.as_ptr().cast::<c_void>(),
-                    null(),
-                    (&startup as *const STARTUPINFOEXW).cast(),
-                    &mut info,
-                )
-            };
-            if created == 0 {
-                return Err(last_error());
-            }
+            with_inheritable(&[read, write], || {
+                // SAFETY: every pointer names a NUL-terminated block or a struct that lives through the call. Handles are
+                // inherited only through the handle list, and the pipe ends are inheritable only for this call.
+                let created = unsafe {
+                    CreateProcessW(
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        null(),
+                        null(),
+                        1,
+                        flags,
+                        environment.as_ptr().cast::<c_void>(),
+                        null(),
+                        (&startup as *const STARTUPINFOEXW).cast(),
+                        &mut info,
+                    )
+                };
+                if created == 0 {
+                    return Err(last_error());
+                }
+                Ok(())
+            })?;
             // SAFETY: CreateProcessW returned two fresh handles that nothing else owns.
             Ok(unsafe { (OwnedHandle::from_raw_handle(info.hProcess), OwnedHandle::from_raw_handle(info.hThread)) })
         }
@@ -1101,8 +1122,6 @@ mod imp {
         pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path) -> io::Result<(Proc, fs::File, fs::File)> {
             let (child_in, tx) = pipe()?;
             let (rx, child_out) = pipe()?;
-            not_inherited(&tx)?;
-            not_inherited(&rx)?;
             let job = job()?;
             let (process, thread) = create_suspended(bin, dir, child_in.as_raw_handle(), child_out.as_raw_handle())?;
             // From here on the job owns the browser: a failure below drops it and the job kills it.
@@ -1117,6 +1136,60 @@ mod imp {
             }
             drop((child_in, child_out, thread));
             Ok((proc, fs::File::from(tx), fs::File::from(rx)))
+        }
+
+        #[cfg(test)]
+        mod window {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            use windows_sys::Win32::Foundation::GetHandleInformation;
+
+            use super::*;
+
+            fn inherits(handle: HANDLE) -> bool {
+                let mut flags = 0;
+                // SAFETY: the handle is open in these tests; `flags` is a valid out-pointer.
+                assert!(unsafe { GetHandleInformation(handle, &mut flags) } != 0, "{:?}", last_error());
+                flags & HANDLE_FLAG_INHERIT != 0
+            }
+
+            #[test]
+            fn pipe_ends_are_inheritable_only_inside_the_spawn_window() {
+                let (read, write) = pipe().unwrap();
+                let (r, w) = (read.as_raw_handle(), write.as_raw_handle());
+                assert!(!inherits(r) && !inherits(w));
+                with_inheritable(&[r, w], || {
+                    assert!(inherits(r) && inherits(w));
+                    Ok(())
+                })
+                .unwrap();
+                assert!(!inherits(r) && !inherits(w));
+            }
+
+            /// The browser's spawn holds SPAWN_LOCK while the ends are inheritable. Another spawn that takes the lock must
+            /// wait, and then it must see the ends closed. Without the lock it would see them inheritable mid-window.
+            /// The real launch goes through the same `with_inheritable` call in `create_suspended`.
+            #[test]
+            fn a_spawn_from_another_thread_waits_for_the_window_and_does_not_see_the_ends() {
+                let (read, write) = pipe().unwrap();
+                // usize so the raw handles can cross into the scoped thread.
+                let (r, w) = (read.as_raw_handle() as usize, write.as_raw_handle() as usize);
+                let (entered, inside) = mpsc::channel();
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        with_inheritable(&[r as HANDLE, w as HANDLE], || {
+                            entered.send(()).unwrap();
+                            std::thread::sleep(Duration::from_millis(300));
+                            Ok(())
+                        })
+                        .unwrap()
+                    });
+                    inside.recv().unwrap();
+                    let seen_by_other_spawn = with_inheritable(&[], || Ok(inherits(r as HANDLE) || inherits(w as HANDLE))).unwrap();
+                    assert!(!seen_by_other_spawn, "a spawn ran while the pipe ends were inheritable");
+                });
+            }
         }
     }
 }
@@ -1193,6 +1266,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", windows))]
     fn keys_map_to_the_names_the_page_reads() {
         let left = key("ArrowLeft").unwrap();
         assert_eq!((left.key.as_str(), left.code.as_str(), left.vk), ("ArrowLeft", "ArrowLeft", 37));
@@ -1205,6 +1279,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_browser_is_started_with_the_pipe_and_no_port() {
         let args = imp::switches(Path::new("C:/work/profile"));
         assert!(args.contains(&"--remote-debugging-pipe".to_string()));
@@ -1238,10 +1313,16 @@ mod tests {
     #[cfg(windows)]
     fn a_page_is_opened_read_played_and_kept_inside_on_windows() {
         use std::net::TcpListener;
-        if let Err(why) = imp::os::find() {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
+        let browser = match imp::os::find() {
+            Ok(path) => path,
+            // On CI a missing browser is a failure, not a skip.
+            Err(why) if std::env::var_os("GITHUB_ACTIONS").is_some() => panic!("CI has no browser: {why}"),
+            Err(why) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+        };
+        eprintln!("browser under test: {}", browser.display());
         let (base, mut t) = project("page-win");
         let ok = |t: &mut ChatTools, name: &str, args: Value| run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"));
         let game = base.join("ws/game.html");
