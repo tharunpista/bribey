@@ -241,10 +241,11 @@ pub fn allow_unsandboxed() {
     ALLOW_UNSANDBOXED.store(true, Ordering::SeqCst);
 }
 
-/// One line for `doctor`: the platform, its sandbox, and the tools that cannot run without one. The shell tools
-/// have no fallback; checks can be allowed by the user.
+/// One line for `doctor`: the platform, its sandbox, and the tools that cannot run without one. Without one the
+/// shell tools run only under the Windows opt-in (`winshell`); checks can be allowed by the user.
 pub fn platform_line(mode: &str) -> String {
     let off = match mode {
+        "none" if crate::winshell::unconfined() => "disabled: plugin tools; run_check needs --allow-unsandboxed-checks; shell tools are on with no file or network confinement",
         "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (Job Object only: no file or network confinement)",
         "none" => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks",
         // Plugins are only wired up on Linux (plugins.rs).
@@ -568,7 +569,8 @@ mod tests {
         } else if cfg!(target_os = "macos") {
             assert!(platform_line("seatbelt").ends_with("sandbox: seatbelt; disabled: plugin tools"));
         } else {
-            assert!(line.contains("sandbox: none; disabled: shell, shell_output, shell_stop"), "{line}");
+            // This crate's Windows tests run with the shell opt-in on.
+            assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
         }
     }
 

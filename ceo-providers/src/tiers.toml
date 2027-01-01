@@ -1,0 +1,117 @@
+# Capability ranking used to pick a model for the CEO and for specialists. Ranked by capability, never by price.
+# tier: top > strong > fast > local. Within one tier, the entry written first wins.
+# `name` is the exact model id (no prefixes: `gpt-4.1-mini` must not inherit another model's rank).
+# A model that is not listed here is "unknown" and is never selected.
+# `checked` is the date the id was last seen (CLI model list or catalog.toml). The tier itself is a judgement,
+# not a benchmark.
+
+# A whole route family: any GGUF file loaded in-process ranks as local.
+[[route]]
+name = "gguf"
+tier = "local"
+checked = "2027-01-01"
+
+[[model]]
+name = "opus"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "fable"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "sonnet"
+tier = "strong"
+checked = "2027-01-01"
+
+[[model]]
+name = "gpt-6.3-astra"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6.2-astra"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6.2-sol"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6.1-sol"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6.1-terra"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6-astra"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-6-luna"
+tier = "fast"
+checked = "2027-01-01"
+
+# Antigravity also lists `gemini-helium-*`. Its rank against Hydrogen is not known here, so it stays unknown.
+[[model]]
+name = "gemini-4-hydrogen-xhigh"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "gemini-4-hydrogen-high"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "gemini-4-hydrogen-medium"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gemini-4-hydrogen-low"
+tier = "fast"
+checked = "2027-01-01"
+
+[[model]]
+name = "claude-opus-5-6"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "deepseek-reasoner"
+tier = "top"
+checked = "2027-01-01"
+[[model]]
+name = "claude-sonnet-5-6"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "deepseek-chat"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "grok-4.7"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "kimi-k2-0905-preview"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "mistral-large-latest"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "glm-4.6"
+tier = "strong"
+checked = "2027-01-01"
+[[model]]
+name = "gpt-4.1-mini"
+tier = "fast"
+checked = "2027-01-01"
+[[model]]
+name = "gemini-2.5-flash"
+tier = "fast"
+checked = "2027-01-01"
+[[model]]
+name = "llama-3.3-70b-versatile"
+tier = "fast"
+checked = "2027-01-01"

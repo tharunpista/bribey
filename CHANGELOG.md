@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Windows opt-in for the shell tools, off by default: `windows_shell = "job-object"` in the user `settings.toml`. No file or network confinement.
 - Rust workspace of five crates: `ceo-core` (agent loop and limits), `ceo-harness` (tools, permissions, coding runs, checks, sandbox, memory, cost), `ceo-providers` (model routes, catalog, local GGUF runtime), `ceo-vault` (encrypted key storage) and `ceo-cli` (the `bribey` binary).
 - Interactive terminal session, `bribey run` for staged coding runs, and `bribey setup`, `doctor` and `key` commands.
 - Permission modes (`ask`, `accept-edits`, `plan`, `dont-ask`), a permissions rules file, and an audit log of every decision.
@@ -18,7 +19,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Known limits
 
-- Tested on Linux only. macOS and Windows build in CI but have no sandbox, no background shell and no installer.
+- Tested on Linux only. macOS and Windows have no installer. Windows has no sandbox; its shell opt-in has not been run on Windows.
 - No single-line installer yet.
 - Local GGUF models do not yet use the tool format reliably.
 - The licence is not settled: the root `LICENSE` is PolyForm Noncommercial 1.0.0, while `ceo-vault` declares Apache-2.0.

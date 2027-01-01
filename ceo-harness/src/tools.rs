@@ -134,7 +134,7 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("edit", "Replace the one exact occurrence of old with new.", json!({"path": text, "old": text, "new": text}), &["path", "old", "new"]),
         spec("multi_edit", "Several exact replacements in one file, all or none. edits: [{old, new}], applied in order, at most 20; each old must occur exactly once.", json!({"path": text, "edits": {"type": "array", "items": {"type": "object", "properties": {"old": text, "new": text}, "required": ["old", "new"]}}}), &["path", "edits"]),
         spec("write", "Create a file. Replacing an existing one needs overwrite true.", json!({"path": text, "content": text, "overwrite": flag}), &["path", "content"]),
-        spec("shell", "Run one command in a sandbox with no network. No shell syntax: no pipes, && or redirects. background: return a job number at once.", json!({"command": text, "argv": {"type": "array", "items": {"type": "string"}}, "background": flag}), &[]),
+        spec("shell", crate::winshell::description(crate::winshell::unconfined()), json!({"command": text, "argv": {"type": "array", "items": {"type": "string"}}, "background": flag}), &[]),
         spec("shell_output", "A page of a background job's output, and whether it still runs.", json!({"job": int, "offset": int, "limit": int}), &["job"]),
         spec("shell_stop", "Stop a background job.", json!({"job": int}), &["job"]),
         spec("fetch", "Get a text page over https. Redirects are not followed.", json!({"url": text}), &["url"]),
@@ -1691,9 +1691,11 @@ impl ChatTools {
                 // Quoted from the argv that runs, so the rule, the question, the log and the process agree.
                 let command = command_text(&argv)?;
                 let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
-                let how = if background { "in the background in the sandbox" } else { "in the sandbox" };
+                let unconfined = crate::winshell::unconfined();
+                let how = crate::winshell::how(unconfined, background);
                 let question = format!("run {how}: {command}?");
-                self.permit(Action::Shell, &command, false, &question, approve, cancel)?;
+                // Unconfined, every command is asked about: an allow rule, a project's included, does not skip it.
+                self.permit(Action::Shell, &command, unconfined, &question, approve, cancel)?;
                 if background {
                     let out = self.new_output().map_err(|e| format!("cannot save the output: {e}"))?;
                     let file = out.0.clone();
@@ -1959,6 +1961,14 @@ mod tests {
         assert_eq!(log.lines().count(), 7, "one line per call: {log}");
         let _ = fs::remove_dir_all(d);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unconfined_shell_asks_even_with_an_allow_rule() {
+        let (_, _, mut t) = chat("win-ask", &rule("shell", "cmd /c echo *", "allow"));
+        let (out, asked) = call(&mut t, "shell", json!({"argv": ["cmd", "/c", "echo", "hi"]}), false);
+        assert!(out.is_err() && asked == ["run with NO file or network confinement: cmd /c echo hi?"], "{asked:?}");
     }
 
     #[test]

@@ -167,6 +167,9 @@ pub fn run(provider: &str) -> Result<(), String> {
     let shown = shown_model(&profile);
     let mut app = App::new(profile, shown);
     app.note(&format!("Bribey {} · type a message, / for commands, Esc interrupts", env!("CARGO_PKG_VERSION")));
+    if let Some(shell) = ceo_harness::winshell::status() {
+        app.note(&shell.map_or_else(|e| e, String::from));
+    }
 
     // The harness prints its sandbox line to stderr once; do that now, not over the screen.
     ceo_harness::verify::run_checks(&Default::default(), std::path::Path::new("."), Duration::ZERO, &Default::default());

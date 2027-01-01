@@ -106,8 +106,8 @@ fn temp_inside(root: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The only way the model runs a command: argv, no shell, always confined to `root`. There is no unsandboxed
-/// fallback, and `--allow-unsandboxed-checks` does not apply here.
+/// The only way the model runs a command: argv, no shell, confined to `root`. The one exception is the user's
+/// Windows opt-in (`winshell`), which confines nothing; `--allow-unsandboxed-checks` does not apply here.
 // shortcut: on Unix a child that calls setsid outlives the group kill (still confined); use a cgroup if that matters.
 pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<ShellOutput, String> {
     let mut command = command(argv, root)?;
@@ -149,12 +149,12 @@ pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
 
 /// Why the model's shell cannot run here, if it cannot.
 fn shell_ready() -> Result<(), String> {
-    // Windows has nothing to confine with, so only the user's explicit opt-in to host execution lets the shell run.
-    let opted_in = cfg!(windows) && crate::verify::sandbox_label() == "unsandboxed";
-    if opted_in || (MODE != "none" && crate::verify::sandbox_mode() == MODE) {
-        return Ok(());
-    }
-    Err(refusal())
+    let confined = MODE != "none" && crate::verify::sandbox_mode() == MODE;
+    ready(crate::winshell::here(confined))
+}
+
+pub(crate) fn ready(shell: Result<Option<crate::winshell::Shell>, String>) -> Result<(), String> {
+    shell?.map(drop).ok_or_else(refusal)
 }
 
 pub(crate) fn refusal() -> String {
@@ -166,7 +166,12 @@ pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
     shell_ready()?;
     let program = argv.first().ok_or("empty command")?;
     let fail = |e: io::Error| format!("cannot sandbox: {e}");
-    let tmp = temp_inside(root).map_err(fail)?;
+    let mut tmp = temp_inside(root).map_err(|e| format!("cannot prepare the temp folder: {e}"))?;
+    let mut dir = root.to_path_buf();
+    if cfg!(windows) {
+        crate::winshell::settings_outside(root, crate::permission::home().as_deref())?;
+        (dir, tmp) = (crate::winshell::windows_dir(&dir)?, crate::winshell::windows_dir(&tmp)?);
+    }
     let mut command = if MODE == "none" {
         let mut host = Command::new(program);
         host.args(&argv[1..]);
@@ -174,7 +179,7 @@ pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
     } else {
         wrap(argv, root).map_err(fail)?
     };
-    command.current_dir(root).env_clear();
+    command.current_dir(dir).env_clear();
     for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
