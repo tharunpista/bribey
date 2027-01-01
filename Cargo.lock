@@ -343,8 +343,10 @@ dependencies = [
 name = "bribey-providers"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bribey-core",
  "bribey-vault",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "toml",

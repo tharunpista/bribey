@@ -111,6 +111,10 @@ pub trait Model {
     fn supports_tools(&self) -> bool {
         false
     }
+    /// True when a tool result may carry an image to the model.
+    fn accepts_images(&self) -> bool {
+        false
+    }
     /// `tools` is empty when the caller wants plain text (for example `ask`).
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError>;
 }

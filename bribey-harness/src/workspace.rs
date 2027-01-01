@@ -353,6 +353,7 @@ mod tests {
         }
         assert!(safe_rel("runs/x").is_err() && safe_rel("src/runs/x").is_ok());
         let env = std::rc::Rc::new(std::cell::RefCell::new(crate::tools::Env {
+            vision: false,
             cancel: Default::default(),
             root: dest,
             contract: crate::Contract {

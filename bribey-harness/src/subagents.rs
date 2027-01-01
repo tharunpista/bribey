@@ -169,6 +169,7 @@ fn usage_only(reply: Option<&Reply>) -> Reply {
 fn run_one(model: &mut dyn Model, scope: &Scope, prompt: &str, cap: u32) -> Done {
     let mut done = Done { answer: Ok(String::new()), outcome: "answered", steps: 0, replies: Vec::new() };
     let env = Rc::new(RefCell::new(Env {
+        vision: model.accepts_images(),
         root: scope.root.clone(),
         contract: scope.contract.clone(),
         read_only: true,

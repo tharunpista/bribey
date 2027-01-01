@@ -439,6 +439,7 @@ mod tests {
         let offered = || {
             let chat = ChatTools::new(&ws, Mode::Ask, Some(&home)).unwrap().all_specs().iter().any(|s| s.name == "t1");
             let env = Rc::new(RefCell::new(Env {
+                vision: false,
                 root: ws.clone(),
                 contract: Default::default(),
                 read_only: false,
@@ -575,6 +576,7 @@ mod tests {
         let tools = tool("peek", "read", "cat hidden_test.py", "") + &tool("sh_it", "shell", "touch ran", "");
         put(&home.join("plugins"), &manifest(&tools));
         let env = Rc::new(RefCell::new(Env {
+            vision: false,
             root: ws.clone(),
             contract: crate::verify::Contract { protected: vec!["hidden_test.py".into()], ..Default::default() },
             read_only: false,

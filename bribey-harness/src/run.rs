@@ -271,6 +271,7 @@ pub(crate) fn run_task_limited(
     }
 
     let env = Rc::new(RefCell::new(Env {
+        vision: model.accepts_images(),
         cancel: spec.limits.cancel.clone().unwrap_or_default(),
         root: spec.scratch.clone(),
         contract: {

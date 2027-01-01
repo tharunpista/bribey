@@ -29,6 +29,8 @@ pub struct Env {
     pub max_search_hits: usize,
     /// Stops a running check.
     pub cancel: std::sync::Arc<AtomicBool>,
+    /// The model can be sent images.
+    pub vision: bool,
 }
 
 pub type Shared = Rc<RefCell<Env>>;
@@ -125,7 +127,7 @@ pub fn registry() -> Vec<ToolSpec> {
         schema: json!({"type": "object", "properties": properties, "required": required}),
     };
     vec![
-        spec("read", "Show a file with line numbers, from line offset, at most limit lines.", json!({"path": text, "offset": int, "limit": int}), &["path"]),
+        spec("read", "Show a file with line numbers, from line offset, at most limit lines. A .png, .jpg or .webp gives the image (or IMAGE_NOT_SUPPORTED with its size and colours).", json!({"path": text, "offset": int, "limit": int}), &["path"]),
         spec("list", "Tree of a folder, to the given depth (1 to 6).", json!({"path": text, "depth": int}), &[]),
         spec("glob", "Find files by name pattern: *, ?, **.", json!({"pattern": text}), &["pattern"]),
         spec("grep", "Search file contents with a regex. context: lines around each match (0 to 5).", json!({"pattern": text, "path": text, "ignore_case": flag, "context": int}), &["pattern"]),
@@ -324,6 +326,10 @@ fn read_page(env: &Env, args: &Value, max_bytes: usize) -> Result<String, String
         let (path, meta) = checked_file(&base, &rel)?;
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("{rel} is too large to read ({} bytes)", meta.len()));
+        }
+        if bribey_providers::image::is_image_path(&rel) {
+            let bytes = fs::read(path).map_err(|e| format!("{rel}: {e}"))?;
+            return bribey_providers::image::read(&rel, &bytes, env.vision);
         }
         let text = fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
         Ok(page(&text, args, max_bytes))
@@ -1230,7 +1236,7 @@ impl ChatTools {
         }
         let policy = Policy { mode, rules: Rules::load(home, &root)?, log: home.map(|h| h.join("audit.log")) };
         let contract = Contract { allow_new_files: true, ..Default::default() };
-        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default() };
+        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), vision: false };
         let outputs = home.map(|h| h.join("outputs"));
         let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
@@ -1314,6 +1320,11 @@ impl ChatTools {
     /// Most shell output returned whole; more is paged.
     pub fn limit_shell(&mut self, bytes: usize) {
         self.max_shell = bytes.clamp(200, SHELL_BYTES);
+    }
+
+    /// Whether the model behind this chat takes images; subagents share it.
+    pub fn set_vision(&mut self, vision: bool) {
+        self.env.borrow_mut().vision = vision;
     }
 
     /// The commands `run_check` runs: the ones `/task` would use.
@@ -1485,6 +1496,9 @@ impl ChatTools {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
+        if crate::browser::NAMES.contains(&name) {
+            crate::browser::log(&self.env.borrow().root, name, args, &out);
+        }
         if !self.logged {
             let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
@@ -1559,15 +1573,16 @@ impl ChatTools {
         Ok((file, open))
     }
 
-    /// `path` as (folder, file name) when it is a saved shell output: a file directly in the outputs folder.
+    /// `path` as (folder, file name) when it is a saved shell output or screenshot: a file directly in the outputs folder.
     fn saved_output(&self, path: &str) -> Option<(Env, String)> {
         let dir = fs::canonicalize(self.outputs.as_ref()?).ok()?;
         let path = Path::new(path);
         let name = path.file_name()?.to_str()?;
-        if path.parent() != Some(dir.as_path()) || !name.starts_with("shell-") {
+        let ours = name.starts_with("shell-") || (name.starts_with("screenshot-") && name.ends_with(".png"));
+        if path.parent() != Some(dir.as_path()) || !ours {
             return None;
         }
-        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default() };
+        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default(), vision: self.env.borrow().vision };
         Some((env, name.to_string()))
     }
 
@@ -1677,7 +1692,7 @@ impl ChatTools {
                 let path = arg(args, "path")?;
                 if let Some(saved) = self.saved_output(path) {
                     self.logged = true;
-                    self.policy.record("read", path, "allow", "saved shell output")?;
+                    self.policy.record("read", path, "allow", "saved output")?;
                     return read_page(&saved.0, &json!({"path": saved.1, "offset": args.get("offset"), "limit": args.get("limit")}), self.max_result);
                 }
                 self.permit(Action::Read, path, false, &format!("read {path}?"), approve, cancel)?;
@@ -1807,7 +1822,10 @@ impl ChatTools {
                 self.logged = true;
                 crate::search::run(&self.policy, args, &mut |q| approve(&visible_text(q)), cancel)
             }
-            other if crate::browser::NAMES.contains(&other) => crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), other, args, approve, cancel),
+            other if crate::browser::NAMES.contains(&other) => {
+                let vision = self.env.borrow().vision;
+                crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), vision, other, args, approve, cancel)
+            }
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -1821,7 +1839,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
         let contract = Contract { allowed: vec!["a.txt".into()], ..Default::default() };
-        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default() };
+        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), vision: false };
         replace_in_file(&env, "a.txt", &[("one\ntwo", "1\n2\n2b")]).unwrap();
         let after = std::fs::read_to_string(root.join("a.txt")).unwrap();
         assert_eq!(after, "1\r\n2\r\n2b\r\nthree\r\n");
@@ -1839,6 +1857,7 @@ mod tests {
 
     fn env_with(root: PathBuf, read_only: bool) -> Shared {
         Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
             root,
             contract: Contract {
@@ -2228,6 +2247,7 @@ mod tests {
         let d = scratch("hidden");
         fs::write(d.join("tests/t.py"), "self.assertEqual(mean([2, 4]), 3)\n").unwrap();
         let env = Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
             root: d.clone(),
             contract: Contract {

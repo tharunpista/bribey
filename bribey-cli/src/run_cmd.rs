@@ -195,6 +195,10 @@ impl Model for Watched<'_> {
         self.model.supports_tools()
     }
 
+    fn accepts_images(&self) -> bool {
+        self.model.accepts_images()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
         if !std::mem::replace(&mut self.started, true) {
             (self.progress)("project staged; model working".into());

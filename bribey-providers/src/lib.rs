@@ -16,6 +16,7 @@ use bribey_core::{Message, Model, ModelError, Reply, Role, ToolCall, ToolSpec};
 pub mod asr;
 pub mod catalog;
 pub mod direct;
+pub mod image;
 pub mod keys;
 pub mod probe;
 pub mod secret_scan;
@@ -75,6 +76,8 @@ pub struct Profile {
     pub reasoning_effort: Option<String>,
     /// Upper bound on output tokens for this route. The caller's budget still applies when smaller.
     pub max_output_tokens: Option<u32>,
+    /// The endpoint takes images. Off unless the catalog says so.
+    pub vision: bool,
 }
 
 pub use bribey_core::model::{classify_status, classify_transport, ErrorKind};
@@ -116,6 +119,11 @@ impl Default for Retry {
 }
 
 impl Profile {
+    /// Whether an image can reach the model: only the two HTTP wires can carry one.
+    pub fn accepts_images(&self) -> bool {
+        self.vision && matches!(self.wire, Wire::OpenAi | Wire::Anthropic)
+    }
+
     /// Presence check only. Never makes a network call, except a TCP connect for local routes.
     pub fn ready(&self) -> Result<String, String> {
         if self.unverified {
@@ -850,7 +858,7 @@ impl ProviderModel {
     /// HTTP POST with bounded exponential backoff for retryable failures only.
     fn http_post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> Result<Value, Failure> {
         // Checked once, before any attempt: a refused body is never sent, not even on retry.
-        if let Some(kind) = secret_scan::scan(&body.to_string(), &secret_scan::loaded_secrets()) {
+        if let Some(kind) = secret_scan::scan(&image::without_data(body.to_string()), &secret_scan::loaded_secrets()) {
             return Err(Failure::new(
                 ErrorKind::Other,
                 format!("refusing to send: the request contains {kind}; remove it from the prompt and try again"),
@@ -892,6 +900,10 @@ impl Model for ProviderModel {
         matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic)
     }
 
+    fn accepts_images(&self) -> bool {
+        self.profile.accepts_images()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
@@ -905,7 +917,7 @@ impl Model for ProviderModel {
         let max_tokens = p.max_output_tokens.map_or(max_tokens, |cap| cap.min(max_tokens));
         match p.wire {
             Wire::OpenAi => {
-                let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": role_name(m.role), "content": m.content})).collect();
+                let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
                 let mut headers = Vec::new();
                 headers.extend(p.auth_headers()?);
                 let body = openai_body(&p.model, msgs, max_tokens, self.json_actions, tools, p.reasoning_effort.as_deref());
@@ -915,7 +927,7 @@ impl Model for ProviderModel {
             Wire::Anthropic => {
                 let system: String = messages.iter().filter(|m| m.role == Role::System).map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
                 let turns: Vec<Value> = messages.iter().filter(|m| m.role != Role::System)
-                    .map(|m| json!({"role": role_name(m.role), "content": m.content})).collect();
+                    .map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
                 let mut body = json!({"model": p.model, "max_tokens": max_tokens, "messages": turns});
                 if !system.is_empty() {
                     body["system"] = json!(system);
@@ -991,6 +1003,20 @@ impl Model for ProviderModel {
     }
 }
 
+/// A message's content on an HTTP wire: its text, plus the images a tool result in it names.
+fn content(p: &Profile, m: &Message) -> Value {
+    let images = if m.role == Role::User && p.accepts_images() { image::attached(&m.content) } else { Vec::new() };
+    if images.is_empty() {
+        return json!(m.content);
+    }
+    let mut blocks = vec![json!({"type": "text", "text": m.content})];
+    blocks.extend(images.iter().map(|i| match p.wire {
+        Wire::Anthropic => json!({"type": "image", "source": {"type": "base64", "media_type": i.media_type, "data": i.data}}),
+        _ => json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", i.media_type, i.data)}}),
+    }));
+    Value::Array(blocks)
+}
+
 /// A reply that carries only text, with no usage or cost reported.
 fn text_reply(text: &str) -> Reply {
     Reply { text: text.to_string(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None }
@@ -1013,8 +1039,26 @@ mod tests {
             name: "t".into(), access, wire, model: "m".into(), url: "http://127.0.0.1:9".into(), key_env: String::new(),
             auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0,
             bin: String::new(), args: vec![], login: vec![], auth_file: String::new(), status: vec![], hint: String::new(), unverified: false,
-            reasoning_effort: None, max_output_tokens: None,
+            reasoning_effort: None, max_output_tokens: None, vision: false,
         }
+    }
+
+    #[test]
+    fn only_a_vision_http_route_gets_the_image_block() {
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        png.extend(b"IHDR");
+        png.extend([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        let out: Value = serde_json::from_str(&image::read("a.png", &png, true).unwrap()).unwrap();
+        let message = Message { role: Role::User, content: format!("Result of read: {out}") };
+        let mut p = profile(Access::Api, Wire::OpenAi);
+        assert!(content(&p, &message).is_string(), "vision is off by default");
+        p.vision = true;
+        assert!(content(&p, &message)[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+        assert!(content(&p, &Message { role: Role::Assistant, ..message.clone() }).is_string());
+        p.wire = Wire::Anthropic;
+        assert_eq!(content(&p, &message)[1]["source"]["media_type"], "image/png");
+        p.wire = Wire::ClaudeCli;
+        assert!(content(&p, &message).is_string() && !p.accepts_images());
     }
 
     #[test]
@@ -1264,7 +1308,7 @@ mod cancel_tests {
         Profile {
             name: "t".into(), access, wire, model: "m".into(), url, key_env: String::new(), auth_header: String::new(),
             token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, bin, args: vec![], login: vec![],
-            auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None,
+            auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
         }
     }
 

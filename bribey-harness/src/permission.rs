@@ -547,6 +547,7 @@ mod tests {
 
     fn gated(d: &Path, mode: Mode, list: Rules) -> (Shared, Vec<Box<dyn Tool>>) {
         let env = Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
             root: d.join("ws"),
             contract: Contract {

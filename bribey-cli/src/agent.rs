@@ -28,12 +28,13 @@ need the user's approval: when one is refused, do not try it again.";
 
 /// Tools whose schema is sent only once a turn asks for them: name, the words that ask, what `tool_search` says of it.
 /// Every other tool is always sent.
-const DEFERRED: [(&str, &str, &str); 17] = [
+const DEFERRED: [(&str, &str, &str); 18] = [
     ("browser_open", "browser page webpage html game screenshot render", "open a local page in a headless browser"),
     ("browser_text", "browser page webpage html game screenshot render", "visible text of the open page"),
     ("browser_screenshot", "browser page webpage html game screenshot render", "save a picture of the open page"),
     ("browser_key", "browser page webpage html game screenshot render", "press a key on the open page"),
     ("browser_eval", "browser page webpage html game screenshot render", "read a value from the open page"),
+    ("browser_inspect", "browser page webpage html game screenshot render console error", "errors, failed requests and canvas of the open page"),
     ("enter_plan_mode", "plan", "plan before changing anything"),
     ("task", "subagent delegate", "a read-only subagent for research"),
     ("web_search", "web online internet google news latest", "search the web"),
@@ -218,6 +219,7 @@ fn converse_within(
     // Shell output has a larger cap of its own, still inside a small model's room.
     let shell_cap = (tools::SHELL_BYTES + tools::SHELL_FRAME).min(budget * 3 / 8);
     if let Some(tools) = tools.as_deref_mut() {
+        tools.set_vision(model.accepts_images());
         tools.limit_results(cap.saturating_sub(150));
         tools.limit_shell(shell_cap.saturating_sub(tools::SHELL_FRAME + 150));
     }
@@ -351,7 +353,7 @@ fn converse_within(
                 }
                 _ => (ui.note)(&line(&name, &args, result.as_ref().err())),
             }
-            // The image is for the user: the model only has its path.
+            // The user is told where it is; the model gets it only by reading it.
             if let (true, Ok(out)) = (name == "browser_screenshot", &result) {
                 (ui.note)(&format!("screenshot for you: {}", serde_json::from_str::<Value>(out).ok().and_then(|v| v["path"].as_str().map(String::from)).unwrap_or_default()));
             }
