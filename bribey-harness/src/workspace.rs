@@ -1,0 +1,340 @@
+//! Staged workspace: the model only ever sees and edits a copy. Paths are checked; secrets and build output are skipped.
+
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// relative path (forward slashes) -> sha256 hex
+pub type Snapshot = BTreeMap<String, String>;
+
+/// Snapshot value of a symlink. Its key is `symlink:<path>`, which is never in an editable scope, so a candidate
+/// whose checks left a symlink behind is not accepted.
+pub(crate) const SYMLINK: &str = "symlink";
+
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"];
+
+/// Applies to files and directories alike, at every depth: a secret directory is never walked, read or copied.
+pub fn is_secret_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == ".env"
+        || n.starts_with(".env.")
+        || n.ends_with(".pem")
+        || n.ends_with(".key")
+        || n.starts_with("id_rsa")
+        || n.starts_with("id_ed25519")
+        || n.starts_with("id_ecdsa")
+        || n.contains("secret")
+        || n.contains("credential")
+        || matches!(n.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
+}
+
+/// For rules that refuse: macOS and Windows file systems ignore case, so there `Tests` must match `tests`.
+pub(crate) fn fold_case(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "linux") { s.into() } else { s.to_lowercase().into() }
+}
+
+/// Spellings Windows resolves to another name: trailing dot or space, an NTFS stream, an 8.3 short name.
+fn windows_alias(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || name.contains(':') || name.split('~').skip(1).any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Accept only plain relative paths inside the workspace.
+pub fn safe_rel(rel: &str) -> Result<String, String> {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        return Err(format!("path must be relative: {rel:?}"));
+    }
+    let mut parts = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => {
+                let s = s.to_string_lossy().to_string();
+                // Top-level `runs` is the ledger folder: never staged, so never editable either.
+                // macOS and Windows file systems ignore case, so `.GIT` is `.git` there.
+                let same = |name: &str| if cfg!(target_os = "linux") { s == name } else { s.eq_ignore_ascii_case(name) };
+                if SKIP_DIRS.iter().any(|d| same(d)) || is_secret_name(&s) || (parts.is_empty() && same("runs")) || (cfg!(windows) && windows_alias(&s)) {
+                    return Err(format!("path not allowed: {rel:?}"));
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("path escapes the workspace: {rel:?}")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("path must name a file: {rel:?}"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// The on-disk target for `rel`, for writing into a real project. Refused: anything `safe_rel` refuses, a symlink in
+/// any component below `root`, a parent that is not a folder, and an existing target that is not a regular file.
+pub fn check_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if safe_rel(rel)? != rel {
+        return Err(format!("path not in plain form: {rel:?}"));
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    let mut missing = false;
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if missing {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => return Err(format!("{rel}: {} is a symlink", path.display())),
+            Ok(m) if parts.peek().is_some() && !m.is_dir() => return Err(format!("{rel}: {} is not a folder", path.display())),
+            Ok(m) if parts.peek().is_none() && !m.is_file() => return Err(format!("{rel}: not a regular file")),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = true,
+            Err(e) => return Err(format!("{rel}: {e}")),
+        }
+    }
+    Ok(path)
+}
+
+pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
+    let mut out = Snapshot::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Snapshot) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ft.is_symlink() {
+            // Never followed or copied, only reported.
+            out.insert(format!("{SYMLINK}:{}", relative(root, &entry.path())), SYMLINK.to_string());
+        } else if ft.is_dir() {
+            if !SKIP_DIRS.contains(&&*fold_case(&name)) && !is_secret_name(&name) {
+                walk(root, &entry.path(), out)?;
+            }
+        } else if ft.is_file() && !is_secret_name(&name) {
+            let path = entry.path();
+            let rel = relative(root, &path);
+            let digest = Sha256::digest(fs::read(&path)?);
+            out.insert(rel, digest.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    }
+    Ok(())
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Copy every snapshotted file from `source` into `dest`, plus a real `.git` folder so git works there. Returns the snapshot taken at copy time.
+pub fn stage(source: &Path, dest: &Path) -> io::Result<Snapshot> {
+    let mut snap = snapshot(source)?;
+    // Symlinks in the source are not staged, nor is the top-level `runs/` ledger folder.
+    snap.retain(|rel, hash| hash != SYMLINK && !rel.starts_with("runs/"));
+    for rel in snap.keys() {
+        let from = source.join(rel);
+        let to = dest.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&from, &to)?;
+    }
+    // Not part of the snapshot: git metadata is never listed as a change or applied back.
+    let git = source.join(".git");
+    if fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) {
+        copy_git(&git, &dest.join(".git"))?;
+    }
+    Ok(snap)
+}
+
+/// Folders and regular files only: symlinks are never followed or copied. No name filter, since a ref may be called
+/// anything, and empty folders are kept because git needs `refs/`.
+fn copy_git(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_git(&entry.path(), &to.join(entry.file_name()))?;
+        } else if ft.is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_spellings_of_other_names_are_recognised() {
+        for name in [".env.", ".env ", "a.txt::$DATA", "GIT~1"] {
+            assert!(super::windows_alias(name), "{name}");
+        }
+        for name in [".env", "a.txt", "backup~", "~notes"] {
+            assert!(!super::windows_alias(name), "{name}");
+        }
+    }
+
+    use super::*;
+
+    struct Scripted(Vec<&'static str>);
+    impl bribey_core::Model for Scripted {
+        fn complete(&mut self, _: &[bribey_core::Message], _: &[bribey_core::ToolSpec], _: u32) -> Result<bribey_core::Reply, bribey_core::ModelError> {
+            let text = if self.0.len() > 1 { self.0.remove(0) } else { self.0[0] };
+            Ok(bribey_core::Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+        }
+    }
+
+    /// A whole applying run whose only check is `script`, over a source that already holds a symlink.
+    fn run_with_check(name: &str, script: &str) -> (crate::TaskReport, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("ceo-ws-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let source = base.join("source");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/a.txt"), "old\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", source.join("src/existing")).unwrap();
+        let spec = crate::TaskSpec {
+            goal: "change old to new".into(),
+            source: source.clone(),
+            contract: crate::Contract {
+                checks: vec![vec!["sh".into(), "-c".into(), script.into()]],
+                allowed: vec!["src".into()],
+                protected: vec![],
+                require_change: true,
+                allow_new_files: true,
+            },
+            apply: true,
+            limits: bribey_core::Limits { max_steps: 4, ..Default::default() },
+            check_timeout: std::time::Duration::from_secs(10),
+            scratch: base.join("scratch"),
+            ledger: None,
+            run_id: name.into(),
+            allow_delete: false,
+            patch: None,
+            provider: "scripted".into(),
+            identity: serde_json::json!({}),
+        };
+        let mut model = Scripted(vec![
+            r#"{"tool":"edit","args":{"path":"src/a.txt","old":"old","new":"new"}}"#,
+            r#"{"tool":"finish","args":{}}"#,
+        ]);
+        (crate::run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap(), source)
+    }
+
+    // Unix only: creating symlinks on Windows needs Developer Mode or admin, which the runner does not grant.
+    #[cfg(unix)]
+    #[test]
+    fn candidate_with_a_symlink_is_not_applied() {
+        let (report, source) = run_with_check("linked", "ln -sfn /etc/hostname src/link.txt");
+        assert!(matches!(report.outcome, bribey_core::Outcome::NotDone(_)), "{:?}", report.outcome);
+        assert!(report.manifest.contains_key("symlink:src/link.txt"), "{:?}", report.manifest);
+        assert!(report.applied.is_empty());
+        assert_eq!(fs::read_to_string(source.join("src/a.txt")).unwrap(), "old\n");
+        assert!(fs::symlink_metadata(source.join("src/link.txt")).is_err());
+        let _ = fs::remove_dir_all(source.parent().unwrap());
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
+    fn symlink_already_in_the_source_does_not_block_apply() {
+        let (report, source) = run_with_check("kept", "true");
+        assert_eq!(report.outcome, bribey_core::Outcome::Done);
+        assert_eq!(report.applied, vec!["src/a.txt".to_string()]);
+        let _ = fs::remove_dir_all(source.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_copy_of_a_git_repo_answers_git_status() {
+        use bribey_core::Tool;
+        let git = |dir: &Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).status();
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            eprintln!("git is not installed; skipping staged_copy_of_a_git_repo_answers_git_status");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ceo-ws-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (source, dest) = (base.join("source"), base.join("staged"));
+        for d in ["src", "runs", "target"] {
+            fs::create_dir_all(source.join(d)).unwrap();
+        }
+        fs::write(source.join("src/a.txt"), "old\n").unwrap();
+        assert!(git(&source, &["init", "-q"]).unwrap().success());
+        assert!(git(&source, &["add", "src"]).unwrap().success());
+        for f in ["src/a.txt", ".env", "runs/x", "target/x"] {
+            fs::write(source.join(f), "new\n").unwrap();
+        }
+        fs::write(source.join(".git/secret-note"), "kept").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", source.join(".git/link")).unwrap();
+
+        let snap = stage(&source, &dest).unwrap();
+
+        assert_eq!(snap.keys().cloned().collect::<Vec<_>>(), vec!["src/a.txt".to_string()]);
+        assert!(dest.join(".git/secret-note").is_file());
+        assert!(fs::symlink_metadata(dest.join(".git/link")).is_err());
+        for hidden in [".env", "runs", "target"] {
+            assert!(!dest.join(hidden).exists(), "{hidden}");
+        }
+        assert!(safe_rel("runs/x").is_err() && safe_rel("src/runs/x").is_ok());
+        let env = std::rc::Rc::new(std::cell::RefCell::new(crate::tools::Env {
+            cancel: Default::default(),
+            root: dest,
+            contract: crate::Contract {
+                checks: vec![],
+                allowed: vec![],
+                protected: vec![],
+                require_change: false,
+                allow_new_files: false,
+            },
+            read_only: true,
+            check_timeout: std::time::Duration::from_secs(10),
+            max_search_hits: 30,
+        }));
+        let status = crate::tools::GitStatusTool(env).run(&serde_json::json!({})).unwrap();
+        assert_eq!(status, "AM src/a.txt");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_escapes_secrets_and_build_dirs() {
+        assert!(safe_rel("../x").is_err());
+        assert!(safe_rel("/etc/passwd").is_err());
+        assert!(safe_rel(".env").is_err());
+        assert!(safe_rel("keys/server.pem").is_err());
+        assert!(safe_rel("target/debug/x").is_err());
+        assert_eq!(safe_rel("./src/lib.rs").unwrap(), "src/lib.rs");
+    }
+
+    #[test]
+    fn snapshot_skips_secrets_and_build_output() {
+        let dir = std::env::temp_dir().join(format!("ceo-ws-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("a.py"), "x").unwrap();
+        fs::write(dir.join(".env"), "KEY=1").unwrap();
+        fs::write(dir.join("target/out"), "y").unwrap();
+        let snap = snapshot(&dir).unwrap();
+        assert_eq!(snap.keys().cloned().collect::<Vec<_>>(), vec!["a.py".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_directories_are_skipped_at_every_depth() {
+        let dir = std::env::temp_dir().join(format!("ceo-ws-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in [".ssh", "a/.aws", "x/y/.gnupg", "secrets", ".env.d", "b/credentials_store"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+            fs::write(dir.join(d).join("inside.txt"), "shh").unwrap();
+        }
+        fs::create_dir_all(dir.join("src/deep")).unwrap();
+        fs::write(dir.join("src/deep/ok.py"), "x").unwrap();
+        let snap = snapshot(&dir).unwrap();
+        assert_eq!(snap.keys().cloned().collect::<Vec<_>>(), vec!["src/deep/ok.py".to_string()]);
+        for rel in [".ssh/inside.txt", "a/.aws/inside.txt", "secrets/inside.txt"] {
+            assert!(safe_rel(rel).is_err(), "{rel} must be refused");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

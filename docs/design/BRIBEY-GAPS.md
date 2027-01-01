@@ -3,7 +3,7 @@
 Status key: BUILDING = an agent is on it; OPEN = not started.
 
 ## Chat (terminal)
-- Chat has no tools: the TUI calls ask_once with no tool loop (ceo-cli/src/tui.rs, main.rs ask_once). BUILD NEXT.
+- Chat has no tools: the TUI calls ask_once with no tool loop (bribey-cli/src/tui.rs, main.rs ask_once). BUILD NEXT.
 - Chat output capped at 1,200 tokens per reply; cut-off replies seen. OPEN: configurable output budget.
 - Full history resent every turn; long chats fail on small local contexts ("longer than the model context"). BUILDING (context.rs).
 - No "open file or link in browser" tool. open.rs written (checks + refusals); not yet wired or confirmed. BUILDING (wiring).

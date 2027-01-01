@@ -12,7 +12,7 @@ Purpose: the rules the CEO agent follows when it plans, hires, spends and decide
 ## 2. Nothing half-built
 - A task starts only with a written acceptance list: what must be true, and the check that proves it.
 - When a task ends it is in exactly one state: done, cut (with a written reason), or needs-you (with the one question). Nothing stays running silently.
-- Check: code (state machine in `ceo-harness/src/company/work.rs`).
+- Check: code (state machine in `bribey-harness/src/company/work.rs`).
 
 ## 3. Cut before you add
 - Before building, the CEO lists what the task does not need and removes it. A feature with no acceptance check is cut.

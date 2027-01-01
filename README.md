@@ -29,7 +29,7 @@ Only the Linux column has been tested. Everything else is work in progress.
 - **Language:** Rust (edition 2024), one workspace of five crates.
 - **Terminal UI:** ratatui and crossterm.
 - **HTTP:** ureq with rustls.
-- **Local models:** llama.cpp, built from source in `ceo-providers/native`, loaded in-process for GGUF files.
+- **Local models:** llama.cpp, built from source in `bribey-providers/native`, loaded in-process for GGUF files.
 - **Sandbox:** Landlock (file access) and seccomp (network sockets), called through libc. Linux only.
 - **Key vault:** Argon2id for the passphrase and AES-256-GCM for the vault file.
 - **Checks and tests:** cargo test and clippy with warnings as errors.
@@ -38,11 +38,11 @@ Only the Linux column has been tested. Everything else is work in progress.
 
 | Crate | Purpose |
 |---|---|
-| `ceo-core` | The agent loop, limits, outcomes and the model trait. |
-| `ceo-harness` | Tools, permissions, the staged coding run, checks, apply and undo, the sandbox, memory and cost. |
-| `ceo-providers` | Model routes and wires (OpenAI-style, Anthropic, claude CLI, Codex CLI, generic CLI, GGUF), key lookup, catalog. |
-| `ceo-vault` | Encrypted key storage. |
-| `ceo-cli` | The `bribey` binary: the terminal UI, commands and sessions. |
+| `bribey-core` | The agent loop, limits, outcomes and the model trait. |
+| `bribey-harness` | Tools, permissions, the staged coding run, checks, apply and undo, the sandbox, memory and cost. |
+| `bribey-providers` | Model routes and wires (OpenAI-style, Anthropic, claude CLI, Codex CLI, generic CLI, GGUF), key lookup, catalog. |
+| `bribey-vault` | Encrypted key storage. |
+| `bribey-cli` | The `bribey` binary: the terminal UI, commands and sessions. |
 
 ## Install
 
@@ -73,7 +73,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 Install the binary into your cargo bin folder:
 
 ```sh
-cargo install --path ceo-cli --locked
+cargo install --path bribey-cli --locked
 bribey --version
 ```
 
@@ -95,7 +95,7 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 |---|---|
 | `bribey` | Opens the interactive session. |
 | `bribey chat [--provider NAME]` | Same session, starting on a named route. |
-| `bribey ask [--provider NAME] TEXT` | Sends one question and prints the answer. |
+| `bribey ask [--provider NAME] TEXT` | Sends one question and prints the answer. It can read and search files in the current folder, but not change them; run it from a project folder. |
 | `bribey run --workspace DIR --goal TEXT --check 'CMD ARGS' --allow PATH [...]` | Runs a coding task in a staged copy, then shows a reviewable patch. |
 | `bribey undo RUN_ID` | Restores the files an applied run replaced. |
 | `bribey models` | Lists the models and routes on this machine and their state. |
@@ -176,7 +176,7 @@ Bribey never prints keys, puts them in error text, or passes them as command-lin
 
 ## Cost
 
-Each model call's reported token counts are priced from the public list prices (dated in `ceo-harness/src/cost.rs`). Local models show no charge. Unknown models show `unknown` rather than a guess. Calls that report no usage are counted as unreported.
+Each model call's reported token counts are priced from the public list prices (dated in `bribey-harness/src/cost.rs`). Local models show no charge. Unknown models show `unknown` rather than a guess. Calls that report no usage are counted as unreported.
 
 ## Files Bribey writes
 
@@ -186,11 +186,11 @@ Each model call's reported token counts are priced from the public list prices (
 ## Repository layout
 
 ```
-ceo-cli/        the bribey binary
-ceo-core/       agent loop, limits, outcomes
-ceo-harness/    tools, permissions, runs, checks, sandbox, memory, cost
-ceo-providers/  model routes, catalog, local model runtime
-ceo-vault/      encrypted key storage
+bribey-cli/        the bribey binary
+bribey-core/       agent loop, limits, outcomes
+bribey-harness/    tools, permissions, runs, checks, sandbox, memory, cost
+bribey-providers/  model routes, catalog, local model runtime
+bribey-vault/      encrypted key storage
 skills/         task skills (TOML), loaded by `bribey run --skills`
 library/        reference material (Python tooling)
 HARNESS-MASTER.md   the design plan and its status
@@ -208,9 +208,9 @@ BRIBEY-GAPS.md      the list of what is not built yet
 
 The root `LICENSE` file is the **PolyForm Noncommercial License 1.0.0**. It permits non-commercial use, modification and sharing, and not commercial use.
 
-`ceo-vault/Cargo.toml` declares **Apache-2.0** and ships `ceo-vault/LICENSE-APACHE`. That conflicts with the root license for that crate.
+`bribey-vault/Cargo.toml` declares **Apache-2.0** and ships `bribey-vault/LICENSE-APACHE`. That conflicts with the root license for that crate.
 
-The project license is not settled. Until it is, treat the whole repository under the root PolyForm Noncommercial terms, and do not rely on the Apache declaration in `ceo-vault`.
+The project license is not settled. Until it is, treat the whole repository under the root PolyForm Noncommercial terms, and do not rely on the Apache declaration in `bribey-vault`.
 
 ## Contributing
 

@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><body style="margin:0"><canvas id="c" width="400" height="300"></canvas><script>
+const c=document.getElementById('c'),g=c.getContext('2d');let x=200,y=250,vy=0,jump=false,l=false,r=false;
+addEventListener('keydown',e=>{if(e.key==='ArrowLeft')l=true;if(e.key==='ArrowRight')r=true;if(e.key===' '&&y>=250){vy=-9;}});
+addEventListener('keyup',e=>{if(e.key==='ArrowLeft')l=false;if(e.key==='ArrowRight')r=false;});
+function draw(){g.clearRect(0,0,400,300);if(l)x-=4;if(r)x+=4;x=Math.max(20,Math.min(370,x));vy+=0.6;y+=vy;if(y>250){y=250;vy=0;}
+g.strokeStyle='#000';g.lineWidth=3;g.beginPath();g.arc(x,y-50,10,0,7);g.moveTo(x,y-40);g.lineTo(x,y-15);g.moveTo(x,y-15);g.lineTo(x-10,y);g.moveTo(x,y-15);g.lineTo(x+10,y);g.moveTo(x,y-32);g.lineTo(x-12,y-24);g.moveTo(x,y-32);g.lineTo(x+12,y-24);g.stroke();requestAnimationFrame(draw);}
+window.player={get x(){return x;}};draw();</script></body></html>
