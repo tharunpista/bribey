@@ -20,6 +20,8 @@ pub mod keys;
 pub mod probe;
 pub mod secret_scan;
 pub mod program;
+pub mod route;
+pub use route::auto_lead;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

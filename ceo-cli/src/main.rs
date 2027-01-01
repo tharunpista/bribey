@@ -4,7 +4,7 @@
 //!   bribey chat  [--provider NAME]
 //!   bribey ask   [--provider NAME] TEXT
 //!   bribey run   --workspace DIR --goal TEXT --check CMD --allow PATH ...
-//!   bribey models | login NAME | setup | key set|list|remove | doctor | stats [--ledger FILE]
+//!   bribey models [--auto] | login NAME | setup | key set|list|remove | doctor | stats [--ledger FILE]
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -305,6 +305,9 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
     let mut shown = shown_model(&profile);
     let mut totals = Totals::default();
     println!("Bribey {} · {} · {}", env!("CARGO_PKG_VERSION"), profile.name, shown);
+    if let Some(shell) = ceo_harness::winshell::status() {
+        println!("{}", shell.map_or_else(|e| e, String::from));
+    }
     println!("type a message to ask; /use NAME switches route, /models lists them, /help for more, /exit to quit");
     let stdin = io::stdin();
     loop {
@@ -438,6 +441,14 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
     }
     match rest.first().map(String::as_str) {
+        Some("models") if rest.len() == 2 && rest[1] == "--auto" => {
+            let c = ceo_providers::auto_lead()?;
+            println!("CEO: {} · {}\nwhy: {}", c.profile.name, c.profile.model, c.reason);
+            if let Some(w) = c.warning {
+                println!("warning: {w}");
+            }
+            Ok(0)
+        }
         Some("models") => {
             cmd_models();
             Ok(0)
@@ -462,7 +473,7 @@ const USAGE: &str = "usage:
                [--allow-new-files] [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
   bribey undo RUN_ID           restore what an applied run replaced (from the folder holding runs/)
-  bribey models
+  bribey models [--auto]      --auto: which model the CEO would use, and why (no model call)
   bribey login NAME
   bribey setup
   bribey key set NAME | key list | key remove NAME
@@ -478,7 +489,8 @@ SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribe
 platform limits (`bribey doctor` shows this machine):
   Linux    shell and checks run under Landlock+seccomp (needs Landlock ABI 3+); without it they are refused
   macOS    shell and checks run under Seatbelt (/usr/bin/sandbox-exec); without it they are refused
-  Windows  no sandbox: shell, shell_output, shell_stop are off; checks need --allow-unsandboxed-checks and run in a
+  Windows  no sandbox: shell, shell_output, shell_stop are off unless SETTINGS/settings.toml has the line
+           windows_shell = \"job-object\" (no file or network confinement); checks need --allow-unsandboxed-checks and run in a
            Job Object (kills the process tree; does not limit files or network); also no 0600: files are only as private as their folder, so keep BRIBEY_HOME inside your
            user profile; subscription
            CLIs must be .exe files on PATH; Ctrl-C does not cancel gracefully

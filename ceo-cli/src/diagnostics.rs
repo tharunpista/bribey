@@ -28,6 +28,14 @@ pub fn doctor() -> Result<(), String> {
     line("OK", "bribey", &format!("version {}", env!("CARGO_PKG_VERSION")));
     let mode = ceo_harness::verify::sandbox_mode();
     line(if mode == "none" { "WARN" } else { "OK" }, "platform", &ceo_harness::verify::platform_line(mode));
+    match ceo_harness::winshell::status() {
+        Some(Ok(notice)) => line("WARN", "shell", &format!("{notice}; the shell itself can read any file you can, secret files too")),
+        Some(Err(e)) => {
+            failures += 1;
+            line("FAIL", "shell", &e);
+        }
+        None => {}
+    }
     for bin in ["python3", "git", "claude", "codex"] {
         if let Some(path) = resolve_bin(bin) {
             let shown = if cfg!(windows) { format!(" ({})", path.display()) } else { String::new() };
