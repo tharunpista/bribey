@@ -38,11 +38,16 @@ struct Ran {
 fn run_confined(argv: &[&str], scratch: &Path) -> io::Result<Ran> {
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]).env_clear();
-    // PSModulePath: Windows PowerShell finds its built-in cmdlets through it; without it Write-Output is unknown.
-    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT", "PSModulePath"] {
+    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
         }
+    }
+    // Only the system module folder: the runner's other module roots (Azure, ImageHelpers) are denied to the sandbox,
+    // and Windows PowerShell's built-in cmdlets (Write-Output) live in this one.
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let system_modules = PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("Modules");
+        command.env("PSModulePath", system_modules);
     }
     command.env("TEMP", scratch).env("TMP", scratch).env("USERPROFILE", scratch).env("HOME", scratch).env("LOCALAPPDATA", scratch);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
