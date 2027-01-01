@@ -469,6 +469,16 @@ fn spawn_suspended(request: &Request, sid: *mut std::ffi::c_void, inherited: &[H
     result
 }
 
+/// The full path with 8.3 short names expanded, without the `\\?\` prefix CreateProcess rejects. A path that cannot be
+/// resolved is returned as given, so the launch reports the real error.
+fn long_path(path: &Path) -> PathBuf {
+    let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    match full.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => full,
+    }
+}
+
 fn attach_and_create(
     request: &Request,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -507,9 +517,10 @@ fn attach_and_create(
     startup.StartupInfo.hStdOutput = inherited[1];
     startup.StartupInfo.hStdError = inherited[2];
     startup.lpAttributeList = list;
-    let application = wide(request.program.as_os_str());
+    // Long paths: a DOS 8.3 name (such as RUNNER~1) can fail to resolve under the AppContainer token.
+    let application = wide(long_path(&request.program).as_os_str());
     let working = request.cwd.as_deref().filter(|c| c.is_dir()).unwrap_or(request.scratch.as_path());
-    let working = wide(working.as_os_str());
+    let working = wide(long_path(working).as_os_str());
     let mut command_line = request.command_line.clone();
     // SAFETY: plain C struct, all zeroes is valid for PROCESS_INFORMATION; filled by CreateProcessW on success.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
