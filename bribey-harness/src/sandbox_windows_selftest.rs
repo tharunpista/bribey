@@ -85,6 +85,9 @@ fn connect_script(host: &str, port: u16) -> String {
     )
 }
 
+/// TEMP DIAGNOSTIC: .NET only, so it does not depend on module auto-loading.
+const DIAG_SCRIPT: &str = "$r = @(); $r += ('ver=' + $PSVersionTable.PSVersion); $r += ('home=' + $PSHOME); $r += ('psmp=' + $env:PSModulePath); $r += ('user=' + [Security.Principal.WindowsIdentity]::GetCurrent().Name); $r += ('localappdata=' + $env:LOCALAPPDATA); $r += ('temp=' + $env:TEMP); $r += ('path=' + $env:PATH); $u = [IO.Path]::Combine($PSHOME, 'Modules', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1'); $d = [IO.Path]::Combine($PSHOME, 'Modules'); try { $r += ('read psd1 ok ' + [IO.File]::ReadAllBytes($u).Length) } catch { $r += ('read psd1 ERR ' + $_.Exception.Message) }; try { $r += ('list modules ' + [IO.Directory]::GetDirectories($d).Length) } catch { $r += ('list modules ERR ' + $_.Exception.Message) }; [Console]::Out.WriteLine(($r -join ' ;; '))";
+
 /// Runs the self-test. Ok when all four properties hold; otherwise the reason, naming the property.
 pub fn run() -> Result<(), String> {
     super::appcontainer::sweep_stale_grants();
@@ -124,7 +127,8 @@ pub fn run() -> Result<(), String> {
     }
     let ps = run(&["powershell", "-NoProfile", "-NonInteractive", "-Command", "Write-Output started"])?;
     if ps.code != Some(0) || !ps.output.contains("started") {
-        return Err(format!("c: PowerShell does not start in the sandbox, so the network check cannot be trusted: {}", ps.output.trim()));
+        let diag = run(&["powershell", "-NoProfile", "-NonInteractive", "-Command", DIAG_SCRIPT])?;
+        return Err(format!("c: PowerShell does not start in the sandbox, so the network check cannot be trusted: {} || DIAG: {}", ps.output.trim(), diag.output.trim()));
     }
     let net = run(&["powershell", "-NoProfile", "-NonInteractive", "-Command", &connect_script("127.0.0.1", port)])?;
     if net.code == Some(0) || listener.accept().is_ok() {
