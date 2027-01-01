@@ -61,6 +61,15 @@ fn run(base: &Path, check: &[&str], say: &[Value]) -> (TaskReport, String, Strin
     (report, model.seen, trace)
 }
 
+/// A check that passes on this platform: `true` is not a Windows program.
+fn passing() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["cmd", "/c", "exit 0"]
+    } else {
+        &["true"]
+    }
+}
+
 fn call(tool: &str, args: Value) -> Value {
     json!({"tool": tool, "args": args})
 }
@@ -73,7 +82,7 @@ fn a_refused_path_has_a_code_the_path_and_the_next_step_in_the_reply_and_the_tra
     let far = far.to_str().unwrap();
     let (_, seen, trace) = run(
         &base,
-        &["true"],
+        passing(),
         &[
             call("grep", json!({"pattern": "FAR", "path": far})),
             call("read", json!({"path": far})),
@@ -108,7 +117,7 @@ fn allow_read_opens_a_folder_to_the_read_tools_only() {
     let dir = open.to_str().unwrap().to_string();
     let (report, seen, _) = run(
         &base,
-        &["true"],
+        passing(),
         &[
             call("grep", json!({"pattern": ".", "path": dir})),
             call("glob", json!({"pattern": format!("{dir}/**/*.txt")})),
@@ -121,13 +130,16 @@ fn allow_read_opens_a_folder_to_the_read_tools_only() {
             call("finish", json!({"status": "cannot", "message": "m"})),
         ],
     );
-    assert!(seen.contains(&format!("{}:1: FARBODY", at("sub/notes.txt"))), "{seen}");
+    // grep shows a folder as forward slashes without the Windows verbatim prefix; a no-op on Unix.
+    let shown = at("sub/notes.txt").trim_start_matches(r"\\?\").replace('\\', "/");
+    assert!(seen.contains(&format!("{shown}:1: FARBODY")), "{seen}");
     assert!(seen.contains("    1 | FARBODY") && seen.contains("sub/"), "{seen}");
     assert!(seen.contains("PATH_SECRET") && seen.contains("PATH_READ_ONLY"), "{seen}");
     #[cfg(unix)]
     assert!(seen.contains("PATH_OUTSIDE_PROJECT"), "{seen}");
     assert!(!seen.contains("HIDDENKEY") && !seen.contains("NOTOPEN"), "{seen}");
-    assert_eq!(report.kernel.tool_errors, if cfg!(unix) { 4 } else { 3 }, "{seen}");
+    // Four refused calls on both: the secret, the link (outside on Unix; not found on Windows, which makes no symlink here), edit and write.
+    assert_eq!(report.kernel.tool_errors, 4, "{seen}");
     assert_eq!(fs::read_to_string(open.join("sub/notes.txt")).unwrap(), "FARBODY\n");
     assert!(!open.join("new.txt").exists());
     let _ = fs::remove_dir_all(base);
@@ -138,12 +150,12 @@ fn finish_that_cannot_is_not_done_and_never_already_satisfied() {
     let base = tree("cannot");
     for status in ["blocked", "cannot"] {
         let _ = fs::remove_dir_all(base.join("runs"));
-        let (report, _, _) = run(&base, &["true"], &[call("finish", json!({"status": status, "message": "é".repeat(300)}))]);
+        let (report, _, _) = run(&base, passing(), &[call("finish", json!({"status": status, "message": "é".repeat(300)}))]);
         assert_eq!(report.outcome, Outcome::NotDone(format!("model reports it cannot complete: {}", "é".repeat(200))));
     }
     // A status nobody defined is sent back, and an old call without one works as before.
     let _ = fs::remove_dir_all(base.join("runs"));
-    let (report, seen, _) = run(&base, &["true"], &[call("finish", json!({"status": "failed"})), call("finish", json!({}))]);
+    let (report, seen, _) = run(&base, passing(), &[call("finish", json!({"status": "failed"})), call("finish", json!({}))]);
     assert!(seen.contains("FINISH_BAD_STATUS"), "{seen}");
     assert_eq!(report.outcome, Outcome::AlreadySatisfied);
     let _ = fs::remove_dir_all(base);
@@ -217,11 +229,11 @@ fn a_program_that_ran_is_not_blamed() {
 fn a_bad_finish_status_repeated_ends_the_run_and_null_means_done() {
     let base = tree("badstatus");
     let bad = call("finish", json!({"status": "failed"}));
-    let (report, _, _) = run(&base, &["true"], &[bad.clone(), bad.clone(), bad.clone(), bad]);
+    let (report, _, _) = run(&base, passing(), &[bad.clone(), bad.clone(), bad.clone(), bad]);
     assert_eq!(report.outcome, Outcome::NotDone("repeated action: finish".into()));
     assert_eq!(report.kernel.model_calls, 3);
     let _ = fs::remove_dir_all(base.join("runs"));
-    let (report, _, _) = run(&base, &["true"], &[call("finish", json!({"status": null}))]);
+    let (report, _, _) = run(&base, passing(), &[call("finish", json!({"status": null}))]);
     assert_eq!(report.outcome, Outcome::AlreadySatisfied);
     let _ = fs::remove_dir_all(base);
 }

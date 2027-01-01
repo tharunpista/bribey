@@ -567,6 +567,10 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
 fn spawn_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool, lint: bool) -> CheckResult {
     let full = argv;
     let fail = |output: String| CheckResult { argv: full.to_vec(), code: None, timed_out: false, output, zero_tests: false };
+    // Before the sandbox probe, which runs once per process and can take seconds: a cancelled check never starts.
+    if cancel.load(Ordering::SeqCst) {
+        return fail("cancelled".into());
+    }
     let argv = if is_hidden(argv) { &argv[1..] } else { argv };
     if argv.is_empty() {
         return fail("empty check".into());

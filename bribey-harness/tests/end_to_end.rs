@@ -300,19 +300,48 @@ fn a_failed_save_blocks_an_approved_test_change() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// A check that writes `started` in its folder, then runs for about thirty seconds unless it is killed first.
+fn sleeping_check() -> Vec<String> {
+    if cfg!(windows) {
+        // `ping` waits on every Windows host; `sleep` is Git's and not always on the PATH.
+        let script = r"type nul > started & ping -n 31 127.0.0.1 >nul";
+        vec!["cmd".into(), "/c".into(), script.into()]
+    } else {
+        vec!["sh".into(), "-c".into(), "touch started; sleep 30".into()]
+    }
+}
+
+/// Waits until a check has written its `started` file in one of the folders, or ten seconds pass.
+fn wait_until_started(folders: &[PathBuf]) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !folders.iter().any(|f| f.join("started").exists()) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The sandbox probe runs once per process and takes seconds on a cold start. It is warmed here so the timed
+/// window measures the cancel itself.
+fn warm_sandbox_probe() {
+    let _ = bribey_harness::verify::sandbox_mode();
+}
+
 /// Esc in `/task`: both the model's `run_check` and the verifier's check are stopped.
 #[test]
 fn cancel_stops_a_running_check_and_the_task_ends_cancelled() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    warm_sandbox_probe();
     let src = project("cancel", BUGGY);
     for tool in ["run_check", "finish"] {
         let scratch = std::env::temp_dir().join(format!("ceo-e2e-scratch-cancel-{tool}-{}", std::process::id()));
-        let mut s = spec(src.clone(), scratch, true);
-        s.contract.checks = vec![vec!["sleep".into(), "30".into()]];
+        let mut s = spec(src.clone(), scratch.clone(), true);
+        s.contract.checks = vec![sleeping_check()];
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         s.limits.cancel = Some(cancel.clone());
+        let mut fresh = scratch.clone().into_os_string();
+        fresh.push("-fresh");
+        let folders = [scratch, PathBuf::from(fresh)];
         let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
+            wait_until_started(&folders);
             cancel.store(true, Ordering::SeqCst);
         });
         let started = std::time::Instant::now();
@@ -320,7 +349,7 @@ fn cancel_stops_a_running_check_and_the_task_ends_cancelled() {
         let report = run_task(&s, &mut model, &[], &mut Yes).unwrap();
         setter.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(3), "{tool}: {:?}", started.elapsed());
-        assert_eq!(report.outcome, Outcome::Cancelled, "{tool}");
+        assert_eq!(report.outcome, Outcome::Cancelled, "{tool}: {:?}", report.outcome);
         assert!(report.applied.is_empty() && report.fresh_pass.is_none(), "{tool}");
     }
     let _ = fs::remove_dir_all(&src);
@@ -329,22 +358,24 @@ fn cancel_stops_a_running_check_and_the_task_ends_cancelled() {
 #[test]
 fn cancel_during_the_fresh_copy_check_ends_cancelled_and_applies_nothing() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    warm_sandbox_probe();
     let src = project("cancel-fresh", BUGGY);
     let scratch = std::env::temp_dir().join(format!("ceo-e2e-scratch-cancel-fresh-{}", std::process::id()));
     let mut s = spec(src.clone(), scratch.clone(), true);
     // Passes on the working copy and sleeps on the fresh one.
-    let script = r#"case "$PWD" in *-fresh) touch started; sleep 30;; esac"#;
-    s.contract.checks = vec![vec!["sh".into(), "-c".into(), script.into()]];
+    s.contract.checks = vec![if cfg!(windows) {
+        let script = r"cd | findstr /E /C:-fresh >nul && (type nul > started & ping -n 31 127.0.0.1 >nul) || exit 0";
+        vec!["cmd".into(), "/c".into(), script.into()]
+    } else {
+        let script = r#"case "$PWD" in *-fresh) touch started; sleep 30;; esac"#;
+        vec!["sh".into(), "-c".into(), script.into()]
+    }];
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     s.limits.cancel = Some(cancel.clone());
     let mut fresh = scratch.into_os_string();
     fresh.push("-fresh");
     let setter = std::thread::spawn(move || {
-        let started = PathBuf::from(fresh).join("started");
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while !started.exists() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until_started(&[PathBuf::from(fresh)]);
         cancel.store(true, Ordering::SeqCst);
         std::time::Instant::now()
     });

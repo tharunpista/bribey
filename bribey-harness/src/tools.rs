@@ -421,7 +421,9 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     let (mut base, mut start, mut prefix) = (root.to_path_buf(), String::new(), String::new());
     if Path::new(&pattern).is_absolute() {
         // The folder named before the first wildcard is what gets opened; matching is on the full path.
-        let wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
+        // Past a Windows verbatim prefix (`\\?\`), whose `?` is not a wildcard.
+        let skip = if pattern.starts_with(r"\\?\") { 4 } else { 0 };
+        let wild = pattern[skip..].find(['*', '?']).map_or(pattern.len(), |i| i + skip);
         let cut = pattern[..wild].rfind(['/', std::path::MAIN_SEPARATOR]).unwrap_or(0);
         let folder = &pattern[..cut.max(1)];
         let (open, below) = external(folder).unwrap_or_else(|| safe_rel(folder).map(|r| (base.clone(), r)))?;
@@ -1261,8 +1263,10 @@ impl ChatTools {
     /// that reading without asking can never mean reading the whole account.
     pub fn new(root: &Path, mode: Mode, home: Option<&Path>) -> Result<ChatTools, String> {
         let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        if bribey_providers::keys::user_home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h.starts_with(&root)) {
-            return Err("tools are off in your home folder or above it; choose a project with /project PATH".into());
+        // A drive root (`/` on Windows is the root of the current drive) has no parent; it is refused like a root on Unix.
+        let at_root = root.parent().is_none();
+        if at_root || bribey_providers::keys::user_home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h.starts_with(&root)) {
+            return Err("tools are off in your home folder, above it, or in a drive root; choose a project with /project PATH".into());
         }
         let policy = Policy { mode, rules: Rules::load(home, &root)?, log: home.map(|h| h.join("audit.log")) };
         let contract = Contract { allow_new_files: true, ..Default::default() };
@@ -2026,9 +2030,13 @@ mod tests {
 
     #[test]
     fn cancel_stops_run_check_and_the_post_edit_check_and_neither_passes() {
+        // The sandbox probe runs once per process and can take seconds cold; the timed window is the cancel only.
+        let _ = crate::verify::sandbox_mode();
         let (d, home, mut t) = chat("chat-cancel-check", "");
         fs::write(d.join("a.rs"), "a\n").unwrap();
-        t.set_checks(Ok(vec![vec!["sleep".into(), "30".into()]]));
+        // `sleep` is Git's on Windows and fails to start inside the AppContainer; `ping` waits on every Windows host.
+        let slow: Vec<String> = if cfg!(windows) { ["ping", "-n", "31", "127.0.0.1"].map(String::from).into() } else { ["sleep", "30"].map(String::from).into() };
+        t.set_checks(Ok(vec![slow]));
         t.policy.mode = Mode::AcceptEdits;
         for (name, args) in [("run_check", json!({})), ("edit", json!({"path": "a.rs", "old": "a", "new": "b"}))] {
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
@@ -2101,11 +2109,12 @@ mod tests {
     fn a_windows_shell_runs_confined_or_is_refused_even_with_an_allow_rule() {
         let (_, _, mut t) = chat("win-ask", &rule("shell", "cmd /c echo *", "allow"));
         let (out, asked) = call(&mut t, "shell", json!({"argv": ["cmd", "/c", "echo", "hi"]}), false);
-        // With the AppContainer working the shell is confined, so no unconfined prompt; without it the shell is refused.
+        // With the AppContainer working the shell is confined, so no unconfined prompt. Without it the shell is
+        // unconfined here (the test opt-in), and an allow rule never skips that question: it is asked, and refused.
         if crate::sandbox::supported() {
             assert!(out.is_ok() && asked.is_empty(), "{out:?} {asked:?}");
         } else {
-            assert!(out.is_err() && asked.is_empty(), "{out:?} {asked:?}");
+            assert!(out.is_err() && asked.len() == 1 && asked[0].contains("NO file or network confinement"), "{out:?} {asked:?}");
         }
     }
 
