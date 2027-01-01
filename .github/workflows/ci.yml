@@ -1,22 +1,52 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only token: CI only needs to read the repository.
+permissions:
+  contents: read
 
 jobs:
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       # Tests compare file bytes, so Windows must not rewrite line endings on checkout.
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Disable autocrlf (Windows)
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # dtolnay publishes no version tags; this SHA is the reviewed head of the stable branch.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - name: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: test
+
+      # The sandbox test lists ~/.ssh as a precondition. GitHub's Ubuntu image has no ~/.ssh,
+      # so create the folder (empty, owner-only) on Unix runners. The test itself is unchanged.
+      - name: Create ~/.ssh precondition (Unix)
+        if: runner.os != 'Windows'
+        run: mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+
+      - name: Test
         shell: bash
-        run: BRIBEY_HOME="$RUNNER_TEMP/bribey-home" cargo test --workspace --no-fail-fast --locked
+        env:
+          BRIBEY_HOME: ${{ runner.temp }}/bribey-home
+        run: cargo test --workspace --no-fail-fast --locked
