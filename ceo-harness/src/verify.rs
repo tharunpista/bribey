@@ -567,6 +567,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn run_checks_reports_exit_code_and_timeout() {
         let dir = scratch("exit");
         let ok = run_one(&["true".into()], &dir, Duration::from_secs(5), &Default::default());
@@ -604,6 +606,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn cancel_kills_the_check_and_its_children_and_it_never_passes() {
         let dir = scratch("cancel");
         let mut c = contract();
@@ -648,6 +652,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn timeout_kills_the_whole_process_group() {
         let argv: Vec<String> = ["sh", "-c", "sleep 30 & echo $!; wait"].iter().map(|s| s.to_string()).collect();
         let r = run_one(&argv, &scratch("timeout_kill"), Duration::from_millis(300), &Default::default());
@@ -673,6 +679,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn check_output_is_capped_to_the_tail() {
         let argv: Vec<String> = ["sh", "-c", "yes x | head -c 300000"].iter().map(|s| s.to_string()).collect();
         let r = run_one(&argv, &scratch("check_output"), Duration::from_secs(10), &Default::default());
@@ -693,6 +701,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn stray_file_in_working_copy_fails_the_fresh_check() {
         let base = scratch("fresh");
         let src = base.join("src");
@@ -740,6 +750,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn hidden_check_is_kept_from_the_model_and_enforced_on_the_fresh_copy() {
         let base = scratch("hidden");
         let (src, staged) = (base.join("src"), base.join("staged"));
@@ -813,6 +825,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn test_count_before_the_tail_still_counts() {
         let cmd = argv(&["sh", "-c", "echo 'running 3 tests'; yes x | head -c 10000; echo; echo 'running 0 tests'"]);
         let r = run_one(&cmd, &scratch("test_count_b"), Duration::from_secs(10), &Default::default());

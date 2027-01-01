@@ -86,6 +86,7 @@ fn connect_script(host: &str, port: u16) -> String {
 
 /// Runs the self-test. Ok when all four properties hold; otherwise the reason, naming the property.
 pub fn run() -> Result<(), String> {
+    super::appcontainer::sweep_stale_grants();
     let pid = std::process::id();
     let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?);
     let scratch = std::env::temp_dir().join(format!("bribey-selftest-{pid}"));
@@ -196,7 +197,7 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch).unwrap();
         let mut command = Command::new("cmd");
-        command.args(["/c", "start /b cmd /c (echo started> started.txt & ping -n 6 127.0.0.1 >nul & echo late> late.txt) & ping -n 30 127.0.0.1 >nul"]);
+        command.args(["/c", "start /b cmd /c (echo started> started.txt & powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 6 & echo late> late.txt) & powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30"]);
         command.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
         command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap_or_default());
         command.env("TEMP", &scratch).env("TMP", &scratch).env("USERPROFILE", &scratch).env("LOCALAPPDATA", &scratch);

@@ -169,16 +169,19 @@ mod tests {
     #[test]
     fn a_timeout_kills_the_grandchild_too() {
         let work = std::env::temp_dir().join(format!("ceo-job-{}", std::process::id()));
-        std::fs::create_dir_all(&work).unwrap();
+        // The command runs in its working folder (readable, not writable), so the marks go to the run's scratch folder.
+        let scratch = work.join("target").join(".ceo-tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
         // A batch file, because cmd does not understand the quoting std applies to a nested command line.
-        std::fs::write(work.join("late.bat"), "echo x > started\r\nping -n 8 127.0.0.1 >nul\r\necho x > late\r\n").unwrap();
-        let argv = ["cmd", "/c", "start /b cmd /c late.bat & ping -n 30 127.0.0.1 >nul"].map(String::from);
+        let batch = format!("echo x > \"{0}\\started\"\r\npowershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 8\r\necho x > \"{0}\\late\"\r\n", scratch.display());
+        std::fs::write(work.join("late.bat"), batch).unwrap();
+        let argv = ["cmd", "/c", "start /b cmd /c late.bat & powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30"].map(String::from);
         let started = Instant::now();
         let out = crate::sandbox::run(&argv, &work, Duration::from_secs(3), &AtomicBool::new(false)).unwrap();
-        assert!(out.timed_out && started.elapsed() < Duration::from_secs(10));
+        assert!(out.timed_out && started.elapsed() < Duration::from_secs(10), "timed_out={} code={:?} after {:?}: {}", out.timed_out, out.code, started.elapsed(), out.output);
         std::thread::sleep(Duration::from_secs(8));
-        assert!(work.join("started").exists(), "the grandchild never ran: {}", out.output);
-        assert!(!work.join("late").exists(), "the grandchild outlived the job");
+        assert!(scratch.join("started").exists(), "the grandchild never ran: {}", out.output);
+        assert!(!scratch.join("late").exists(), "the grandchild outlived the job");
         let _ = std::fs::remove_dir_all(work);
     }
 }

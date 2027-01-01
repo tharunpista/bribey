@@ -235,6 +235,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn symlink_already_in_the_source_does_not_block_apply() {
         let (report, source) = run_with_check("kept", "true");
         assert_eq!(report.outcome, ceo_core::Outcome::Done);

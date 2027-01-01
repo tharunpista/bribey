@@ -12,7 +12,7 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
@@ -26,7 +26,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    CreateProcessW, DeleteProcThreadAttributeList, OpenProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
     ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -36,6 +36,8 @@ use super::os::Tree;
 
 /// The profile every sandboxed command runs as. Its name is also the key the SID is derived from.
 const PROFILE: &str = "bribey.sandbox";
+/// Right to wait on a process; it is the only right a liveness check asks for.
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST: children inherit only the handles listed, not every inheritable one.
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const READ_AND_RUN: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
@@ -120,21 +122,79 @@ fn edit_acl(path: &Path, sid: *mut std::ffi::c_void, mode: i32, access: u32) -> 
 pub struct Grants {
     sid: Sid,
     paths: Vec<PathBuf>,
+    /// The journal lists every path granted, so a run that dies before `revoke` is swept by the next start.
+    journal: Option<PathBuf>,
+}
+
+/// A journal file per run: `bribey-grants-<pid>-<n>.txt` in the temp folder, one granted path per line.
+fn next_journal() -> PathBuf {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir().join(format!("bribey-grants-{}-{n}.txt", std::process::id()))
 }
 
 impl Grants {
     fn add(&mut self, path: &Path, access: u32) -> io::Result<()> {
         edit_acl(path, self.sid.0, GRANT_ACCESS, access)?;
         self.paths.push(path.to_path_buf());
-        Ok(())
+        let journal = self.journal.get_or_insert_with(next_journal).clone();
+        let text: String = self.paths.iter().map(|p| format!("{}\n", p.display())).collect();
+        std::fs::write(journal, text)
     }
 
-    /// Best effort: a folder that cannot be edited stays as it was.
+    /// Best effort: a folder that cannot be edited is kept in the journal, for the next start to retry.
     fn revoke(&mut self) {
+        let mut failed = Vec::new();
         for path in self.paths.drain(..) {
-            let _ = edit_acl(&path, self.sid.0, REVOKE_ACCESS, 0);
+            if edit_acl(&path, self.sid.0, REVOKE_ACCESS, 0).is_err() {
+                failed.push(path);
+            }
+        }
+        if let Some(journal) = self.journal.take() {
+            if failed.is_empty() {
+                let _ = std::fs::remove_file(journal);
+            } else {
+                let text: String = failed.iter().map(|p| format!("{}\n", p.display())).collect();
+                let _ = std::fs::write(journal, text);
+            }
         }
     }
+}
+
+/// Removes grants left by runs that died before revoking them. A journal whose process is still alive is not touched.
+pub fn sweep_stale_grants() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let mut sid = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("bribey-grants-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if process_alive(pid) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        if sid.is_none() {
+            sid = Sid::profile().ok();
+        }
+        let Some(sid) = sid.as_ref() else { return };
+        let failed: Vec<&str> = text.lines().filter(|p| !p.is_empty() && edit_acl(Path::new(p), sid.0, REVOKE_ACCESS, 0).is_err()).collect();
+        if failed.is_empty() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A process that cannot be opened at all has ended; one that refuses the open is treated as alive.
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: a query handle that is closed at once; no pointers.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE_ACCESS, 0, pid) };
+    if handle.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: the handle was just returned by OpenProcess and is closed once.
+    unsafe { CloseHandle(handle) };
+    true
 }
 
 impl Drop for Grants {
@@ -218,6 +278,8 @@ struct Request {
     environment: Vec<u16>,
     scratch: PathBuf,
     read_folders: Vec<PathBuf>,
+    /// The command's working folder (the project or the staged copy): read and run only.
+    cwd: Option<PathBuf>,
 }
 
 fn quote_into(out: &mut Vec<u16>, arg: &OsStr) {
@@ -311,7 +373,8 @@ fn request(command: &Command) -> io::Result<Request> {
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("the command has no scratch folder (TMP)"))?;
     let read_folders = read_folders(&program, command);
-    Ok(Request { environment: environment_block(command), command_line, scratch, read_folders, program })
+    let cwd = command.get_current_dir().map(Path::to_path_buf);
+    Ok(Request { environment: environment_block(command), command_line, scratch, read_folders, program, cwd })
 }
 
 /// One inheritable pipe: the child's end is inheritable, the parent's end is not.
@@ -343,10 +406,18 @@ struct Started {
 /// when the child ends (or when the launch fails).
 pub fn launch(command: &Command) -> io::Result<(Child, Tree)> {
     let request = request(command)?;
-    let mut grants = Grants { sid: Sid::profile()?, paths: Vec::new() };
+    let mut grants = Grants { sid: Sid::profile()?, paths: Vec::new(), journal: None };
     grants.add(&request.scratch, MODIFY)?;
+    if let Some(cwd) = request.cwd.as_deref().filter(|c| c.is_dir()) {
+        grants.add(cwd, READ_AND_RUN)?;
+    }
     for folder in &request.read_folders {
-        grants.add(folder, READ_AND_RUN)?;
+        // A folder an administrator owns cannot be edited by this user. Program Files is readable by AppContainers
+        // by default, so that refusal is skipped; any other error stops the launch.
+        match grants.add(folder, READ_AND_RUN) {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {}
+            other => other?,
+        }
     }
     // pipe() returns (the child's end, our end).
     let (stdin_child, stdin) = pipe(true)?;
@@ -431,7 +502,8 @@ fn attach_and_create(
     startup.StartupInfo.hStdError = inherited[2];
     startup.lpAttributeList = list;
     let application = wide(request.program.as_os_str());
-    let scratch = wide(request.scratch.as_os_str());
+    let working = request.cwd.as_deref().filter(|c| c.is_dir()).unwrap_or(request.scratch.as_path());
+    let working = wide(working.as_os_str());
     let mut command_line = request.command_line.clone();
     // SAFETY: plain C struct, all zeroes is valid for PROCESS_INFORMATION; filled by CreateProcessW on success.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -447,7 +519,7 @@ fn attach_and_create(
             1,
             flags,
             request.environment.as_ptr().cast(),
-            scratch.as_ptr(),
+            working.as_ptr(),
             (&startup as *const STARTUPINFOEXW).cast(),
             &mut info,
         )
@@ -458,4 +530,27 @@ fn attach_and_create(
     // SAFETY: CreateProcessW returned fresh handles that nothing else owns.
     let (process, thread) = unsafe { (OwnedHandle::from_raw_handle(info.hProcess), OwnedHandle::from_raw_handle(info.hThread)) };
     Ok(Started { process, thread, pid: info.dwProcessId })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run that died (its journal names pid 0, which is never alive) leaves its grant; the sweep removes both.
+    #[test]
+    fn a_crashed_runs_grant_is_swept_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("bribey-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sid = Sid::profile().unwrap();
+        edit_acl(&dir, sid.0, GRANT_ACCESS, READ_AND_RUN).unwrap();
+        let acl = |d: &Path| String::from_utf8_lossy(&std::process::Command::new("icacls").arg(d).output().unwrap().stdout).into_owned();
+        assert!(acl(&dir).contains("S-1-15-2-"), "the planted grant is missing");
+        let journal = std::env::temp_dir().join(format!("bribey-grants-0-{}.txt", std::process::id()));
+        std::fs::write(&journal, format!("{}\n", dir.display())).unwrap();
+        sweep_stale_grants();
+        assert!(!acl(&dir).contains("S-1-15-2-"), "the grant survived the sweep");
+        assert!(!journal.exists(), "the journal survived the sweep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
