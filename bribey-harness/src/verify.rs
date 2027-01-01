@@ -212,6 +212,56 @@ pub fn failure_detail(root: &Path, c: &Contract, results: &[CheckResult]) -> Opt
     Some((format!("command: {command}\n{how}\noutput:\n{shown}"), line))
 }
 
+const DENIALS: [&str; 5] = ["permission denied", "operation not permitted", "access is denied", "landlock", "seccomp"];
+
+/// The path outside the project that a failed check was refused, if its output says so. A path must be named and
+/// exist (so must its folder, for a file not yet made): a test that only prints "permission denied" is an ordinary
+/// failure, and so is a denial an edit can fix: a path inside the project, or one an editable file names.
+pub fn denied_path(root: &Path, c: &Contract, results: &[CheckResult]) -> Option<String> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let refused = |word: &str| {
+        let word = word.trim_end_matches([':', ',', '.', ';', ']']);
+        let p = Path::new(word);
+        let real = p.exists() || p.parent().is_some_and(|d| d.parent().is_some() && d.is_dir());
+        (p.is_absolute() && real && !p.starts_with(&root) && !named_by_code(&root, c, word)).then(|| word.to_string())
+    };
+    // Programs and libraries the checks may run are not what was refused.
+    let system = |word: &str| ["/usr/", "/bin/", "/sbin/", "/lib"].iter().any(|d| word.starts_with(d));
+    for r in results.iter().filter(|r| !r.timed_out && r.code != Some(0)) {
+        let output = redact(&root, c, &r.output);
+        for line in output.lines() {
+            let lower = line.to_ascii_lowercase();
+            if !DENIALS.iter().any(|d| lower.contains(d)) && !line.contains("EACCES") && !line.contains("EPERM") {
+                continue;
+            }
+            let named = line.split(|ch: char| ch.is_whitespace() || "'\"`()".contains(ch)).filter_map(refused).next_back();
+            // Some programs do not say which file: then it is the one the check names outside the project.
+            // The program itself only when it did not start: one that ran was not what was refused.
+            let skip = usize::from(!matches!(r.code, None | Some(126)));
+            let found = named.or_else(|| r.argv.iter().skip(skip).rev().filter(|a| !system(a)).find_map(|a| refused(a)));
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// True when a file the model may edit holds the path.
+fn named_by_code(root: &Path, c: &Contract, path: &str) -> bool {
+    workspace::snapshot(root).is_ok_and(|files| {
+        files.keys().filter(|f| in_scope(c, f).is_ok()).any(|f| fs::read_to_string(root.join(f)).is_ok_and(|text| text.contains(path)))
+    })
+}
+
+/// What the model is told about such a refusal.
+pub fn environment_denied(path: &str) -> String {
+    format!(
+        "CHECK_ENVIRONMENT_DENIED: the check sandbox refused {path:?}; editing code cannot fix this. Next: call finish \
+         with status \"blocked\" and ask the user to move what the check needs into the project"
+    )
+}
+
 /// Hides protected paths and the content of protected files from anything the model can see.
 /// Only lines of 8+ characters are matched, so short common tokens are not blanked everywhere.
 pub fn redact(root: &Path, c: &Contract, text: &str) -> String {

@@ -480,7 +480,7 @@ const USAGE: &str = "usage:
   bribey ask   [--provider NAME] TEXT
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
                --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
-               [--allow-new-files] [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
                [--trace]  one line per model step (no values but a failed check's output) in runs/RUN_ID/trace.jsonl
                [--answer]  the goal is a question: finish with no change is done
@@ -564,6 +564,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--answer" => r.answer = true,
             "--interactive" => r.interactive = true,
             "--allow-new-files" => r.allow_new_files = true,
+            "--allow-read" => bribey_harness::workspace::allow_read(std::path::Path::new(it2.next().ok_or("--allow-read needs a folder")?))?,
             "--keep-recent" => r.keep_recent = it2.next().and_then(|v| v.parse().ok()),
             "--token-budget" => r.token_budget = it2.next().and_then(|v| v.parse().ok()),
             "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),

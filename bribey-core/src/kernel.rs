@@ -170,6 +170,19 @@ fn task_tokens(report: &Report) -> u64 {
 /// A verifier returns `NotDone(NO_REPAIR)` to end the run instead of feeding the failure back.
 pub const NO_REPAIR: &str = "no repair after 3 failed checks";
 
+/// A verifier returns `NotDone` starting with this to end the run: the sandbox refused the check, no edit helps.
+pub const CHECK_DENIED: &str = "check blocked by sandbox: ";
+
+pub const FINISH_DESCRIPTION: &str = "End the task. status done: the work is ready to be verified, call after your last \
+     edit. blocked or cannot: you could not do it; say why in message. Never report done for work you did not do.";
+
+pub fn finish_schema() -> Value {
+    serde_json::json!({"type": "object", "properties": {
+        "status": {"type": "string", "enum": ["done", "blocked", "cannot"]},
+        "message": {"type": "string"},
+    }})
+}
+
 /// This many identical requests in a row end the run.
 const MAX_REPEATS: u32 = 3;
 
@@ -198,9 +211,13 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// The first line of an error, with every argument string it repeats blanked.
+/// The first line of an error, with every argument string it repeats blanked. A path or sandbox refusal keeps its
+/// path: it is a name, never file contents, and the reader of the trace needs it.
 // shortcut: 1 and 2 byte values, and text an error derives from an argument or a file, are not recognised.
 fn trace_error(why: &str, args: &Value) -> String {
+    if why.starts_with("PATH_") || why.starts_with(CHECK_DENIED) {
+        return why.lines().next().unwrap_or_default().chars().take(600).collect();
+    }
     let mut values = Vec::new();
     strings(args, &mut values);
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
@@ -225,7 +242,7 @@ fn trace_result(report: &mut Report, kind: &str, bytes: usize, error: String) {
 fn error_kind(why: &str) -> &'static str {
     if why.starts_with("permission ") {
         "refused-by-permission"
-    } else if ["not allowed", "not available", "refusing", "is protected", "is immutable", "outside the editable", "read-only"].iter().any(|m| why.contains(m)) {
+    } else if why.starts_with("PATH_") || ["not allowed", "not available", "refusing", "is protected", "is immutable", "outside the editable", "read-only"].iter().any(|m| why.contains(m)) {
         "refused"
     } else {
         "error"
@@ -258,8 +275,8 @@ pub fn run(
         .collect();
     specs.push(ToolSpec {
         name: "finish".into(),
-        description: "The work is ready to be verified. Call after your last edit.".into(),
-        schema: serde_json::json!({"type": "object", "properties": {"message": {"type": "string"}}}),
+        description: FINISH_DESCRIPTION.into(),
+        schema: finish_schema(),
     });
     let schema_len: u64 = specs
         .iter()
@@ -277,7 +294,7 @@ pub fn run(
                 format!("- {} ({}): {}\n", t.name, args.unwrap_or_default(), t.description)
             })
             .collect();
-        format!("Tools:\n{lines}- finish (message, optional): the work is ready to be verified. Use it after your last edit.\n")
+        format!("Tools:\n{lines}- finish (status, message): {FINISH_DESCRIPTION}\n")
     };
     // Notes are large: they go once, in the user message, not again in the system text.
     let task = goal.split_once(&format!("\n\n{NOTES_HEADING}:\n")).map_or(goal, |(task, _)| task);
@@ -419,9 +436,31 @@ pub fn run(
             break;
         }
         if name == "finish" {
+            match args.get("status").filter(|s| !s.is_null()).map(Value::as_str) {
+                None | Some(Some("done")) => {}
+                Some(Some("blocked" | "cannot")) => {
+                    let said: String = args["message"].as_str().unwrap_or("no reason given").chars().take(200).collect();
+                    let why = format!("model reports it cannot complete: {said}");
+                    trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
+                    report.outcome = Some(Outcome::NotDone(why));
+                    break;
+                }
+                Some(_) => {
+                    let why = "FINISH_BAD_STATUS: status must be \"done\", \"blocked\" or \"cannot\". Next: call finish again with one of them";
+                    trace_result(&mut report, "error", why.len(), why.into());
+                    report.tool_errors = report.tool_errors.saturating_add(1);
+                    if repeats >= MAX_REPEATS {
+                        report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
+                        break;
+                    }
+                    observation_at.push(messages.len());
+                    messages.push(Message { role: Role::User, content: format!("Tool error: {why}") });
+                    continue;
+                }
+            }
             match verify() {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
-                Outcome::NotDone(why) if why != NO_REPAIR => {
+                Outcome::NotDone(why) if why != NO_REPAIR && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
                     if why.contains('\n') && let Some(line) = report.trace.last_mut() {
                         line["detail"] = why.as_str().into();

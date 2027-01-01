@@ -256,6 +256,19 @@ pub(crate) fn run_task_limited(
     // A quarter of a known window (bytes / 3 = tokens), so the notes cannot crowd out the task.
     let notes_cap = spec.limits.context_tokens.map_or(NOTES_CAP, |w| NOTES_CAP.min(w * 3 / 4));
     goal.push_str(&project_notes(&spec.source, home.as_deref(), notes_cap));
+    // An allowed folder holding the project, the staged copy or Bribey's own files would open what is hidden there.
+    let mut readable = Vec::new();
+    for open in workspace::read_roots() {
+        for private in [Some(&spec.source), Some(&spec.scratch), policy.log.as_ref().and_then(|l| l.parent().map(Path::to_path_buf)).as_ref()].into_iter().flatten() {
+            if fs::canonicalize(private).is_ok_and(|p| p.starts_with(&open) || open.starts_with(&p)) {
+                return Err(format!("--allow-read {} overlaps {}; name a narrower folder outside it", open.display(), private.display()));
+            }
+        }
+        readable.push(open.display().to_string());
+    }
+    if !readable.is_empty() {
+        goal.push_str(&format!("\n\nAlso readable with read, list, grep and glob (absolute paths, read-only): {}", readable.join(", ")));
+    }
 
     let env = Rc::new(RefCell::new(Env {
         cancel: spec.limits.cancel.clone().unwrap_or_default(),
@@ -328,7 +341,11 @@ pub(crate) fn run_task_limited(
         failed = None;
         // The env contract also hides what read rules keep from the model.
         if let Outcome::NotDone(why) = &mut outcome {
-            let failure = (why.starts_with("check ") || why.starts_with("a check "))
+            if let Some(path) = why.starts_with("check ").then(|| verify::denied_path(&scratch, &env.borrow().contract, &results)).flatten() {
+                *why = format!("{}{path}\n{}", kernel::CHECK_DENIED, verify::environment_denied(&path));
+            }
+            // A denial is the whole reason: there is nothing in the output to repair.
+            let failure = (!why.starts_with(kernel::CHECK_DENIED) && (why.starts_with("check ") || why.starts_with("a check ")))
                 .then(|| verify::failure_detail(&scratch, &env.borrow().contract, &results))
                 .flatten();
             if let Some((detail, line)) = failure {

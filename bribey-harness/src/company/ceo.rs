@@ -505,8 +505,11 @@ pub fn run(cfg: &Config, request: &str, ceo: &mut dyn Model, worker: &mut dyn Mo
         }
         let deletes = report.manifest.values().any(|k| *k == Kind::Delete);
         let passed = report.outcome.is_success() && report.fresh_pass == Some(true) && !deletes;
-        // Anything but "not done yet" will not change on another try.
-        let final_stop = !matches!(report.outcome, Outcome::Done | Outcome::AlreadySatisfied | Outcome::NotDone(_));
+        // Anything but "not done yet" will not change on another try, and neither will a check the sandbox refuses.
+        let final_stop = match &report.outcome {
+            Outcome::NotDone(why) => why.starts_with(bribey_core::kernel::CHECK_DENIED),
+            other => !matches!(other, Outcome::Done | Outcome::AlreadySatisfied),
+        };
         let mut why = if report.checks.is_empty() { "no_check_ran" } else { "checks_failed" };
         failure = failure_text(&report);
         if deletes && report.outcome.is_success() {

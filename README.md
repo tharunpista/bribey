@@ -105,7 +105,7 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 | `bribey doctor` | Checks the environment, including the sandbox state. |
 | `bribey stats [--ledger FILE]` | Shows usage from the run ledger. |
 
-`bribey run` options: `--protect PATH`, `--apply`, `--allow-new-files`, `--allow-delete`, `--max-steps N`, `--token-budget N`, `--time-limit SECONDS`, `--patch FILE`, `--skills DIR`, `--provider NAME`, `--require-sandbox`, `--allow-unsandboxed-checks`. Repeat `--check` and `--allow` as needed.
+`bribey run` options: `--protect PATH`, `--apply`, `--allow-new-files`, `--allow-read DIR` (repeatable; read, list, grep and glob may open it, nothing may change it), `--allow-delete`, `--max-steps N`, `--token-budget N`, `--time-limit SECONDS`, `--patch FILE`, `--skills DIR`, `--provider NAME`, `--require-sandbox`, `--allow-unsandboxed-checks`. Repeat `--check` and `--allow` as needed.
 
 `--check` splits its value on spaces. There is no shell, so quotes and pipes are not interpreted.
 

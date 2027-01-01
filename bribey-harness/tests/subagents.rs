@@ -80,7 +80,7 @@ fn a_run_delegates_and_subagents_see_no_more_than_the_lead() {
     let result = seen.lock().unwrap()[1].clone();
     assert!(result.contains("Job 1:\nfirst|") && result.contains("Job 2:\nsecond|"), "{result}");
     assert!(result.matches(&"x".repeat(3500)).count() == 2, "an answer was cut from the lead's view");
-    assert!(result.contains("Tool error: permission denied") && !result.contains("HIDDENVALUE"), "{result}");
+    assert!(result.contains("Tool error: PATH_SECRET") && !result.contains("HIDDENVALUE"), "{result}");
 
     let (each, all) = totals(&report.subagents, "m");
     assert_eq!(report.subagents.iter().map(|s| (s.id.as_str(), s.steps)).collect::<Vec<_>>(), [("run-s1", 1), ("run-s2", 1)]);

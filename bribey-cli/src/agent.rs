@@ -1180,7 +1180,7 @@ mod tests {
             let calls: Vec<(&str, Value)> = paths.iter().map(|p| ("read", json!({"path": p}))).collect();
             let (base, model, _, notes) = one_shot("outside", native, &calls);
             assert_eq!(notes.iter().filter(|n| n.starts_with("tool: read ") && n.contains(" -> ")).count(), paths.len(), "{notes:?}");
-            assert!(!model.0.seen.iter().flatten().any(|m| m.content.contains("OUTSIDE") || m.content.contains("root:")));
+            assert!(!model.0.seen.iter().flatten().any(|m| m.content.replace("PATH_OUTSIDE_PROJECT", "").contains("OUTSIDE") || m.content.contains("root:")));
             std::fs::remove_dir_all(base).unwrap();
         }
     }
