@@ -170,6 +170,27 @@ fn task_tokens(report: &Report) -> u64 {
 /// A verifier returns `NotDone(NO_REPAIR)` to end the run instead of feeding the failure back.
 pub const NO_REPAIR: &str = "no repair after 3 failed checks";
 
+/// A verifier returns `NotDone` starting with this to end the run: the sandbox refused the check, no edit helps.
+pub const CHECK_DENIED: &str = "check blocked by sandbox: ";
+
+pub const FINISH_DESCRIPTION: &str = "End the task. status done: the work is ready to be verified, call after your last \
+     edit. blocked or cannot: you could not do it; say why in message. Never report done for work you did not do.";
+
+pub fn finish_schema() -> Value {
+    serde_json::json!({"type": "object", "properties": {
+        "status": {"type": "string", "enum": ["done", "blocked", "cannot"]},
+        "message": {"type": "string"},
+    }})
+}
+
+/// A verifier's `NotDone` starting with this is a hook's refusal, which has its own limit: it is not a repeat.
+pub const HOOK_BLOCKED: &str = "HOOK_BLOCKED: ";
+/// A verifier returns this to end the run.
+pub const STOP_REFUSED: &str = "stop hook refused 3 times";
+
+/// Heads a `NotDone` from a verifier that refuses `finish` although nothing failed, so there is nothing to fix.
+pub const NOT_REPRODUCED: &str = "REPRODUCE_FIRST_NOT_FAILING";
+
 /// This many identical requests in a row end the run.
 const MAX_REPEATS: u32 = 3;
 
@@ -179,6 +200,13 @@ const TRACE_ERROR_CHARS: usize = 120;
 fn trace_name(s: &str) -> &str {
     let plain = !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
     if plain { s } else { "?" }
+}
+
+/// A model name for the trace. Wider than `trace_name`: ids carry `/`, `:` and `[1m]`.
+fn model_name(name: Option<String>) -> String {
+    let Some(name) = name else { return "unknown".into() };
+    let plain = !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:/[]".contains(&b));
+    if plain { name } else { "?".into() }
 }
 
 /// Fills the current step's line. A wrong name or key is what a reader of the trace is looking for.
@@ -198,9 +226,13 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// The first line of an error, with every argument string it repeats blanked.
+/// The first line of an error, with every argument string it repeats blanked. A path or sandbox refusal keeps its
+/// path: it is a name, never file contents, and the reader of the trace needs it.
 // shortcut: 1 and 2 byte values, and text an error derives from an argument or a file, are not recognised.
 fn trace_error(why: &str, args: &Value) -> String {
+    if why.starts_with("PATH_") || why.starts_with(CHECK_DENIED) {
+        return why.lines().next().unwrap_or_default().chars().take(600).collect();
+    }
     let mut values = Vec::new();
     strings(args, &mut values);
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
@@ -225,7 +257,7 @@ fn trace_result(report: &mut Report, kind: &str, bytes: usize, error: String) {
 fn error_kind(why: &str) -> &'static str {
     if why.starts_with("permission ") {
         "refused-by-permission"
-    } else if ["not allowed", "not available", "refusing", "is protected", "is immutable", "outside the editable", "read-only"].iter().any(|m| why.contains(m)) {
+    } else if why.starts_with("PATH_") || ["not allowed", "not available", "refusing", "is protected", "is immutable", "outside the editable", "read-only"].iter().any(|m| why.contains(m)) {
         "refused"
     } else {
         "error"
@@ -243,7 +275,8 @@ pub fn run(
     model: &mut dyn Model,
     tools: &mut [Box<dyn Tool>],
     limits: Limits,
-    verify: &mut dyn FnMut() -> Outcome,
+    // Given the `finish` arguments.
+    verify: &mut dyn FnMut(&Value) -> Outcome,
 ) -> Report {
     let started = Instant::now();
     let mut report = Report::default();
@@ -258,8 +291,8 @@ pub fn run(
         .collect();
     specs.push(ToolSpec {
         name: "finish".into(),
-        description: "The work is ready to be verified. Call after your last edit.".into(),
-        schema: serde_json::json!({"type": "object", "properties": {"message": {"type": "string"}}}),
+        description: FINISH_DESCRIPTION.into(),
+        schema: finish_schema(),
     });
     let schema_len: u64 = specs
         .iter()
@@ -277,7 +310,7 @@ pub fn run(
                 format!("- {} ({}): {}\n", t.name, args.unwrap_or_default(), t.description)
             })
             .collect();
-        format!("Tools:\n{lines}- finish (message, optional): the work is ready to be verified. Use it after your last edit.\n")
+        format!("Tools:\n{lines}- finish (status, message): {FINISH_DESCRIPTION}\n")
     };
     // Notes are large: they go once, in the user message, not again in the system text.
     let task = goal.split_once(&format!("\n\n{NOTES_HEADING}:\n")).map_or(goal, |(task, _)| task);
@@ -287,7 +320,8 @@ pub fn run(
             content: format!(
                 "You complete one task. Reply with exactly one JSON object: \
                  {{\"tool\": NAME, \"args\": {{...}}}}. One action per reply.\n\
-                 {tools_block}Goal: {task}"
+                 {tools_block}Goal: {task}{}",
+                limits.system_context
             ),
         },
         Message { role: Role::User, content: goal.to_string() },
@@ -333,6 +367,7 @@ pub fn run(
             report.trace.push(serde_json::json!({
                 "step": report.steps, "action": "none", "arg_keys": [], "arg_bytes": 0,
                 "result": "error", "result_bytes": 0, "error": "",
+                "model": model_name(model.requested_model()), "served_by": "unknown",
             }));
         }
 
@@ -349,6 +384,9 @@ pub fn run(
                 break;
             }
         };
+        if let Some(line) = report.trace.last_mut() {
+            line["served_by"] = model_name(model.served_by()).into();
+        }
         match reply.prompt_tokens {
             Some(p) => report.prompt_tokens = report.prompt_tokens.saturating_add(p),
             None => report.tokens_unreported_calls = report.tokens_unreported_calls.saturating_add(1),
@@ -419,18 +457,46 @@ pub fn run(
             break;
         }
         if name == "finish" {
-            match verify() {
+            match args.get("status").filter(|s| !s.is_null()).map(Value::as_str) {
+                None | Some(Some("done")) => {}
+                Some(Some("blocked" | "cannot")) => {
+                    let said: String = args["message"].as_str().unwrap_or("no reason given").chars().take(200).collect();
+                    let why = format!("model reports it cannot complete: {said}");
+                    trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
+                    report.outcome = Some(Outcome::NotDone(why));
+                    break;
+                }
+                Some(_) => {
+                    let why = "FINISH_BAD_STATUS: status must be \"done\", \"blocked\" or \"cannot\". Next: call finish again with one of them";
+                    trace_result(&mut report, "error", why.len(), why.into());
+                    report.tool_errors = report.tool_errors.saturating_add(1);
+                    if repeats >= MAX_REPEATS {
+                        report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
+                        break;
+                    }
+                    observation_at.push(messages.len());
+                    messages.push(Message { role: Role::User, content: format!("Tool error: {why}") });
+                    continue;
+                }
+            }
+            match verify(&args) {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
-                Outcome::NotDone(why) if why != NO_REPAIR => {
+                Outcome::NotDone(why) if why != NO_REPAIR && why != STOP_REFUSED && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
                     if why.contains('\n') && let Some(line) = report.trace.last_mut() {
                         line["detail"] = why.as_str().into();
+                    }
+                    if why.starts_with(HOOK_BLOCKED) {
+                        (repeats, last_request) = (0, Default::default());
                     }
                     if repeats >= MAX_REPEATS {
                         report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
                         break;
                     }
-                    let observation = format!("Verification failed: {why}\nFix it, then call finish again.");
+                    let observation = match why.starts_with(NOT_REPRODUCED) {
+                        true => why,
+                        false => format!("Verification failed: {why}\nFix it, then call finish again."),
+                    };
                     observation_at.push(messages.len());
                     messages.push(Message { role: Role::User, content: observation });
                     continue;
@@ -511,7 +577,7 @@ mod tests {
     fn go(script: Vec<Result<Reply, ModelError>>, limits: Limits, verdict: Outcome) -> Report {
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = move || verdict.clone();
+        let mut v = move |_: &Value| verdict.clone();
         run("goal", &mut model, &mut tools, limits, &mut v)
     }
 
@@ -544,7 +610,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut model = Recording { seen: seen.clone(), script };
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Big(big.clone()))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let report = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(report.outcome, Some(Outcome::Done));
         // The last call sees 5 results. The 3 oldest are cut to the limit, the 2 newest are whole.
@@ -718,7 +784,7 @@ mod tests {
         let mut calls = 0;
         let mut model = Scripted(vec![reply(r#"{"tool":"finish","args":{}}"#)]);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = || {
+        let mut v = |_: &Value| {
             calls += 1;
             Outcome::Done
         };
@@ -731,7 +797,7 @@ mod tests {
     fn failed_verification_is_fed_back_and_the_model_repairs_the_work() {
         let fails = std::rc::Rc::new(std::cell::Cell::new(1));
         let f = fails.clone();
-        let mut v = move || {
+        let mut v = move |_: &Value| {
             if f.get() > 0 {
                 f.set(f.get() - 1);
                 Outcome::NotDone("check failed: cargo test".into())
@@ -759,7 +825,7 @@ mod tests {
     #[test]
     fn repair_loop_ends_as_not_done_when_steps_run_out() {
         let limits = Limits { max_steps: 2, ..Limits::default() };
-        let mut v = || Outcome::NotDone("still red".into());
+        let mut v = |_: &Value| Outcome::NotDone("still red".into());
         let script = vec![reply(r#"{"tool":"finish","args":{}}"#), reply(r#"{"tool":"finish","args":{}}"#)];
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
@@ -780,7 +846,7 @@ mod tests {
         let mut calls = 0;
         let mut model = Scripted(vec![bad, reply(r#"{"tool":"finish","args":{}}"#)]);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Echo)];
-        let mut v = || {
+        let mut v = |_: &Value| {
             calls += 1;
             Outcome::Done
         };
@@ -805,7 +871,7 @@ mod tests {
         let script = vec![reply(r#"{"tool":"work","args":{}}"#), reply(r#"{"tool":"finish","args":{}}"#)];
         let mut model = Scripted(script);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(SetFlag(flag))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let r = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
         assert_eq!(r.model_calls, 1);
@@ -834,7 +900,7 @@ mod tests {
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
         let mut model = Flagging(flag);
         let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(Counted(runs.clone()))];
-        let mut v = || Outcome::Done;
+        let mut v = |_: &Value| Outcome::Done;
         let r = run("goal", &mut model, &mut tools, limits, &mut v);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
         assert_eq!(runs.get(), 0, "tool must not run after cancel");
@@ -851,7 +917,7 @@ mod tests {
             }
         }
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
-        let r = run("goal", &mut Aborted(flag), &mut [], limits, &mut || Outcome::Done);
+        let r = run("goal", &mut Aborted(flag), &mut [], limits, &mut |_: &Value| Outcome::Done);
         assert_eq!(r.outcome, Some(Outcome::Cancelled));
     }
 
@@ -860,7 +926,7 @@ mod tests {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let limits = Limits { cancel: Some(flag.clone()), ..Limits::default() };
         let mut model = Scripted(vec![reply(r#"{"tool":"finish","args":{}}"#)]);
-        let mut verify = || {
+        let mut verify = |_: &Value| {
             flag.store(true, Ordering::SeqCst);
             Outcome::Done
         };

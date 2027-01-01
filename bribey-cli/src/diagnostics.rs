@@ -72,6 +72,16 @@ pub fn doctor() -> Result<(), String> {
         }
     }
     plugins();
+    match bribey_harness::hooks::load(&PathBuf::from("."), bribey_harness::permission::home().as_deref()) {
+        Ok(h) => match &h.untrusted {
+            Some(why) => line("WARN", "hooks", why),
+            None => line("OK", "hooks", if h.is_empty() { "none" } else { "configured" }),
+        },
+        Err(e) => {
+            failures += 1;
+            line("FAIL", "hooks", &e);
+        }
+    }
     let ledger = PathBuf::from("runs/ledger.jsonl");
     // runs/ is created on first use; a fresh folder must not fail the check for lacking it.
     let opened = std::fs::create_dir_all("runs").and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&ledger));

@@ -30,7 +30,7 @@ pub(crate) fn find(name: &str) -> Result<Profile, String> {
     default_profiles()
         .into_iter()
         .find(|p| p.name == name)
-        .ok_or_else(|| format!("unknown provider {name}; run `ceo models`"))
+        .ok_or_else(|| format!("unknown provider {name}; run `bribey models`"))
 }
 
 /// Running token totals for one chat session. Missing counts are kept as unknown, never added as zero.
@@ -72,7 +72,7 @@ fn usage_line(p: &Profile, shown_model: &str, reply: &bribey_core::Reply, took: 
 /// The model that answers. A local server that does not list the configured name answers with what it has loaded.
 pub(crate) fn shown_model(p: &Profile) -> String {
     if p.access != bribey_providers::Access::Local {
-        return p.model.clone();
+        return p.model_label().to_string();
     }
     let ids = p.list_models().unwrap_or_default();
     let name = ids.iter().find(|id| **id == p.model).or_else(|| ids.first()).unwrap_or(&p.model);
@@ -81,9 +81,13 @@ pub(crate) fn shown_model(p: &Profile) -> String {
 
 fn cmd_models() {
     for p in default_profiles() {
+        let mut model = p.model_label().to_string();
+        if model != p.model {
+            model = "CLI default (not pinned; served model unknown until the reply)".into();
+        }
         match p.ready() {
-            Ok(why) => println!("{:12} {:14?} {:22} ready      {why}", p.name, p.access, p.model),
-            Err(why) => println!("{:12} {:14?} {:22} not ready  {why}", p.name, p.access, p.model),
+            Ok(why) => println!("{:12} {:14?} {model:22} ready      {why}", p.name, p.access),
+            Err(why) => println!("{:12} {:14?} {model:22} not ready  {why}", p.name, p.access),
         }
     }
 }
@@ -266,9 +270,7 @@ fn cmd_ask(provider: &str, text: &str) -> Result<(), String> {
         reply.completion_tokens = reply.completion_tokens.zip(r.completion_tokens).map(|(a, b)| a + b);
     }
     eprintln!("{}", usage_line(&profile, &shown_model(&profile), &reply, took));
-    if let Some(s) = &model.served_by {
-        eprintln!("served by {s}");
-    }
+    eprintln!("{}", profile.served_line(model.served_by.as_deref()));
     Ok(())
 }
 
@@ -387,6 +389,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                         totals.add(&reply);
                         totals.cost.add_reply(&label, &reply);
                         println!("{}", usage_line(&profile, &shown, &reply, took));
+                        println!("{}", profile.served_line(model.served_by.as_deref()));
                         println!("{}", totals.line());
                         history.push(Message { role: Role::User, content: text.to_string() });
                         history.push(Message { role: Role::Assistant, content: reply.text });
@@ -432,6 +435,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("run") {
         return cmd_run(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("hooks") {
+        return cmd_hooks(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("doctor") {
         return diagnostics::doctor().map(|_| 0);
     }
@@ -453,7 +459,13 @@ fn run(args: &[String]) -> Result<i32, String> {
     match rest.first().map(String::as_str) {
         Some("models") if rest.len() == 2 && rest[1] == "--auto" => {
             let c = bribey_providers::auto_lead()?;
-            println!("CEO: {} · {}\nwhy: {}", c.profile.name, c.profile.model, c.reason);
+            // The choice carries the model it will send; only the configured route says whether the user pinned it.
+            let unpinned = c.profile.access == bribey_providers::Access::Subscription && find(&c.profile.name)?.chosen_model().is_none();
+            let model = match unpinned {
+                true => format!("requests model {} (not pinned; served model unknown until the reply)", c.profile.model),
+                false => c.profile.model.clone(),
+            };
+            println!("CEO: {} · {model}\nwhy: {}", c.profile.name, c.reason);
             if let Some(w) = c.warning {
                 println!("warning: {w}");
             }
@@ -480,7 +492,7 @@ const USAGE: &str = "usage:
   bribey ask   [--provider NAME] TEXT
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
                --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
-               [--allow-new-files] [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
                [--trace]  one line per model step (no values but a failed check's output) in runs/RUN_ID/trace.jsonl
                [--answer]  the goal is a question: finish with no change is done
@@ -493,6 +505,7 @@ const USAGE: &str = "usage:
   bribey login NAME
   bribey setup
   bribey key set NAME | key list | key remove NAME
+  bribey hooks trust [DIR]     review a project's hooks and trust them (terminal only; saved in SETTINGS/hook_trust.toml)
   bribey doctor
   bribey stats [--ledger FILE]
   bribey --version
@@ -520,6 +533,39 @@ fn cmd_undo(args: &[String]) -> Result<(), String> {
         false => println!("restored: {}", files.join(", ")),
     }
     Ok(())
+}
+
+/// The only way trust is granted: the user reads each hook and types yes on a terminal. Exit 2 when still pending.
+fn cmd_hooks(args: &[String]) -> Result<i32, String> {
+    let dir = match args {
+        [sub] if sub == "trust" => ".",
+        [sub, dir] if sub == "trust" => dir,
+        _ => return Err("usage: bribey hooks trust [DIR]".into()),
+    };
+    let home = bribey_harness::permission::home().ok_or("no settings folder; set BRIBEY_HOME")?;
+    let Some(pending) = bribey_harness::hooks::pending(std::path::Path::new(dir), &home)? else {
+        println!("no hooks to trust: this project has none, or they are already trusted");
+        return Ok(0);
+    };
+    println!("project hooks in {dir:?} (they run commands on a copy of the project, in the sandbox):");
+    for line in &pending.shown {
+        println!("  {line}");
+    }
+    if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprintln!("not trusted: run `bribey hooks trust` in a terminal");
+        return Ok(2);
+    }
+    print!("trust these hooks? type yes: ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer).map_err(|e| e.to_string())?;
+    if answer.trim() != "yes" {
+        println!("not trusted");
+        return Ok(2);
+    }
+    bribey_harness::hooks::trust(&home, &pending)?;
+    println!("trusted");
+    Ok(0)
 }
 
 /// Split a check string on spaces. No shell: quotes and pipes are not interpreted.
@@ -564,6 +610,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--answer" => r.answer = true,
             "--interactive" => r.interactive = true,
             "--allow-new-files" => r.allow_new_files = true,
+            "--allow-read" => bribey_harness::workspace::allow_read(std::path::Path::new(it2.next().ok_or("--allow-read needs a folder")?))?,
             "--keep-recent" => r.keep_recent = it2.next().and_then(|v| v.parse().ok()),
             "--token-budget" => r.token_budget = it2.next().and_then(|v| v.parse().ok()),
             "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),
@@ -607,6 +654,26 @@ mod switch_tests {
     #[test]
     fn empty_name_is_a_usage_error() {
         assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /use NAME");
+    }
+
+    #[test]
+    fn every_hint_names_a_real_subcommand() {
+        fn sources(dir: &std::path::Path, out: &mut String) {
+            for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() && !path.ends_with("target") {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push_str(&std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        let mut text = String::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut text);
+        assert!(!text.contains(concat!("`", "ceo ")), "the command is `bribey`, not `ceo`");
+        for hint in text.split(concat!("`", "bribey ")).skip(1) {
+            let word: String = hint.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-').collect();
+            assert!(word.is_empty() || USAGE.contains(&format!("  bribey {word}")), "no subcommand `{word}`");
+        }
     }
 
     #[test]

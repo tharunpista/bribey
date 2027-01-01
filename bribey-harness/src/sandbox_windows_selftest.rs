@@ -38,7 +38,8 @@ struct Ran {
 fn run_confined(argv: &[&str], scratch: &Path) -> io::Result<Ran> {
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]).env_clear();
-    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT"] {
+    // PSModulePath: Windows PowerShell finds its built-in cmdlets through it; without it Write-Output is unknown.
+    for key in ["PATH", "SystemRoot", "SystemDrive", "PATHEXT", "PSModulePath"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
         }
@@ -148,7 +149,8 @@ mod tests {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").map(|_| s));
         let lan = probe.unwrap().local_addr().unwrap().ip();
         assert!(!lan.is_loopback() && !lan.is_unspecified(), "no LAN address: {lan}");
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        // Listen only on the LAN address itself, not on every interface, so no firewall prompt for all networks.
+        let listener = TcpListener::bind((lan, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         TcpStream::connect((lan, port)).expect("control: the host can reach its own LAN address");

@@ -252,6 +252,36 @@ fn run_applies_a_fix_and_undo_restores_the_original() {
 }
 
 #[test]
+fn run_reads_from_every_allow_read_folder() {
+    let project = fresh_dir("allow-read-project");
+    fs::write(project.join("calc.txt"), BUGGY).expect("write");
+    let (one, two) = (fresh_dir("allow-read-one"), fresh_dir("allow-read-two"));
+    fs::write(one.join("n.txt"), "FIRSTBODY").expect("write");
+    fs::write(two.join("n.txt"), "SECONDBODY").expect("write");
+    let home = fresh_dir("allow-read-home");
+    let mock = mock_model(vec![
+        ("read", json!({"path": one.join("n.txt")})),
+        ("read", json!({"path": two.join("n.txt")})),
+        ("finish", json!({"status": "cannot", "message": "m"})),
+    ]);
+    let providers = configure(&home, &mock.url);
+    let check = format!("{} calc.txt {FIXED_NEEDLE}", check_helper().display());
+    let out = bribey(
+        &project,
+        &home,
+        &providers,
+        &[
+            "run", "--workspace", project.to_str().unwrap(), "--goal", "g", "--check", &check, "--allow", "calc.txt",
+            "--allow-read", one.to_str().unwrap(), "--allow-read", two.to_str().unwrap(),
+            "--provider", "local", "--allow-unsandboxed-checks",
+        ],
+    );
+    let calls = mock.chat_requests.lock().expect("log").clone();
+    let last = calls.last().unwrap_or_else(|| panic!("no model call:\n{}", text(&out)));
+    assert!(last.contains("FIRSTBODY") && last.contains("SECONDBODY"), "{last}");
+}
+
+#[test]
 fn no_output_contains_a_secret_value() {
     let project = fresh_dir("secret-project");
     let home = fresh_dir("secret-home");

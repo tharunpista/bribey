@@ -80,6 +80,11 @@ struct Ranked {
     choice: Choice,
 }
 
+/// The model the user set on a subscription route. An API route's `model` is a default, not a pin.
+fn pin(p: &Profile) -> Option<&str> {
+    p.chosen_model().filter(|_| p.access == Access::Subscription)
+}
+
 /// Every (verified ready route, ranked model) pair, and a note for each route that could have counted but did not.
 fn options(candidates: &[Candidate], cache: &Cache, now: u64) -> (Vec<Ranked>, Vec<String>) {
     let table = table();
@@ -104,6 +109,9 @@ fn options(candidates: &[Candidate], cache: &Cache, now: u64) -> (Vec<Ranked>, V
             let extra: Vec<String> = works.filter(|id| !models.contains(id)).collect();
             models.extend(extra);
         }
+        if let Some(m) = pin(p) {
+            models = vec![m.to_string()];
+        }
         let before = out.len();
         for id in &models {
             let probed = known.and_then(|k| k.get(id));
@@ -117,12 +125,16 @@ fn options(candidates: &[Candidate], cache: &Cache, now: u64) -> (Vec<Ranked>, V
                 table.model.iter().position(|e| e.name == *id).map(|i| (i, table.model[i].tier, &table.model[i].checked))
             };
             let Some((position, tier, checked)) = ranked else { continue };
-            let detail = match p.access {
-                Access::Subscription if p.wire == Wire::ClaudeCli => " (a CLI alias, not checked against your plan)",
-                Access::Api if probed.is_some_and(|r| r.fresh(now)) => " (answered its last check)",
-                Access::Api => " (key present, model not probed)",
-                _ => "",
+            let mut detail = match p.access {
+                Access::Subscription if pin(p).is_some() => " (pinned in providers.toml)".to_string(),
+                Access::Subscription => format!(" ({}, not pinned; requests model {id}; served model unknown until the reply)", p.name),
+                Access::Api if probed.is_some_and(|r| r.fresh(now)) => " (answered its last check)".to_string(),
+                Access::Api => " (key present, model not probed)".to_string(),
+                Access::Local => String::new(),
             };
+            if p.wire == Wire::ClaudeCli {
+                detail.push_str(" (a CLI alias, not checked against your plan)");
+            }
             let reason = format!("rule {n} ({label}): {} with {id}, tier {} (ranked {checked}){detail}", p.name, format!("{tier:?}").to_lowercase());
             let warning = (p.access == Access::Local).then(|| SLOW.to_string());
             let choice = Choice { profile: Profile { model: id.clone(), ..p.clone() }, tier, reason, warning };
@@ -150,10 +162,23 @@ pub fn unranked(candidates: &[Candidate]) -> Vec<String> {
 /// The CEO's route: the first rule with a strong or top model (a local model for rule 5), then the best tier in it.
 pub fn pick_lead(candidates: &[Candidate], cache: &Cache, now: u64) -> Result<Choice, String> {
     let (all, notes) = options(candidates, cache, now);
+    // A pin that cannot lead is said out loud: another route answering for it would look like the pin was ignored.
+    let skipped: Vec<String> = candidates
+        .iter()
+        .filter(|c| !c.profile.unverified && c.models.is_ok() && rule(&c.profile).is_some())
+        .filter(|c| !all.iter().any(|o| o.choice.profile.name == c.profile.name && o.choice.tier >= Tier::Strong))
+        .filter_map(|c| pin(&c.profile).map(|m| format!("{} is pinned to {m}, which tiers.toml does not rank strong or top: this route cannot be the CEO", c.profile.name)))
+        .collect();
+    let mut notes = notes;
+    notes.extend(skipped.iter().cloned());
     all.into_iter()
         .filter(|o| o.choice.tier >= Tier::Strong || o.choice.tier == Tier::Local)
         .min_by_key(|o| (o.rule, std::cmp::Reverse(o.choice.tier), o.position))
-        .map(|o| o.choice)
+        .map(|mut o| {
+            let warnings: Vec<String> = o.choice.warning.take().into_iter().chain(skipped).collect();
+            o.choice.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+            o.choice
+        })
         .ok_or_else(|| {
             let why = if notes.is_empty() { String::new() } else { format!("\n  {}", notes.join("\n  ")) };
             format!(
@@ -351,6 +376,28 @@ mod tests {
         let pick = |price: fn(&str) -> Option<f64>| pick_specialist(Tier::Strong, &both, &Cache::new(), NOW, price).pick.unwrap().profile.name;
         assert_eq!(pick(|m| Some(if m == "deepseek-chat" { 0.3 } else { 2.0 })), "deepseek");
         assert_eq!(pick(|m| (m == "deepseek-chat").then_some(9.0)), "deepseek");
+    }
+
+    fn pinned(mut c: Candidate, model: &str) -> Candidate {
+        c.profile.model = model.into();
+        c
+    }
+
+    #[test]
+    fn a_pinned_model_wins_over_the_listed_ones() {
+        let c = lead(&[pinned(claude(), "sonnet")]);
+        is(&c, "claude-sub", "sonnet", "rule 1");
+        assert!(c.reason.contains("pinned in providers.toml"), "{}", c.reason);
+        let c = lead(&[pinned(codex(), "gpt-9-new"), deepseek()]);
+        is(&c, "deepseek", "deepseek-chat", "rule 4");
+        let warning = c.warning.unwrap_or_default();
+        assert!(warning.contains("codex-sub is pinned to gpt-9-new"), "{warning}");
+    }
+
+    #[test]
+    fn an_unpinned_cli_default_is_never_reported_as_a_chosen_model() {
+        let c = lead(&[claude()]);
+        assert!(c.reason.contains("claude-sub, not pinned; requests model opus; served model unknown until the reply"), "{}", c.reason);
     }
 
     #[test]

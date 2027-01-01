@@ -27,15 +27,17 @@ use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, OpenProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use super::os::Tree;
 
 /// The profile every sandboxed command runs as. Its name is also the key the SID is derived from.
 const PROFILE: &str = "bribey.sandbox";
+/// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the profile was created earlier on this account.
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 /// Right to wait on a process; it is the only right a liveness check asks for.
 const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST: children inherit only the handles listed, not every inheritable one.
@@ -47,18 +49,24 @@ const MODIFY: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUT
 pub struct Sid(*mut std::ffi::c_void);
 
 impl Sid {
-    /// Derives the SID of the profile; creates the profile first when it does not exist yet.
+    /// Creates the profile, or derives its SID when it already exists. Deriving does not need the profile to exist,
+    /// so deriving first would leave a fresh machine without a profile, and CreateProcessW then fails with ERROR_FILE_NOT_FOUND.
     pub fn profile() -> io::Result<Sid> {
+        // Parallel callers in one process race on the create; one at a time, the second sees ALREADY_EXISTS.
+        static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = wide(PROFILE);
         let mut sid = null_mut();
         // SAFETY: the name is a NUL-terminated wide string that outlives the call; no capabilities.
-        let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-        if derived != 0 {
-            // SAFETY: as above; the display name and description are the profile name again.
-            let hr = unsafe { CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid) };
-            if hr != 0 {
-                return Err(io::Error::other(format!("cannot create the AppContainer profile (HRESULT {hr:#x})")));
+        let created = unsafe { CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid) };
+        if created == HRESULT_ALREADY_EXISTS {
+            // SAFETY: as above; the derived SID is freed by Sid::drop.
+            let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+            if derived != 0 {
+                return Err(io::Error::other(format!("cannot derive the AppContainer SID (HRESULT {derived:#x})")));
             }
+        } else if created != 0 {
+            return Err(io::Error::other(format!("cannot create the AppContainer profile (HRESULT {created:#x})")));
         }
         Ok(Sid(sid))
     }
@@ -479,6 +487,111 @@ fn long_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Diagnostic for a failed launch: the same CreateProcessW call with one input changed per probe. A probe that starts
+/// a process ends it at once. The result shows which input the failure depends on.
+fn explain_failure(request: &Request, sid: *mut std::ffi::c_void, inherited: &[HANDLE; 3], application: &[u16], working: &[u16]) -> String {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default());
+    let system32 = wide(system.join("System32").as_os_str());
+    let system_cmd = wide(system.join("System32").join("cmd.exe").as_os_str());
+    let command = request.command_line.as_slice();
+    let env = Some(request.environment.as_slice());
+    let working_text = String::from_utf16_lossy(&working[..working.len() - 1]);
+    let results = [
+        ("plain", probe(application, command, env, Some(working), None, None)),
+        ("ac", probe(application, command, env, Some(working), Some(sid), Some(inherited))),
+        ("ac-no-handle-list", probe(application, command, env, Some(working), Some(sid), None)),
+        ("ac-cwd-system32", probe(application, command, env, Some(&system32[..]), Some(sid), Some(inherited))),
+        ("ac-no-cwd", probe(application, command, env, None, Some(sid), Some(inherited))),
+        ("ac-inherited-env", probe(application, command, None, Some(working), Some(sid), Some(inherited))),
+        ("ac-system-cmd", probe(&system_cmd, command, env, Some(&system32[..]), Some(sid), Some(inherited))),
+    ];
+    let summary: Vec<String> = results.iter().map(|(name, result)| format!("{name}={result}")).collect();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format!("probes [cwd={working_text} user={user}]: {}", summary.join(", "))
+}
+
+fn last_code() -> String {
+    io::Error::last_os_error().raw_os_error().map_or_else(|| "?".to_string(), |c| c.to_string())
+}
+
+/// One CreateProcessW with the given inputs, suspended. A process that starts is terminated at once.
+/// Returns "ok" or the Win32 error code.
+fn probe(
+    app: &[u16],
+    command: &[u16],
+    env: Option<&[u16]>,
+    cwd: Option<&[u16]>,
+    sid: Option<*mut std::ffi::c_void>,
+    handles: Option<&[HANDLE; 3]>,
+) -> String {
+    let mut capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.unwrap_or(null_mut()),
+        Capabilities: null_mut::<SID_AND_ATTRIBUTES>(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    let count = u32::from(sid.is_some()) + u32::from(handles.is_some());
+    let mut buffer: Vec<usize> = Vec::new();
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    let mut command = command.to_vec();
+    if count == 0 {
+        startup.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
+    } else {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        let mut size = 0usize;
+        // SAFETY: size query with a null list.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
+        // SAFETY: `buffer` holds `size` bytes, aligned for pointers.
+        if unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) } == 0 {
+            return format!("init-list:{}", last_code());
+        }
+        if sid.is_some() {
+            // SAFETY: the capabilities struct lives until CreateProcessW returns.
+            unsafe {
+                UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize, (&mut capabilities as *mut SECURITY_CAPABILITIES).cast(), size_of::<SECURITY_CAPABILITIES>(), null_mut(), null())
+            };
+        }
+        if let Some(inherited) = handles {
+            // SAFETY: the handle array lives until CreateProcessW returns.
+            unsafe {
+                UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr().cast(), size_of_val(inherited), null_mut(), null())
+            };
+        }
+        startup.lpAttributeList = list;
+    }
+    if let Some(inherited) = handles {
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = inherited[0];
+        startup.StartupInfo.hStdOutput = inherited[1];
+        startup.StartupInfo.hStdError = inherited[2];
+    }
+    let env_ptr: *const std::ffi::c_void = env.map_or(null(), |e| e.as_ptr().cast());
+    let cwd_ptr: *const u16 = cwd.map_or(null(), |c| c.as_ptr());
+    // SAFETY: every pointer is a NUL-terminated block or a struct that lives through the call.
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let created = unsafe {
+        CreateProcessW(app.as_ptr(), command.as_mut_ptr(), null(), null(), 1, flags, env_ptr, cwd_ptr, (&startup as *const STARTUPINFOEXW).cast(), &mut info)
+    };
+    if count > 0 {
+        // SAFETY: the list was initialised above and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(buffer.as_mut_ptr().cast()) };
+    }
+    if created == 0 {
+        return format!("error:{}", last_code());
+    }
+    // SAFETY: CreateProcessW returned fresh handles; they are terminated and closed here.
+    unsafe {
+        TerminateProcess(info.hProcess, 1);
+        drop(OwnedHandle::from_raw_handle(info.hProcess));
+        drop(OwnedHandle::from_raw_handle(info.hThread));
+    }
+    "ok".to_string()
+}
+
 fn attach_and_create(
     request: &Request,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -542,7 +655,9 @@ fn attach_and_create(
         )
     };
     if created == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let probes = explain_failure(request, capabilities.AppContainerSid, inherited, &application, &working);
+        return Err(io::Error::new(error.kind(), format!("{error}; {probes}")));
     }
     // SAFETY: CreateProcessW returned fresh handles that nothing else owns.
     let (process, thread) = unsafe { (OwnedHandle::from_raw_handle(info.hProcess), OwnedHandle::from_raw_handle(info.hThread)) };

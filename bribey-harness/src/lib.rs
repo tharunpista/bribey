@@ -6,6 +6,7 @@
 //! cost       what model calls cost, from reported token counts
 //! verify     the contract and the outcome decision, check runner with time limits
 //! tools      the one tool registry for chat and coding runs (each checks its own scope and budget)
+//! lint       diagnostics for the file a tool just wrote
 //! ledger     append-only JSON Lines events with per-stage timings
 //! skills     TOML skill files loaded from disk on each run
 //! search     the web_search tool, for the endpoint set in the providers file
@@ -26,7 +27,9 @@ pub mod changes;
 pub mod company;
 pub mod cost;
 pub mod diff;
+pub mod hooks;
 pub mod ledger;
+pub mod lint;
 pub mod nav;
 pub mod permission;
 pub mod plugins;

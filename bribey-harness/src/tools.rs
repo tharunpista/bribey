@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::permission::{Action, Mode, Policy, Rules};
 use crate::plugins::{PluginTool, Plugins};
-use crate::verify::{checks_pass, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
-use crate::workspace::safe_rel;
+use crate::verify::{checks_pass, failed_tests, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
+use crate::workspace::{external, safe_rel, Snapshot};
 
 pub struct Env {
     pub root: PathBuf,
@@ -29,9 +29,32 @@ pub struct Env {
     pub max_search_hits: usize,
     /// Stops a running check.
     pub cancel: std::sync::Arc<AtomicBool>,
+    /// The model can be sent images.
+    pub vision: bool,
+    /// The linters run on a file after a tool writes it.
+    pub lint: crate::lint::Config,
+    /// Set for a run whose goal reports a bug: the first check's `failed` and the files as it saw them.
+    pub first_check: Option<std::cell::OnceCell<(bool, Snapshot)>>,
 }
 
 pub type Shared = Rc<RefCell<Env>>;
+
+impl Env {
+    /// The files the first check of a bug run is about to see; None when not tracked or already recorded.
+    pub(crate) fn before_first_check(&self) -> Option<Snapshot> {
+        self.first_check.as_ref().filter(|c| c.get().is_none())?;
+        crate::workspace::snapshot(&self.root).ok()
+    }
+
+    /// Records whether that check failed. A refused or cancelled check is not a run.
+    pub(crate) fn first_checked(&self, seen: Option<Snapshot>, results: &[CheckResult]) {
+        let failed = results.iter().any(|r| r.timed_out || r.code.is_some_and(|c| c != 0));
+        let ran = failed || (!results.is_empty() && results.iter().all(|r| r.code == Some(0)));
+        if let (Some(cell), Some(seen), true) = (&self.first_check, seen, ran) {
+            let _ = cell.set((failed, seen));
+        }
+    }
+}
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing string argument '{key}'"))
@@ -58,14 +81,14 @@ fn checked(root: &Path, rel: &str) -> Result<PathBuf, String> {
     for part in Path::new(rel).components() {
         path.push(part);
         match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => return Err(format!("{rel} goes through a symlink")),
+            Ok(m) if m.file_type().is_symlink() => return Err(format!("PATH_SKIPPED: {rel:?} goes through a symlink, which is never followed (not allowed). Next: open the target by its own path")),
             Ok(_) => existing.clone_from(&path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(fail(e)),
         }
     }
     if !fs::canonicalize(&existing).map_err(fail)?.starts_with(&root) {
-        return Err(format!("{rel} escapes the workspace"));
+        return Err(format!("PATH_OUTSIDE_PROJECT: {rel:?} escapes the workspace. Next: copy the files into the project, or ask the user to run with --allow-read DIR"));
     }
     Ok(path)
 }
@@ -125,7 +148,7 @@ pub fn registry() -> Vec<ToolSpec> {
         schema: json!({"type": "object", "properties": properties, "required": required}),
     };
     vec![
-        spec("read", "Show a file with line numbers, from line offset, at most limit lines.", json!({"path": text, "offset": int, "limit": int}), &["path"]),
+        spec("read", "Show a file with line numbers, from line offset, at most limit lines. A .png, .jpg or .webp gives the image (or IMAGE_NOT_SUPPORTED with its size and colours).", json!({"path": text, "offset": int, "limit": int}), &["path"]),
         spec("list", "Tree of a folder, to the given depth (1 to 6).", json!({"path": text, "depth": int}), &[]),
         spec("glob", "Find files by name pattern: *, ?, **.", json!({"pattern": text}), &["pattern"]),
         spec("grep", "Search file contents with a regex. context: lines around each match (0 to 5).", json!({"pattern": text, "path": text, "ignore_case": flag, "context": int}), &["pattern"]),
@@ -141,7 +164,7 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("git_status", "Changed and untracked files.", json!({}), &[]),
         spec("git_diff", "Unstaged changes to tracked files: a per-file summary, or the diff of the file at path.", json!({"path": text}), &[]),
         spec("run_check", "Run the project's checks on a copy of it: pass or fail with the output tail.", json!({}), &[]),
-        spec("finish", "The work is ready to be verified. Call after your last edit.", json!({}), &[]),
+        spec("finish", bribey_core::kernel::FINISH_DESCRIPTION, bribey_core::kernel::finish_schema()["properties"].clone(), &[]),
         spec("ask_user", "Ask the user one question instead of guessing; the answer comes from the user. question: at most 300 characters. choices: optional, at most 4 of at most 80 characters.", json!({"question": text, "choices": {"type": "array", "items": {"type": "string"}}}), &["question"]),
         spec("todo", "Your task list for multi-step work. Each call replaces the whole list. items: [{text, status: pending|doing|done}].", json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": text, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text", "status"]}}}), &["items"]),
         spec("enter_plan_mode", "Plan first: only read tools until the user lets you leave. plan: short, at most 4000 bytes.", json!({"plan": text}), &["plan"]),
@@ -311,13 +334,23 @@ impl Tool for ReadTool {
 
 /// One page of a file in at most `max_bytes`, ending with where the next page starts.
 fn read_page(env: &Env, args: &Value, max_bytes: usize) -> Result<String, String> {
-        let rel = safe_rel(arg(args, "path")?)?;
-        if env.contract.is_protected(&rel) {
-            return Err(format!("{rel} is protected"));
-        }
-        let (path, meta) = checked_file(&env.root, &rel)?;
+        let (base, rel) = match external(arg(args, "path")?) {
+            Some(found) => found?,
+            None => {
+                let rel = safe_rel(arg(args, "path")?)?;
+                if env.contract.is_protected(&rel) {
+                    return Err(format!("{rel} is protected"));
+                }
+                (env.root.clone(), rel)
+            }
+        };
+        let (path, meta) = checked_file(&base, &rel)?;
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("{rel} is too large to read ({} bytes)", meta.len()));
+        }
+        if bribey_providers::image::is_image_path(&rel) {
+            let bytes = fs::read(path).map_err(|e| format!("{rel}: {e}"))?;
+            return bribey_providers::image::read(&rel, &bytes, env.vision);
         }
         let text = fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
         Ok(page(&text, args, max_bytes))
@@ -384,9 +417,29 @@ impl Tool for GlobTool {
 
 /// `may` says which files can be shown: rules in the chat, the contract in a coding run.
 fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
-    let matcher = glob_regex(arg(args, "pattern")?)?;
-    let (files, cut) = walk_files(root, "", cancel)?;
-    let mut hits: Vec<String> = files.into_iter().filter(|f| matcher.is_match(f) && may(f)).take(MAX_DIR_ENTRIES + 1).collect();
+    let mut pattern = arg(args, "pattern")?.to_string();
+    let (mut base, mut start, mut prefix) = (root.to_path_buf(), String::new(), String::new());
+    if Path::new(&pattern).is_absolute() {
+        // The folder named before the first wildcard is what gets opened; matching is on the full path.
+        let wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
+        let cut = pattern[..wild].rfind(['/', std::path::MAIN_SEPARATOR]).unwrap_or(0);
+        let folder = &pattern[..cut.max(1)];
+        let (open, below) = external(folder).unwrap_or_else(|| safe_rel(folder).map(|r| (base.clone(), r)))?;
+        prefix = shown_prefix(&open);
+        let full = if below.is_empty() { prefix.clone() } else { format!("{prefix}{below}/") };
+        pattern = format!("{full}{}", &pattern[cut + 1..]);
+        (base, start) = (open, below);
+    }
+    let matcher = glob_regex(&pattern)?;
+    let (files, cut) = walk_files(&base, &start, cancel)?;
+    let outside = !prefix.is_empty();
+    let mut hits: Vec<String> = files
+        .into_iter()
+        .filter(|f| outside || may(f))
+        .map(|f| format!("{prefix}{f}"))
+        .filter(|f| matcher.is_match(f))
+        .take(MAX_DIR_ENTRIES + 1)
+        .collect();
     if hits.len() > MAX_DIR_ENTRIES {
         hits[MAX_DIR_ENTRIES] = "[more files omitted]".into();
     }
@@ -396,23 +449,39 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
 }
 
+/// An allowed folder as the model should write it: forward slashes, one at the end.
+fn shown_prefix(root: &Path) -> String {
+    let text = root.to_string_lossy();
+    format!("{}/", text.trim_start_matches(r"\\?\").replace('\\', "/").trim_end_matches('/'))
+}
+
 fn grep(env: &Env, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
     let pattern = arg(args, "pattern")?;
     let ignore_case = args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false);
     let matcher = RegexBuilder::new(pattern).case_insensitive(ignore_case).build().map_err(|e| e.to_string())?;
     let around = args.get("context").and_then(Value::as_u64).unwrap_or(0).min(MAX_CONTEXT) as usize;
+    let (mut root, mut prefix) = (env.root.clone(), String::new());
     let start = match args.get("path").and_then(Value::as_str) {
         None | Some("" | "." | "./") => String::new(),
-        Some(p) => safe_rel(p)?,
+        Some(p) => match external(p) {
+            Some(found) => {
+                let (open, below) = found?;
+                (prefix, root) = (shown_prefix(&open), open);
+                below
+            }
+            None => safe_rel(p)?,
+        },
     };
-    let root = &env.root;
+    let root = &root;
     // A single file is searched as itself.
     let (files, cut) = match checked_file(root, &start) {
         Ok(_) => (vec![start], false),
         Err(_) => walk_files(root, &start, cancel)?,
     };
     let (mut out, mut hits, mut skipped) = (Vec::new(), 0, 0);
-    'files: for rel in files.iter().filter(|f| may(f)) {
+    // shortcut: the project's protected paths and read rules are relative, so only secret and build names are hidden
+    // in an allowed folder; match rules on full paths if users need that.
+    'files: for rel in files.iter().filter(|f| !prefix.is_empty() || may(f)) {
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
@@ -439,7 +508,7 @@ fn grep(env: &Env, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool
             for (j, line) in lines.iter().enumerate().take(to).skip(from) {
                 let mark = if matcher.is_match(line) { ':' } else { '-' };
                 let line: String = line.chars().take(MAX_HIT_CHARS).collect();
-                out.push(format!("{rel}{mark}{}{mark} {line}", j + 1));
+                out.push(format!("{prefix}{rel}{mark}{}{mark} {line}", j + 1));
             }
             printed = to;
         }
@@ -508,8 +577,9 @@ impl Tool for EditTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let edit = (arg(args, "old")?, arg(args, "new")?);
-        let rel = replace_in_file(&self.0.borrow(), arg(args, "path")?, &[edit])?;
-        Ok(format!("edited {rel}"))
+        let env = self.0.borrow();
+        let rel = replace_in_file(&env, arg(args, "path")?, &[edit])?;
+        Ok(format!("edited {rel}{}", crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -520,8 +590,9 @@ impl Tool for MultiEditTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let edits = edit_list(args)?;
-        let rel = replace_in_file(&self.0.borrow(), arg(args, "path")?, &edits)?;
-        Ok(format!("edited {rel}: {} replacements", edits.len()))
+        let env = self.0.borrow();
+        let rel = replace_in_file(&env, arg(args, "path")?, &edits)?;
+        Ok(format!("edited {rel}: {} replacements{}", edits.len(), crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -547,7 +618,7 @@ impl Tool for WriteTool {
                 return Err(format!("{rel} is hard-linked; refusing to write it"));
             }
             fs::write(target, content).map_err(|e| format!("{rel}: {e}"))?;
-            return Ok(format!("overwrote {rel}"));
+            return Ok(format!("overwrote {rel}{}", crate::lint::after_write(&env, &rel)));
         }
         if !env.contract.allow_new_files {
             return Err(format!("creating {rel} is not allowed for this task (add --allow-new-files)"));
@@ -563,7 +634,7 @@ impl Tool for WriteTool {
             let _ = fs::remove_file(&target);
             return Err(format!("{rel}: {e}"));
         }
-        Ok(format!("created {rel}"))
+        Ok(format!("created {rel}{}", crate::lint::after_write(&env, &rel)))
     }
 }
 
@@ -627,29 +698,38 @@ impl Tool for ListDirTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let env = self.0.borrow();
+        let (mut root, mut inside) = (env.root.clone(), true);
         let rel = match args.get("path") {
             None | Some(Value::Null) => String::new(),
             Some(_) => match arg(args, "path")? {
                 "" | "." | "./" => String::new(),
-                p => safe_rel(p)?,
+                p => match external(p) {
+                    Some(found) => {
+                        let (open, below) = found?;
+                        (root, inside) = (open, false);
+                        below
+                    }
+                    None => safe_rel(p)?,
+                },
             },
         };
-        if env.contract.is_protected(&rel) {
+        let protected = |p: &str| inside && env.contract.is_protected(p);
+        if protected(&rel) {
             return Err(format!("{rel} is protected"));
         }
-        checked(&env.root, &rel)?;
+        checked(&root, &rel)?;
         let shown = if rel.is_empty() { "." } else { &rel };
         let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1).clamp(1, MAX_DEPTH);
         let mut names = Vec::new();
         let mut folders = vec![(rel.clone(), 1)];
         while let Some((folder, level)) = folders.pop() {
-            let found = match entries(&env.root, &folder) {
+            let found = match entries(&root, &folder) {
                 Ok(found) => found,
                 Err(e) if level == 1 => return Err(format!("{shown}: {e}")),
                 Err(_) => continue,
             };
             for (path, is_dir) in found {
-                if env.contract.is_protected(&path) || names.len() >= MAX_FILES {
+                if protected(&path) || names.len() >= MAX_FILES {
                     continue;
                 }
                 let name = path[rel.len()..].trim_start_matches('/');
@@ -738,10 +818,12 @@ impl Tool for RunCheckTool {
         if env.contract.checks.is_empty() {
             return Err("no checks configured for this task".into());
         }
+        let seen = env.before_first_check();
         let results = run_checks(&env.contract, &env.root, env.check_timeout, &env.cancel);
         if env.cancel.load(Ordering::SeqCst) {
             return Err("check cancelled".into());
         }
+        env.first_checked(seen, &results);
         let mut out = String::new();
         // The command is never shown; the output is redacted so protected test content cannot leak through it.
         for (i, r) in results.iter().enumerate() {
@@ -752,8 +834,16 @@ impl Tool for RunCheckTool {
             } else {
                 format!("FAIL (exit {:?})", r.code)
             };
+            let output = redact(&env.root, &env.contract, &r.output);
+            let mut tests = if r.code == Some(0) { String::new() } else { failed_tests(&output) };
+            if !tests.is_empty() {
+                tests.push('\n');
+            }
             let tail = redact(&env.root, &env.contract, &clip_tail(&r.output, 1500));
-            out.push_str(&format!("check {}: {verdict}\n{tail}\n", i + 1));
+            out.push_str(&format!("check {}: {verdict}\n{tests}{tail}\n", i + 1));
+        }
+        if let Some(path) = crate::verify::denied_path(&env.root, &env.contract, &results) {
+            out.push_str(&format!("{}\n", crate::verify::environment_denied(&path)));
         }
         Ok(out)
     }
@@ -1176,7 +1266,7 @@ impl ChatTools {
         }
         let policy = Policy { mode, rules: Rules::load(home, &root)?, log: home.map(|h| h.join("audit.log")) };
         let contract = Contract { allow_new_files: true, ..Default::default() };
-        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default() };
+        let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: crate::lint::load(home), first_check: None, vision: false };
         let outputs = home.map(|h| h.join("outputs"));
         let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
@@ -1260,6 +1350,11 @@ impl ChatTools {
     /// Most shell output returned whole; more is paged.
     pub fn limit_shell(&mut self, bytes: usize) {
         self.max_shell = bytes.clamp(200, SHELL_BYTES);
+    }
+
+    /// Whether the model behind this chat takes images; subagents share it.
+    pub fn set_vision(&mut self, vision: bool) {
+        self.env.borrow_mut().vision = vision;
     }
 
     /// The commands `run_check` runs: the ones `/task` would use.
@@ -1406,6 +1501,13 @@ impl ChatTools {
             verdict.push_str(&format!("\ntests changed in this session: {changed} files (the check used the original tests)"));
         }
         let output = redact(&root, &contract, &output);
+        if !checks_pass(&contract, &results) {
+            let tests = failed_tests(&output);
+            if !tests.is_empty() {
+                verdict.push('\n');
+                verdict.push_str(&tests);
+            }
+        }
         let lines: Vec<&str> = output.lines().collect();
         let tail = lines[lines.len().saturating_sub(CHECK_LINES)..].join("\n");
         let room = self.max_result.saturating_sub(verdict.len() + 40);
@@ -1431,6 +1533,9 @@ impl ChatTools {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
+        if crate::browser::NAMES.contains(&name) {
+            crate::browser::log(&self.env.borrow().root, name, args, &out);
+        }
         if !self.logged {
             let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
@@ -1505,15 +1610,16 @@ impl ChatTools {
         Ok((file, open))
     }
 
-    /// `path` as (folder, file name) when it is a saved shell output: a file directly in the outputs folder.
+    /// `path` as (folder, file name) when it is a saved shell output or screenshot: a file directly in the outputs folder.
     fn saved_output(&self, path: &str) -> Option<(Env, String)> {
         let dir = fs::canonicalize(self.outputs.as_ref()?).ok()?;
         let path = Path::new(path);
         let name = path.file_name()?.to_str()?;
-        if path.parent() != Some(dir.as_path()) || !name.starts_with("shell-") {
+        let ours = name.starts_with("shell-") || (name.starts_with("screenshot-") && name.ends_with(".png"));
+        if path.parent() != Some(dir.as_path()) || !ours {
             return None;
         }
-        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default() };
+        let env = Env { root: dir, contract: Contract::default(), read_only: true, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default(), lint: Ok(Default::default()), first_check: None, vision: self.env.borrow().vision };
         Some((env, name.to_string()))
     }
 
@@ -1623,7 +1729,7 @@ impl ChatTools {
                 let path = arg(args, "path")?;
                 if let Some(saved) = self.saved_output(path) {
                     self.logged = true;
-                    self.policy.record("read", path, "allow", "saved shell output")?;
+                    self.policy.record("read", path, "allow", "saved output")?;
                     return read_page(&saved.0, &json!({"path": saved.1, "offset": args.get("offset"), "limit": args.get("limit")}), self.max_result);
                 }
                 self.permit(Action::Read, path, false, &format!("read {path}?"), approve, cancel)?;
@@ -1753,7 +1859,10 @@ impl ChatTools {
                 self.logged = true;
                 crate::search::run(&self.policy, args, &mut |q| approve(&visible_text(q)), cancel)
             }
-            other if crate::browser::NAMES.contains(&other) => crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), other, args, approve, cancel),
+            other if crate::browser::NAMES.contains(&other) => {
+                let vision = self.env.borrow().vision;
+                crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), vision, other, args, approve, cancel)
+            }
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -1767,7 +1876,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
         let contract = Contract { allowed: vec!["a.txt".into()], ..Default::default() };
-        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default() };
+        let env = Env { root: root.clone(), contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: Ok(Default::default()), first_check: None, vision: false };
         replace_in_file(&env, "a.txt", &[("one\ntwo", "1\n2\n2b")]).unwrap();
         let after = std::fs::read_to_string(root.join("a.txt")).unwrap();
         assert_eq!(after, "1\r\n2\r\n2b\r\nthree\r\n");
@@ -1785,6 +1894,7 @@ mod tests {
 
     fn env_with(root: PathBuf, read_only: bool) -> Shared {
         Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
             root,
             contract: Contract {
@@ -1797,6 +1907,8 @@ mod tests {
             read_only,
             check_timeout: Duration::from_secs(5),
             max_search_hits: 2,
+            lint: Ok(Default::default()),
+            first_check: None,
         }))
     }
 
@@ -1975,6 +2087,11 @@ mod tests {
         let log = fs::read_to_string(home.join("audit.log")).unwrap();
         assert!(!log.contains("y = 7") && !log.contains("NEWBODY"), "{log}");
         assert_eq!(log.lines().count(), 7, "one line per call: {log}");
+        // Hook trust is the user's alone, even when the project holds the settings folder.
+        for path in ["hook_trust.toml", "cfg/Hook_Trust.toml"] {
+            assert!(call(&mut t, "write", json!({"path": path, "content": "x"}), true).0.is_err(), "{path}");
+            assert!(call(&mut t, "edit", json!({"path": path, "old": "a", "new": "b"}), true).0.unwrap_err().contains("PATH_SECRET"));
+        }
         let _ = fs::remove_dir_all(d);
         let _ = fs::remove_dir_all(home);
     }
@@ -2176,6 +2293,7 @@ mod tests {
         let d = scratch("hidden");
         fs::write(d.join("tests/t.py"), "self.assertEqual(mean([2, 4]), 3)\n").unwrap();
         let env = Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
             root: d.clone(),
             contract: Contract {
@@ -2188,6 +2306,8 @@ mod tests {
             read_only: false,
             check_timeout: Duration::from_secs(5),
             max_search_hits: 2,
+            lint: Ok(Default::default()),
+            first_check: None,
         }));
         let out = RunCheckTool(env).run(&json!({})).unwrap();
         assert!(out.starts_with("check 1: FAIL"), "{out}");

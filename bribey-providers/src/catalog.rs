@@ -54,6 +54,8 @@ struct Entry {
     reasoning_effort: Option<String>,
     #[serde(default)]
     max_output_tokens: Option<u32>,
+    #[serde(default)]
+    vision: bool,
 }
 
 /// The built-in catalog only. Used when the user file cannot be read.
@@ -141,6 +143,7 @@ fn to_profile(e: Entry) -> Result<Profile, String> {
         unverified: e.unverified,
         reasoning_effort: e.reasoning_effort,
         max_output_tokens: e.max_output_tokens,
+        vision: e.vision,
     })
 }
 

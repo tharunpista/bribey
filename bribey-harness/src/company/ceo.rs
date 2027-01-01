@@ -165,6 +165,18 @@ impl Model for Metered<'_> {
         self.inner.supports_tools()
     }
 
+    fn accepts_images(&self) -> bool {
+        self.inner.accepts_images()
+    }
+
+    fn requested_model(&self) -> Option<String> {
+        self.inner.requested_model()
+    }
+
+    fn served_by(&self) -> Option<String> {
+        self.inner.served_by()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max: u32) -> Result<Reply, ModelError> {
         let route = self.log.route;
         ceo_allowed(Action::CallModel, route, self.paid.daily_cap_usd).map_err(ModelError::other)?;
@@ -491,7 +503,7 @@ pub fn run(cfg: &Config, request: &str, ceo: &mut dyn Model, worker: &mut dyn Mo
         };
         store.move_to(&item, State::Running, "", None, None)?;
         log.record("dispatch", json!({"run": run_id, "attempt": out.attempts, "tools": tools}))?;
-        let report = match run_task_limited(&spec, &mut worker, &[], &mut DenyAll, None, Some(&tools), None) {
+        let report = match run_task_limited(&spec, &mut worker, &[], &mut DenyAll, None, Some((&tools, request)), None) {
             Ok(r) => r,
             Err(e) => {
                 out.reason = "the run could not start".into();
@@ -504,11 +516,20 @@ pub fn run(cfg: &Config, request: &str, ceo: &mut dyn Model, worker: &mut dyn Mo
             log.record("check", json!({"run": run_id, "program": specialist.checks.iter().find(|s| c.argv.ends_with(s)).map(|s| &s[0]), "exit": c.code, "timed_out": c.timed_out}))?;
         }
         let deletes = report.manifest.values().any(|k| *k == Kind::Delete);
-        let passed = report.outcome.is_success() && report.fresh_pass == Some(true) && !deletes;
-        // Anything but "not done yet" will not change on another try.
-        let final_stop = !matches!(report.outcome, Outcome::Done | Outcome::AlreadySatisfied | Outcome::NotDone(_));
+        // A bug run that found its check already passing changed nothing: that is an answer, not a finished task.
+        let unchanged = !plan.answer && report.outcome == Outcome::AlreadySatisfied;
+        let passed = report.outcome.is_success() && report.fresh_pass == Some(true) && !deletes && !unchanged;
+        // Anything but "not done yet" will not change on another try, and neither will a check the sandbox refuses.
+        let final_stop = match &report.outcome {
+            Outcome::NotDone(why) => why.starts_with(bribey_core::kernel::CHECK_DENIED),
+            other => !matches!(other, Outcome::Done | Outcome::AlreadySatisfied),
+        };
         let mut why = if report.checks.is_empty() { "no_check_ran" } else { "checks_failed" };
         failure = failure_text(&report);
+        if unchanged {
+            why = "no_change";
+            failure = "No file was changed, so the request is not done.".into();
+        }
         if deletes && report.outcome.is_success() {
             why = "would_delete";
             failure = "The change deletes files, which is not allowed.".into();
@@ -695,6 +716,36 @@ mod tests {
         let report = run(&cfg, "what does a.txt say?", &mut lead, &mut Says(0)).unwrap();
         assert!(report.done, "{}", report.reason);
         assert_eq!((report.detail.as_str(), report.ceo_calls), ("it says new", 1));
+    }
+
+    #[test]
+    fn a_bug_request_whose_check_already_passes_is_not_done_without_a_change() {
+        let f = fixture("unchanged");
+        fs::write(f.root.join("project/a.txt"), "new\n").unwrap();
+        struct Explains;
+        impl Model for Explains {
+            fn complete(&mut self, _: &[Message], _: &[ToolSpec], _: u32) -> Result<Reply, ModelError> {
+                let text = r#"{"tool":"finish","args":{"message":"it already passes"}}"#.into();
+                Ok(Reply { text, tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None })
+            }
+        }
+        let (company, project) = (f.root.join("company"), f.root.join("project"));
+        let cfg = Config { company: &company, project: &project, route: &f.route, paid: f.paid.clone(), specialists: &f.team, allowed: vec!["a.txt".into()], protected: vec![], cargo_prefix: vec![], cancel: Default::default() };
+        let report = run(&cfg, "fix a.txt", &mut model(PLAN, OK, "new"), &mut Explains).unwrap();
+        assert!(!report.done, "{}", report.reason);
+        assert!(f.log().contains("no_change"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_retry_of_a_request_without_bug_words_is_not_told_to_reproduce() {
+        let mut f = fixture("retry");
+        let toml = "name=\"backend\"\nrole=\"fix code\"\ntools=[\"edit\",\"run_check\",\"finish\"]\ndefault_tier=\"local\"\nmax_cost_usd_per_task=1.0\nchecks=[[\"grep\",\"-q\",\"new\",\"a.txt\"]]\n";
+        f.team = vec![super::super::specialists::parse(toml, &[]).unwrap()];
+        let mut lead = model(PLAN, OK, "bad");
+        f.run("change old to new", &mut lead);
+        let seen = lead.seen.join("\n");
+        assert!(seen.contains("The last attempt was rejected. Fix the cause."), "{seen}");
+        assert!(!seen.contains("call run_check before editing"), "{seen}");
     }
 
     #[test]

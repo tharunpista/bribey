@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 /// relative path (forward slashes) -> sha256 hex
 pub type Snapshot = BTreeMap<String, String>;
@@ -27,7 +28,7 @@ pub fn is_secret_name(name: &str) -> bool {
         || n.starts_with("id_ecdsa")
         || n.contains("secret")
         || n.contains("credential")
-        || matches!(n.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
+        || matches!(n.as_str(), "hook_trust.toml" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
 }
 
 /// For rules that refuse: macOS and Windows file systems ignore case, so there `Tests` must match `tests`.
@@ -40,27 +41,102 @@ fn windows_alias(name: &str) -> bool {
     name.ends_with(['.', ' ']) || name.contains(':') || name.split('~').skip(1).any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Folders the user opened with `--allow-read`. Process-wide, like `verify::allow_unsandboxed`.
+static READ_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Only for the user's explicit `--allow-read DIR`: read, list, grep and glob may open it; nothing may change it.
+pub fn allow_read(dir: &Path) -> Result<(), String> {
+    let full = fs::canonicalize(dir).map_err(|e| format!("--allow-read {}: {e}", dir.display()))?;
+    if !full.is_dir() || full.components().any(|c| is_secret_name(&c.as_os_str().to_string_lossy())) {
+        return Err(format!("--allow-read {}: not a folder that may be opened", dir.display()));
+    }
+    READ_ROOTS.lock().unwrap_or_else(|p| p.into_inner()).push(full);
+    Ok(())
+}
+
+pub fn read_roots() -> Vec<PathBuf> {
+    READ_ROOTS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn outside(path: &str) -> String {
+    format!(
+        "PATH_OUTSIDE_PROJECT: tools only open paths inside the project, and this one is absolute or escapes it; refused {path:?}. Next: give a path relative to \
+         the project root; for a file elsewhere, copy the files into the project, or ask the user to run with --allow-read DIR"
+    )
+}
+
+/// Why this path component may never be opened. `first`: it is the top one.
+fn refused_part(s: &str, first: bool, path: &str) -> Result<(), String> {
+    // macOS and Windows file systems ignore case, so `.GIT` is `.git` there.
+    let same = |name: &str| if cfg!(target_os = "linux") { s == name } else { s.eq_ignore_ascii_case(name) };
+    if is_secret_name(s) {
+        return Err(format!(
+            "PATH_SECRET: secret files are never opened (not allowed); refused {path:?}. Next: continue without it, or ask \
+             the user to put the non-secret values you need in an ordinary project file"
+        ));
+    }
+    // Top-level `runs` is the ledger folder: never staged, so never editable either.
+    if SKIP_DIRS.iter().any(|d| same(d)) || (first && same("runs")) || (cfg!(windows) && windows_alias(s)) {
+        return Err(format!(
+            "PATH_SKIPPED: version-control, build and run folders are never opened (not allowed); refused {path:?}. \
+             Next: use the source file instead"
+        ));
+    }
+    Ok(())
+}
+
+/// An absolute path the user opened, as (allowed folder, path below it; empty for the folder itself). Symlinks are
+/// resolved first, so one that leaves the allowed folders is refused. None for a relative path.
+pub(crate) fn external(path: &str) -> Option<Result<(PathBuf, String), String>> {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return None;
+    }
+    let roots = read_roots();
+    let find = || {
+        let full = match fs::canonicalize(p) {
+            Ok(full) => full,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && roots.iter().any(|r| p.starts_with(r)) && !path.contains("..") => {
+                return Err(format!("PATH_NOT_FOUND: no such file; refused {path:?}. Next: list its parent folder"));
+            }
+            Err(_) => return Err(outside(path)),
+        };
+        let root = roots.iter().find(|r| full.starts_with(r)).ok_or_else(|| outside(path))?;
+        let mut parts = Vec::new();
+        for c in full.strip_prefix(root).map_err(|_| outside(path))?.components() {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            refused_part(&s, parts.is_empty(), path)?;
+            parts.push(s);
+        }
+        Ok((root.clone(), parts.join("/")))
+    };
+    Some(find())
+}
+
 /// Accept only plain relative paths inside the workspace.
 pub fn safe_rel(rel: &str) -> Result<String, String> {
     let p = Path::new(rel);
-    if rel.is_empty() || p.is_absolute() {
-        return Err(format!("path must be relative: {rel:?}"));
+    if p.is_absolute() {
+        // Reached by the writing tools: the reading ones take `external` first.
+        let opened = read_roots().iter().any(|r| p.starts_with(r)) || matches!(external(rel), Some(Ok(_)));
+        return Err(match opened {
+            true => format!(
+                "PATH_READ_ONLY: --allow-read folders can be opened with read, list, grep and glob, never changed (not \
+                 allowed); refused {rel:?}. Next: write a copy at a relative path in the project and edit that"
+            ),
+            false => outside(rel),
+        });
     }
     let mut parts = Vec::new();
     for c in p.components() {
         match c {
             Component::Normal(s) => {
                 let s = s.to_string_lossy().to_string();
-                // Top-level `runs` is the ledger folder: never staged, so never editable either.
-                // macOS and Windows file systems ignore case, so `.GIT` is `.git` there.
-                let same = |name: &str| if cfg!(target_os = "linux") { s == name } else { s.eq_ignore_ascii_case(name) };
-                if SKIP_DIRS.iter().any(|d| same(d)) || is_secret_name(&s) || (parts.is_empty() && same("runs")) || (cfg!(windows) && windows_alias(&s)) {
-                    return Err(format!("path not allowed: {rel:?}"));
-                }
+                refused_part(&s, parts.is_empty(), rel)?;
                 parts.push(s);
             }
             Component::CurDir => {}
-            _ => return Err(format!("path escapes the workspace: {rel:?}")),
+            _ => return Err(outside(rel)),
         }
     }
     if parts.is_empty() {
@@ -279,6 +355,7 @@ mod tests {
         }
         assert!(safe_rel("runs/x").is_err() && safe_rel("src/runs/x").is_ok());
         let env = std::rc::Rc::new(std::cell::RefCell::new(crate::tools::Env {
+            vision: false,
             cancel: Default::default(),
             root: dest,
             contract: crate::Contract {
@@ -291,6 +368,8 @@ mod tests {
             read_only: true,
             check_timeout: std::time::Duration::from_secs(10),
             max_search_hits: 30,
+            lint: Ok(Default::default()),
+            first_check: None,
         }));
         let status = crate::tools::GitStatusTool(env).run(&serde_json::json!({})).unwrap();
         assert_eq!(status, "AM src/a.txt");

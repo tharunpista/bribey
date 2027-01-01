@@ -111,6 +111,18 @@ pub trait Model {
     fn supports_tools(&self) -> bool {
         false
     }
+    /// True when a tool result may carry an image to the model.
+    fn accepts_images(&self) -> bool {
+        false
+    }
+    /// The model name the request asks for, for the trace.
+    fn requested_model(&self) -> Option<String> {
+        None
+    }
+    /// The model the last reply says served it. Never the requested name.
+    fn served_by(&self) -> Option<String> {
+        None
+    }
     /// `tools` is empty when the caller wants plain text (for example `ask`).
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError>;
 }

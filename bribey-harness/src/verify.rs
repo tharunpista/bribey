@@ -209,7 +209,128 @@ pub fn failure_detail(root: &Path, c: &Contract, results: &[CheckResult]) -> Opt
     if shown.is_empty() {
         shown = "(no output)".into();
     }
-    Some((format!("command: {command}\n{how}\noutput:\n{shown}"), line))
+    // From the whole output, not `shown`, which is cut.
+    let mut tests = failed_tests(&output);
+    if !tests.is_empty() {
+        tests.push('\n');
+    }
+    Some((format!("command: {command}\n{how}\n{tests}output:\n{shown}"), line))
+}
+
+/// `FAILED_TESTS:` lines for a failed check's (redacted) output, or nothing when no known format matches.
+pub(crate) fn failed_tests(output: &str) -> String {
+    // (name, file:line); cargo names a test twice, so names are unique.
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
+    let mut add = |name: &str, at: Option<String>| match found.iter_mut().find(|(n, _)| n == name) {
+        Some(f) => f.1 = f.1.take().or(at),
+        None => found.push((name.to_string(), at)),
+    };
+    // The cargo `---- name stdout ----` section or node `not ok` entry a location belongs to.
+    let mut current: Option<String> = None;
+    for line in output.lines() {
+        let text = line.trim();
+        if let Some(name) = text.strip_prefix("test ").and_then(|t| t.strip_suffix(" ... FAILED")) {
+            add(name.strip_suffix(" - should panic").unwrap_or(name), None);
+        } else if let Some(name) = text.strip_prefix("---- ").and_then(|t| t.strip_suffix(" stdout ----")) {
+            add(name, None);
+            current = Some(name.to_string());
+        } else if let Some((_, rest)) = text.split_once("panicked at ").filter(|_| text.starts_with("thread ")) {
+            // `file:line:col:` now; `'message', file:line:col` before Rust 1.73.
+            let at = rest.rsplit(", ").next().and_then(|a| file_line(a.trim_end_matches(':')));
+            if let (Some(name), Some(at)) = (&current, at) {
+                add(name, Some(at));
+            }
+        } else if let Some(name) = text.strip_prefix("FAILED ").filter(|t| t.contains("::")) {
+            add(name.split(" - ").next().unwrap_or(name), None);
+        } else if let Some(rest) = text.strip_prefix("not ok ") {
+            current = None;
+            if !rest.contains("# TODO") && !rest.contains("# SKIP") {
+                let name = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches([' ', '-']);
+                if !name.is_empty() {
+                    add(name, None);
+                    current = Some(name.to_string());
+                }
+            }
+        } else if text.starts_with("ok ") {
+            current = None;
+        } else if let Some(at) = text.strip_prefix("location: ") {
+            if let (Some(name), Some(at)) = (&current, file_line(at.trim_matches(['\'', '"']))) {
+                add(name, Some(at));
+            }
+        }
+    }
+    if found.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("FAILED_TESTS:");
+    for (name, at) in found.iter().take(MAX_FAILED) {
+        let name: String = name.chars().take(160).collect();
+        out.push_str(&format!("\n{name}{}", at.as_ref().map(|a| format!(" {a}")).unwrap_or_default()));
+    }
+    if found.len() > MAX_FAILED {
+        out.push_str(&format!("\nand {} more", found.len() - MAX_FAILED));
+    }
+    out
+}
+
+const MAX_FAILED: usize = 10;
+
+/// `file:line` of a `file:line:col`.
+fn file_line(at: &str) -> Option<String> {
+    let (rest, col) = at.rsplit_once(':')?;
+    let (file, line) = rest.rsplit_once(':')?;
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    (number(line) && number(col) && !file.is_empty()).then(|| rest.to_string())
+}
+
+const DENIALS: [&str; 5] = ["permission denied", "operation not permitted", "access is denied", "landlock", "seccomp"];
+
+/// The path outside the project that a failed check was refused, if its output says so. A path must be named and
+/// exist (so must its folder, for a file not yet made): a test that only prints "permission denied" is an ordinary
+/// failure, and so is a denial an edit can fix: a path inside the project, or one an editable file names.
+pub fn denied_path(root: &Path, c: &Contract, results: &[CheckResult]) -> Option<String> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let refused = |word: &str| {
+        let word = word.trim_end_matches([':', ',', '.', ';', ']']);
+        let p = Path::new(word);
+        let real = p.exists() || p.parent().is_some_and(|d| d.parent().is_some() && d.is_dir());
+        (p.is_absolute() && real && !p.starts_with(&root) && !named_by_code(&root, c, word)).then(|| word.to_string())
+    };
+    // Programs and libraries the checks may run are not what was refused.
+    let system = |word: &str| ["/usr/", "/bin/", "/sbin/", "/lib"].iter().any(|d| word.starts_with(d));
+    for r in results.iter().filter(|r| !r.timed_out && r.code != Some(0)) {
+        let output = redact(&root, c, &r.output);
+        for line in output.lines() {
+            let lower = line.to_ascii_lowercase();
+            if !DENIALS.iter().any(|d| lower.contains(d)) && !line.contains("EACCES") && !line.contains("EPERM") {
+                continue;
+            }
+            let named = line.split(|ch: char| ch.is_whitespace() || "'\"`()".contains(ch)).filter_map(refused).next_back();
+            // Some programs do not say which file: then it is the one the check names outside the project.
+            // The program itself only when it did not start: one that ran was not what was refused.
+            let skip = usize::from(!matches!(r.code, None | Some(126)));
+            let found = named.or_else(|| r.argv.iter().skip(skip).rev().filter(|a| !system(a)).find_map(|a| refused(a)));
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// True when a file the model may edit holds the path.
+fn named_by_code(root: &Path, c: &Contract, path: &str) -> bool {
+    workspace::snapshot(root).is_ok_and(|files| {
+        files.keys().filter(|f| in_scope(c, f).is_ok()).any(|f| fs::read_to_string(root.join(f)).is_ok_and(|text| text.contains(path)))
+    })
+}
+
+/// What the model is told about such a refusal.
+pub fn environment_denied(path: &str) -> String {
+    format!(
+        "CHECK_ENVIRONMENT_DENIED: the check sandbox refused {path:?}; editing code cannot fix this. Next: call finish \
+         with status \"blocked\" and ask the user to move what the check needs into the project"
+    )
 }
 
 /// Hides protected paths and the content of protected files from anything the model can see.
@@ -367,6 +488,13 @@ pub fn run_checks(c: &Contract, root: &Path, timeout: Duration, cancel: &AtomicB
     c.visible_checks().map(|argv| run_one(argv, root, timeout, cancel)).collect()
 }
 
+/// One linter under the same gate, sandbox and limits as a check. Unlike a check it is told where the Rust
+/// toolchain is (rustfmt is a rustup proxy) and keeps Python's bytecode out of the project.
+pub(crate) fn run_lint(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> CheckResult {
+    announce_sandbox();
+    spawn_one(argv, root, timeout, cancel, true)
+}
+
 /// Checks running now. A check has its own process group, so Ctrl-C must cancel it rather than kill only us.
 pub static CHECKING: AtomicUsize = AtomicUsize::new(0);
 
@@ -406,6 +534,10 @@ const HEAD_MARK: &str = "\n[truncated: earlier output omitted]\n";
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> CheckResult {
+    spawn_one(argv, root, timeout, cancel, false)
+}
+
+fn spawn_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool, lint: bool) -> CheckResult {
     let full = argv;
     let fail = |output: String| CheckResult { argv: full.to_vec(), code: None, timed_out: false, output, zero_tests: false };
     let argv = if is_hidden(argv) { &argv[1..] } else { argv };
@@ -459,6 +591,15 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
             }
             Err(e) => return fail(format!("cannot sandbox: {e}")),
         };
+    }
+    if lint {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        if let Some(rustup) = std::env::var_os("RUSTUP_HOME").or_else(|| home.map(|h| PathBuf::from(h).join(".rustup").into())) {
+            command.env("RUSTUP_HOME", rustup);
+        }
+        // The temp folder set above, else (unsandboxed) the system one.
+        let tmp = command.get_envs().find(|(k, _)| *k == "TMPDIR").and_then(|(_, v)| v.map(PathBuf::from));
+        command.env("PYTHONPYCACHEPREFIX", tmp.unwrap_or_else(std::env::temp_dir));
     }
     CHECKING.fetch_add(1, Ordering::SeqCst);
     let _checking = Checking;
@@ -546,6 +687,27 @@ fn pump<R: Read + Send + 'static>(mut from: R, into: Arc<Mutex<Vec<u8>>>) -> Arc
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_tests_are_named_for_cargo_pytest_and_node_only() {
+        let cargo = "running 3 tests\ntest a::adds ... FAILED\ntest a::ok ... ok\ntest old ... FAILED\n\n---- a::adds stdout ----\n\nthread 'a::adds' (7) panicked at src/lib.rs:12:9:\nassertion failed\n---- old stdout ----\nthread 'old' panicked at 'boom, twice', src/old.rs:3:5\n";
+        assert_eq!(failed_tests(cargo), "FAILED_TESTS:\na::adds src/lib.rs:12\nold src/old.rs:3");
+        let pytest = "FAILED tests/test_a.py::test_x - assert 1 == 2\nFAILED to connect\n";
+        assert_eq!(failed_tests(pytest), "FAILED_TESTS:\ntests/test_a.py::test_x");
+        let node = "TAP version 13\nnot ok 1 - adds numbers\n  ---\n  location: '/w/a.test.js:4:1'\n  ...\nnot ok 2 - later # TODO\nok 3 - fine\n";
+        assert_eq!(failed_tests(node), "FAILED_TESTS:\nadds numbers /w/a.test.js:4");
+        assert_eq!(failed_tests("error: something failed\nFAIL x_test.go:3\n"), "");
+        let many: String = (0..13).map(|i| format!("test t{i} ... FAILED\n")).collect();
+        let out = failed_tests(&many);
+        assert!(out.ends_with("t9\nand 3 more") && out.lines().count() == 12, "{out}");
+    }
+
+    #[test]
+    fn a_failure_detail_carries_the_failed_tests() {
+        let r = CheckResult { argv: vec!["cargo".into()], code: Some(101), timed_out: false, output: "test t ... FAILED\n".into(), zero_tests: false };
+        let (detail, _) = failure_detail(std::path::Path::new("/nonexistent"), &Contract::default(), &[r]).unwrap();
+        assert!(detail.contains("\nFAILED_TESTS:\nt\noutput:\n"), "{detail}");
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 

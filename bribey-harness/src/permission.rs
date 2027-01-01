@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::tools::{self, Context, Shared};
-use crate::workspace::{fold_case, safe_rel};
+use crate::workspace::{external, fold_case, safe_rel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -191,6 +191,9 @@ fn guarded(action: Action, target: &str) -> Result<String, String> {
     if action == Action::Read && matches!(target, "" | "." | "./") {
         return Ok(".".into());
     }
+    if let Some(found) = external(target).filter(|_| action == Action::Read) {
+        return found.map(|(root, below)| root.join(below).to_string_lossy().into_owned());
+    }
     let rel = safe_rel(target)?;
     if rel.split('/').any(|part| part.eq_ignore_ascii_case(".bribey")) {
         return Err(format!("{rel} is protected"));
@@ -351,7 +354,8 @@ impl Policy {
             }
             Decision::Deny(why) => {
                 self.record(&name, target, "deny", &why)?;
-                Err(format!("permission denied: {why}"))
+                // A path refusal starts with its own code.
+                Err(if why.starts_with("PATH_") { why } else { format!("permission denied: {why}") })
             }
         }
     }
@@ -483,6 +487,10 @@ mod tests {
 
     #[test]
     fn protected_paths_are_denied_in_every_mode_even_with_an_allow_rule() {
+        let all = rules(&[(Action::Write, "*", Effect::Allow), (Action::Edit, "*", Effect::Allow)]);
+        for (mode, action) in [(Mode::AcceptEdits, Action::Write), (Mode::Ask, Action::Edit)] {
+            assert!(matches!(decide(mode, &all, action, "a/Hook_Trust.toml"), Decision::Deny(_)));
+        }
         let all = rules(&ACTIONS.map(|a| (a, "*", Effect::Allow)));
         for mode in Mode::ALL {
             for action in [Action::Read, Action::Write, Action::Edit] {
@@ -543,7 +551,10 @@ mod tests {
 
     fn gated(d: &Path, mode: Mode, list: Rules) -> (Shared, Vec<Box<dyn Tool>>) {
         let env = Rc::new(RefCell::new(Env {
+            vision: false,
             cancel: Default::default(),
+            lint: Ok(Default::default()),
+            first_check: None,
             root: d.join("ws"),
             contract: Contract {
                 checks: vec![vec!["env".into(), "K=v".into(), "touch".into(), "ran".into()]],

@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- Lifecycle hooks: `[[hook]]` (`event` = pre_tool | post_tool | stop | session_start, `match`, `argv`, `timeout_secs`) in
+  `SETTINGS/settings.toml` and `DIR/.bribey/settings.toml`. JSON on stdin, exit 0 allows, exit 2 blocks; project hooks
+  need `bribey hooks trust` (saved in `SETTINGS/hook_trust.toml`, never in the project); calls are logged to `runs/<id>/hooks.jsonl`. Task runs only, not
+  the chat.
 
 - Windows opt-in for the shell tools, off by default: `windows_shell = "job-object"` in the user `settings.toml`. No file or network confinement.
 - Rust workspace of five crates: `ceo-core` (agent loop and limits), `ceo-harness` (tools, permissions, coding runs, checks, sandbox, memory, cost), `ceo-providers` (model routes, catalog, local GGUF runtime), `ceo-vault` (encrypted key storage) and `ceo-cli` (the `bribey` binary).

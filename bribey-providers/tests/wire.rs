@@ -69,7 +69,7 @@ fn profile(url: &str, wire: Wire) -> Profile {
     Profile {
         name: "mock".into(), access: Access::Local, wire, model: "test-model".into(), url: url.into(),
         key_env: String::new(), bin: String::new(), args: vec![], login: vec![], auth_file: String::new(), status: vec![], auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0,
-        hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None,
+        hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
     }
 }
 
@@ -281,7 +281,7 @@ fn a_subscription_cli_that_hangs_is_killed_at_the_profile_timeout() {
     let p = Profile {
         name: "fake".into(), access: Access::Subscription, wire: Wire::GenericCli, model: "m".into(), url: String::new(),
         key_env: String::new(), bin: script.to_string_lossy().into_owned(), args: vec!["{prompt}".into()], login: vec![],
-        auth_file: String::new(), hint: String::new(), status: vec![], auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, unverified: false, reasoning_effort: None, max_output_tokens: None,
+        auth_file: String::new(), hint: String::new(), status: vec![], auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
     };
     let mut m = ProviderModel::new(p, Duration::from_millis(300));
     let started = std::time::Instant::now();
@@ -304,7 +304,7 @@ fn partial_output_survives_a_grandchild_that_holds_the_pipe() {
     let p = Profile {
         name: "leaky".into(), access: Access::Subscription, wire: Wire::GenericCli, model: "m".into(), url: String::new(),
         key_env: String::new(), bin: script.to_string_lossy().into_owned(), args: vec![], login: vec![],
-        auth_file: String::new(), hint: String::new(), status: vec![], auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, unverified: false, reasoning_effort: None, max_output_tokens: None,
+        auth_file: String::new(), hint: String::new(), status: vec![], auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
     };
     let started = std::time::Instant::now();
     let reply = ProviderModel::new(p, Duration::from_secs(10)).complete(&user("hi"), &[], 5);

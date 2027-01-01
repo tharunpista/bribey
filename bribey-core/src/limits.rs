@@ -24,6 +24,8 @@ pub struct Limits {
     pub context_tokens: Option<usize>,
     /// Collect one line per model step in `Report::trace`.
     pub trace: bool,
+    /// Appended to the system message.
+    pub system_context: String,
 }
 
 impl Default for Limits {
@@ -40,6 +42,7 @@ impl Default for Limits {
             cancel: None,
             context_tokens: None,
             trace: false,
+            system_context: String::new(),
         }
     }
 }

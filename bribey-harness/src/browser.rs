@@ -12,10 +12,12 @@ use std::sync::atomic::AtomicBool;
 use bribey_core::ToolSpec;
 use serde_json::{json, Value};
 
-use crate::permission::{Action, Policy};
+#[cfg(any(target_os = "linux", windows))]
+use crate::permission::Action;
+use crate::permission::Policy;
 use crate::workspace::safe_rel;
 
-pub const NAMES: [&str; 5] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval"];
+pub const NAMES: [&str; 6] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval", "browser_inspect"];
 
 // Used only by the Linux and Windows implementations below; other platforms get a stub.
 #[cfg(any(target_os = "linux", windows))]
@@ -23,6 +25,7 @@ const MAX_TEXT_BYTES: usize = 8000;
 #[cfg(any(target_os = "linux", windows))]
 const MAX_EVAL_BYTES: usize = 2000;
 const MAX_JS_BYTES: usize = 4000;
+#[cfg(any(target_os = "linux", windows))]
 const MAX_HOLD_MS: u64 = 10_000;
 #[cfg(any(target_os = "linux", windows))]
 const NO_PAGE: &str = "no page is open; call browser_open first";
@@ -37,8 +40,9 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec("browser_open", "Open a page in a headless browser: a file:// URL in the project, or http(s) on localhost/127.0.0.1. No public internet. The browser runs outside the file sandbox, with loopback network only.", json!({"url": text}), &["url"]),
         spec("browser_text", "Visible text of the open page (at most 8000 bytes).", json!({}), &[]),
-        spec("browser_screenshot", "Save a PNG of the open page for the user. You get the path, not the image.", json!({}), &[]),
+        spec("browser_screenshot", "Save a PNG of the open page. Returns image_ref; call read with it to see the image.", json!({}), &[]),
         spec("browser_key", "Press a key on the open page: ArrowLeft/Right/Up/Down, Space, Enter, Escape, Tab, Backspace, a letter or digit. hold_ms holds it, at most 10000.", json!({"key": text, "hold_ms": {"type": "integer"}}), &["key"]),
+        spec("browser_inspect", "Check the open page without pixels. JSON: title, url, text_length, console_errors [{level,text}], failed_requests [{url,status}] (status 0: no response), element_count, canvas {width,height,nonblank_pixels: alpha above 0} or null.", json!({}), &[]),
         spec("browser_eval", "Read a value from the open page with JavaScript; returns JSON (at most 2000 bytes). No network, cookie or storage writes (a text check, not a sandbox).", json!({"js": text}), &["js"]),
     ]
 }
@@ -99,6 +103,7 @@ struct Key {
     text: String,
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn key(name: &str) -> Result<Key, String> {
     let named = |key: &str, code: &str, vk, text: &str| Key { key: key.into(), code: code.into(), vk, text: text.into() };
     let mut chars = name.chars();
@@ -140,6 +145,116 @@ pub(crate) fn call(
     logged: &mut bool,
     root: &Path,
     outputs: Option<&Path>,
+    vision: bool,
+    name: &str,
+    args: &Value,
+    approve: &mut dyn FnMut(&str) -> bool,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    attempt(policy, logged, root, outputs, vision, name, args, approve, cancel).map_err(|message| {
+        let (code, next) = classify(&message);
+        json!({"error": code, "message": message, "next": next}).to_string()
+    })
+}
+
+/// The code and next step for a failure's message. Matched on how it starts: the rest can carry page or path text.
+fn classify(message: &str) -> (&'static str, &'static str) {
+    const REOPEN: &str = "call browser_open again";
+    const ARGS: &str = "fix the argument and call again";
+    const TABLE: [(&str, &str, &str); 17] = [
+        ("the script failed", "SCRIPT_ERROR", "fix the script"),
+        ("the page did not load", "LOAD_FAILED", "start the server or check the URL"),
+        ("/", "LOAD_FAILED", "check that the file exists"),
+        ("the page is now at", "REFUSED", REOPEN),
+        ("the page did not finish", "TIMEOUT", REOPEN),
+        ("the browser did not answer", "TIMEOUT", REOPEN),
+        ("no page is open", "NO_PAGE", "call browser_open"),
+        ("browser tools are not built", "UNSUPPORTED_PLATFORM", "check the page with read or shell instead"),
+        ("no browser found", "NO_BROWSER", "ask the user to install Brave, Chrome or Chromium"),
+        ("the user did not approve", "DENIED", "do not retry; ask the user"),
+        ("permission denied", "DENIED", "do not retry; ask the user"),
+        ("refused", "REFUSED", "use a project file:// URL, localhost, or a read-only script"),
+        ("cancelled", "CANCELLED", "stop"),
+        ("missing string argument", "BAD_ARGS", ARGS),
+        ("unknown key", "BAD_ARGS", ARGS),
+        ("js is too long", "BAD_ARGS", ARGS),
+        ("bad url", "BAD_ARGS", ARGS),
+    ];
+    TABLE.iter().find(|t| message.starts_with(t.0)).map_or(("BROWSER_ERROR", "read message, fix the cause, then call browser_open again"), |t| (t.1, t.2))
+}
+
+/// One line per call in `runs/<id>/browser.jsonl`, for review. Query strings and scripts can carry secrets, so a
+/// URL is cut before them and a script is only counted. A log that cannot be written does not fail the call.
+pub(crate) fn log(root: &Path, action: &str, args: &Value, out: &Result<String, String>) {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let id = ID.get_or_init(|| format!("browser-{}-{}", now(), std::process::id()));
+    let mut kept = serde_json::Map::new();
+    if let Some(url) = args["url"].as_str() {
+        let url = url.split(['?', '#']).next().unwrap_or_default();
+        // A user name or password before the host is dropped too.
+        let url = match url.split_once("://") {
+            Some((scheme, rest)) if rest.split('/').next().is_some_and(|host| host.contains('@')) => format!("{scheme}://[redacted]"),
+            _ => url.to_string(),
+        };
+        kept.insert("url".into(), json!(url));
+    }
+    if let Some(js) = args["js"].as_str() {
+        kept.insert("js_bytes".into(), json!(js.len()));
+    }
+    for k in ["key", "hold_ms"] {
+        if !args[k].is_null() {
+            kept.insert(k.into(), args[k].clone());
+        }
+    }
+    let result = match out {
+        Ok(_) => "OK".to_string(),
+        Err(e) => serde_json::from_str::<Value>(e).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "DENIED".into()),
+    };
+    let (runs, dir) = (root.join("runs"), root.join("runs").join(id));
+    let file = dir.join("browser.jsonl");
+    // The project is writable by commands: a link planted here must not send the line elsewhere.
+    let linked = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if linked(&runs) || std::fs::create_dir_all(&dir).is_err() || linked(&dir) || linked(&file) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file) {
+        let line = json!({"at": now(), "action": action, "args": kept, "result": result});
+        let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+    }
+}
+
+/// No browser off Linux and Windows. The URL and script are still checked, so a refusal reads the same everywhere.
+#[cfg(not(any(target_os = "linux", windows)))]
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+    policy: &Policy,
+    _: &mut bool,
+    root: &Path,
+    _: Option<&Path>,
+    _: bool,
+    name: &str,
+    args: &Value,
+    _: &mut dyn FnMut(&str) -> bool,
+    _: &AtomicBool,
+) -> Result<String, String> {
+    let arg = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing string argument '{k}'"));
+    match name {
+        "browser_open" => drop(allowed(arg("url")?, root, policy)?),
+        "browser_eval" => check_js(arg("js")?)?,
+        _ => {}
+    }
+    Err("browser tools are not built for this platform yet".into())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+    policy: &Policy,
+    logged: &mut bool,
+    root: &Path,
+    outputs: Option<&Path>,
+    vision: bool,
     name: &str,
     args: &Value,
     approve: &mut dyn FnMut(&str) -> bool,
@@ -149,7 +264,8 @@ pub(crate) fn call(
     let op = match name {
         "browser_open" => Op::Open(allowed(arg("url")?, root, policy)?),
         "browser_text" => Op::Text,
-        "browser_screenshot" => Op::Screenshot(outputs.map(Path::to_path_buf)),
+        "browser_screenshot" => Op::Screenshot(outputs.map(Path::to_path_buf), vision),
+        "browser_inspect" => Op::Inspect,
         "browser_key" => Op::Key(key(arg("key")?)?, args.get("hold_ms").and_then(Value::as_u64).unwrap_or(50).min(MAX_HOLD_MS)),
         "browser_eval" => {
             let js = arg("js")?;
@@ -183,7 +299,8 @@ pub(crate) fn call(
 enum Op {
     Open(String),
     Text,
-    Screenshot(Option<PathBuf>),
+    Screenshot(Option<PathBuf>, bool),
+    Inspect,
     Key(Key, u64),
     Eval(String),
 }
@@ -270,6 +387,72 @@ mod imp {
         rx: Receiver<Value>,
         id: u64,
         target: Option<String>,
+        seen: Seen,
+    }
+
+    const MAX_ENTRIES: usize = 20;
+    const MAX_ENTRY_BYTES: usize = 200;
+    const MAX_REPORT_BYTES: usize = 6000;
+
+    /// What the page reported since it was opened.
+    // shortcut: events between calls wait in an unbounded channel; drain on a thread if a noisy page grows it.
+    #[derive(Default)]
+    struct Seen {
+        console: Vec<Value>,
+        failed: Vec<Value>,
+        /// Requests still open: id to URL.
+        open: std::collections::HashMap<String, String>,
+    }
+
+    impl Seen {
+        fn error(&mut self, level: &str, text: &str) {
+            if self.console.len() < MAX_ENTRIES {
+                self.console.push(json!({"level": level, "text": cut(text.to_string(), MAX_ENTRY_BYTES)}));
+            }
+        }
+
+        fn fail(&mut self, url: &str, status: u64) {
+            if self.failed.len() < MAX_ENTRIES {
+                self.failed.push(json!({"url": cut(url.to_string(), MAX_ENTRY_BYTES), "status": status}));
+            }
+        }
+
+        fn note(&mut self, message: &Value) {
+            let p = &message["params"];
+            let id = p["requestId"].as_str().unwrap_or_default();
+            match message["method"].as_str().unwrap_or_default() {
+                "Runtime.consoleAPICalled" if matches!(p["type"].as_str(), Some("error" | "assert")) => {
+                    let words: Vec<String> = p["args"].as_array().into_iter().flatten().map(|a| match (a["value"].as_str(), a["description"].as_str()) {
+                        (Some(text), _) | (None, Some(text)) => text.to_string(),
+                        _ => a["value"].to_string(),
+                    }).collect();
+                    self.error("error", &words.join(" "));
+                }
+                "Runtime.exceptionThrown" => {
+                    let e = &p["exceptionDetails"];
+                    self.error("exception", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or("error"));
+                }
+                // Network entries are already in `failed`.
+                "Log.entryAdded" if p["entry"]["level"] == "error" && p["entry"]["source"] != "network" => self.error("error", p["entry"]["text"].as_str().unwrap_or_default()),
+                "Network.requestWillBeSent" if self.open.len() < 1000 => {
+                    self.open.insert(id.into(), p["request"]["url"].as_str().unwrap_or_default().into());
+                }
+                "Network.responseReceived" => {
+                    if let Some(status) = p["response"]["status"].as_u64().filter(|s| *s >= 400) {
+                        self.fail(p["response"]["url"].as_str().unwrap_or_default(), status);
+                    }
+                }
+                "Network.loadingFinished" => {
+                    self.open.remove(id);
+                }
+                "Network.loadingFailed" => {
+                    if let Some(url) = self.open.remove(id) {
+                        self.fail(&url, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     impl Drop for Session {
@@ -300,18 +483,20 @@ mod imp {
                     }
                 }
             });
-            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, target: None };
+            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, target: None, seen: Seen::default() };
             // A tab of our own: the startup one may not be there yet.
             let page = s.send("Target.createTarget", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
             let attached = s.send("Target.attachToTarget", json!({"targetId": page["targetId"], "flatten": true}), TIMEOUT, cancel)?;
             s.send("Browser.setDownloadBehavior", json!({"behavior": "deny"}), TIMEOUT, cancel)?;
             s.target = Some(attached["sessionId"].as_str().ok_or("cannot attach to the page")?.into());
-            s.send("Page.enable", json!({}), TIMEOUT, cancel)?;
             if cfg!(windows) {
                 // Windows would connect to a file:// share (SMB, outside the proxy). Every page and frame, popups
                 // included, is paused at its first file:// request and answered by `answer`.
                 s.request(None, "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), TIMEOUT, cancel)?;
                 s.send("Fetch.enable", json!({"patterns": [{"urlPattern": "file://*"}]}), TIMEOUT, cancel)?;
+            }
+            for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
+                s.send(domain, json!({}), TIMEOUT, cancel)?;
             }
             Ok(s)
         }
@@ -360,6 +545,7 @@ mod imp {
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => return Err("the browser closed".into()),
             };
+            self.seen.note(&message);
             // An open alert blocks the page.
             if message["method"] == "Page.javascriptDialogOpening" {
                 let page = self.target.clone();
@@ -412,6 +598,10 @@ mod imp {
 
         fn open(&mut self, url: &str, cancel: &AtomicBool) -> Result<String, String> {
             let until = Instant::now() + TIMEOUT;
+            // Leave the old page first and read what it still had queued, so none of it is counted for the new one.
+            self.send("Page.navigate", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
+            self.evaluate("0", cancel)?;
+            self.seen = Seen::default();
             let went = self.send("Page.navigate", json!({"url": url}), TIMEOUT, cancel)?;
             if let Some(why) = went["errorText"].as_str() {
                 return Err(format!("the page did not load: {why}"));
@@ -427,6 +617,48 @@ mod imp {
             let size = self.send("Page.getLayoutMetrics", json!({}), TIMEOUT, cancel)?;
             let title = cut(title.as_str().unwrap_or_default().to_string(), 300);
             Ok(json!({"title": title, "width": size["cssContentSize"]["width"], "height": size["cssContentSize"]["height"]}).to_string())
+        }
+
+        fn inspect(&mut self, cancel: &AtomicBool) -> Result<String, String> {
+            // Give requests still in flight a moment, then report what is known.
+            // The evaluate reads what is already queued; then wait for open requests.
+            self.evaluate("0", cancel)?;
+            let until = Instant::now() + Duration::from_secs(2);
+            while !self.seen.open.is_empty() && Instant::now() < until {
+                self.pump(until + TIMEOUT, cancel)?;
+            }
+            // The largest canvas. It is copied first, so its own context is not touched; a tainted one cannot be read.
+            const PAGE: &str = "(() => {
+                const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+                let canvas = null;
+                if (c) {
+                    canvas = {width: c.width, height: c.height, nonblank_pixels: null};
+                    try {
+                        const t = document.createElement('canvas');
+                        t.width = c.width; t.height = c.height;
+                        const x = t.getContext('2d');
+                        x.drawImage(c, 0, 0);
+                        const d = x.getImageData(0, 0, c.width, c.height).data;
+                        let n = 0;
+                        for (let i = 3; i < d.length; i += 4) if (d[i]) n++;
+                        canvas.nonblank_pixels = n;
+                    } catch (e) {}
+                }
+                return {title: document.title.slice(0, 300), url: location.href.slice(0, 500),
+                    text_length: document.body ? document.body.innerText.length : 0,
+                    element_count: document.getElementsByTagName('*').length, canvas};
+            })()";
+            let mut page = self.evaluate(PAGE, cancel)?;
+            page["console_errors"] = json!(self.seen.console);
+            page["failed_requests"] = json!(self.seen.failed);
+            // Whole entries are dropped so the result stays valid JSON under the tool limit.
+            while page.to_string().len() > MAX_REPORT_BYTES {
+                let longer = if self_len(&page, "console_errors") >= self_len(&page, "failed_requests") { "console_errors" } else { "failed_requests" };
+                if page[longer].as_array_mut().and_then(Vec::pop).is_none() {
+                    break;
+                }
+            }
+            Ok(page.to_string())
         }
 
         fn act(&mut self, op: &Op, allowed: &dyn Fn(&str) -> Result<String, String>, cancel: &AtomicBool) -> Result<String, String> {
@@ -459,21 +691,34 @@ mod imp {
                     self.here(allowed, cancel)?;
                     Ok(cut(value.to_string(), MAX_EVAL_BYTES))
                 }
-                Op::Screenshot(folder) => {
+                Op::Inspect => {
+                    self.here(allowed, cancel)?;
+                    let out = self.inspect(cancel)?;
+                    self.here(allowed, cancel)?;
+                    Ok(out)
+                }
+                Op::Screenshot(folder, vision) => {
                     self.here(allowed, cancel)?;
                     let shot = self.send("Page.captureScreenshot", json!({"format": "png"}), TIMEOUT, cancel)?;
                     self.here(allowed, cancel)?;
                     let png = base64(shot["data"].as_str().ok_or("the browser sent no image")?).ok_or("the browser sent a bad image")?;
                     let folder = folder.clone().unwrap_or_else(std::env::temp_dir);
-                    let path = folder.join(format!("{}.png", unique("screenshot")));
-                    fs::create_dir_all(&folder)
-                        .and_then(|()| create_private(&path))
+                    // Canonical, so the path is the one `read` recognises.
+                    let path = fs::create_dir_all(&folder)
+                        .and_then(|()| fs::canonicalize(&folder))
+                        .map_err(|e| format!("cannot save the screenshot: {e}"))?
+                        .join(format!("{}.png", unique("screenshot")));
+                    create_private(&path)
                         .and_then(|mut f| f.write_all(&png))
                         .map_err(|e| format!("cannot save the screenshot: {e}"))?;
-                    Ok(json!({"path": path, "bytes": png.len(), "image_for_user": true, "image_sent_to_model": false}).to_string())
+                    Ok(json!({"image_ref": path, "path": path, "bytes": png.len(), "image_for_user": true, "image_sent_to_model": vision}).to_string())
                 }
             }
         }
+    }
+
+    fn self_len(page: &Value, key: &str) -> usize {
+        page[key].as_array().map_or(0, Vec::len)
     }
 
     fn base64(text: &str) -> Option<Vec<u8>> {
@@ -879,6 +1124,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use super::*;
     use crate::permission::Mode;
@@ -895,6 +1141,10 @@ mod tests {
         let tools = ChatTools::new(&base.join("ws"), Mode::Ask, Some(&base.join("home"))).unwrap();
         (base, tools)
     }
+
+    /// There is one browser session per process, so tests that open pages take turns.
+    #[cfg(target_os = "linux")]
+    static ONE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn run(t: &mut ChatTools, name: &str, args: Value, yes: bool) -> (Result<String, String>, usize) {
         let mut asked = 0;
@@ -1045,8 +1295,9 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_page_is_opened_read_played_and_kept_inside() {
+        let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
         use std::net::TcpListener;
-        if !["/opt/brave.com/brave/brave", "/usr/bin/google-chrome", "/usr/bin/chromium"].iter().any(|p| Path::new(p).is_file()) {
+        if !has_browser() {
             eprintln!("SKIPPED: no browser installed");
             return;
         }
@@ -1079,8 +1330,13 @@ mod tests {
         assert!(path.starts_with(base.join("home/outputs")) && fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // A page that leaves for a file outside the project cannot be read.
-        ok(&mut t, "browser_eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}));
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // The navigation can commit before eval's second address check, so its own result may be the refusal.
+        let _ = run(&mut t, "browser_eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}), true);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !run(&mut t, "browser_text", json!({}), true).0.is_err_and(|e| e.contains("cannot be read")) {
+            assert!(std::time::Instant::now() < until, "the page never left");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         for (name, args) in [("browser_text", json!({})), ("browser_eval", json!({"js": "document.body.innerText"})), ("browser_screenshot", json!({}))] {
             let why = run(&mut t, name, args, true).0.unwrap_err();
             assert!(why.contains("cannot be read") && !why.contains("SECRET"), "{why}");
@@ -1098,5 +1354,143 @@ mod tests {
         assert!(near.accept().is_ok(), "loopback is reachable");
         assert!(far.accept().is_err(), "nothing else is");
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// 8x4, three quarters red and one quarter blue, made with Python's zlib and using four PNG filter types.
+    const PNG: [u8; 87] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 4, 8, 2, 0, 0, 0, 60, 175, 233, 167, 0, 0, 0, 30, 73, 68, 65, 84,
+        120, 156, 99, 248, 207, 192, 128, 134, 32, 52, 35, 152, 133, 2, 24, 193, 178, 76, 24, 226, 80, 192, 130, 75, 2, 0, 62, 156, 9, 255, 69, 102, 108, 143,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn an_image_on_a_text_only_route_is_refused_with_size_and_colours() {
+        let (base, mut t) = project("textonly");
+        fs::write(base.join("ws/two.png"), PNG).unwrap();
+        let err: Value = serde_json::from_str(&run(&mut t, "read", json!({"path": "two.png"}), true).0.unwrap_err()).unwrap();
+        assert_eq!((err["error"].as_str(), err["bytes"].as_u64()), (Some("IMAGE_NOT_SUPPORTED"), Some(87)), "{err}");
+        assert_eq!((err["width"].as_u64(), err["height"].as_u64()), (Some(8), Some(4)), "{err}");
+        assert_eq!(err["dominant_colours"], json!([{"hex": "#ff0000", "share": 0.75}, {"hex": "#0000ff", "share": 0.25}]));
+        assert!(err["next"].is_string(), "{err}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_browser() -> bool {
+        ["/opt/brave.com/brave/brave", "/usr/bin/google-chrome", "/usr/bin/chromium"].iter().any(|p| Path::new(p).is_file())
+    }
+
+    /// Serves `page` at / and 404 for everything else, until the test process ends.
+    #[cfg(target_os = "linux")]
+    fn serve(page: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let home = buf[..n].starts_with(b"GET / ") || buf[..n].starts_with(b"GET /?");
+                    let (status, body) = if home { ("200 OK", page) } else { ("404 Not Found", "no") };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        url
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inspect_reports_errors_failures_and_canvas_and_the_screenshot_ref_opens() {
+        if !has_browser() {
+            eprintln!("SKIPPED: no browser installed");
+            return;
+        }
+        let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, mut t) = project("inspect");
+        let ok = |t: &mut ChatTools, name: &str, args: Value| -> Value { serde_json::from_str(&run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"))).unwrap() };
+        let url = serve("<title>Fix</title><p>hello</p><canvas width=20 height=10></canvas><script>document.querySelector('canvas').getContext('2d').fillRect(0,0,10,5);console.error('boom', 7);fetch('/missing?token=hunter2');setTimeout(()=>{throw new Error('late')},0)</script>");
+        ok(&mut t, "browser_open", json!({"url": format!("{url}?key=hunter2")}));
+        let page = ok(&mut t, "browser_inspect", json!({}));
+        let keys: Vec<&str> = page.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["canvas", "console_errors", "element_count", "failed_requests", "text_length", "title", "url"]);
+        assert_eq!((page["title"].as_str(), page["text_length"].as_u64()), (Some("Fix"), Some(5)), "{page}");
+        assert!(page["element_count"].as_u64().unwrap() >= 4, "{page}");
+        assert_eq!(page["canvas"], json!({"width": 20, "height": 10, "nonblank_pixels": 50}));
+        let errors = page["console_errors"].as_array().unwrap();
+        assert!(errors.iter().any(|e| e["level"] == "error" && e["text"] == "boom 7"), "{page}");
+        assert!(errors.iter().any(|e| e["level"] == "exception" && e["text"].as_str().unwrap().contains("late")), "{page}");
+        let failed = page["failed_requests"].as_array().unwrap();
+        assert!(failed.iter().any(|f| f["url"].as_str().unwrap().contains("/missing") && f["status"] == 404), "{page}");
+
+        // A new page starts with empty lists.
+        fs::write(base.join("ws/calm.html"), "<title>Calm</title>").unwrap();
+        ok(&mut t, "browser_open", json!({"url": file(&base.join("ws/calm.html"))}));
+        let calm = ok(&mut t, "browser_inspect", json!({}));
+        assert_eq!((&calm["console_errors"], &calm["failed_requests"], &calm["canvas"]), (&json!([]), &json!([]), &Value::Null), "{calm}");
+
+        let shot = ok(&mut t, "browser_screenshot", json!({}));
+        assert_eq!(shot["image_sent_to_model"], false);
+        let image_ref = shot["image_ref"].as_str().unwrap().to_string();
+        let err: Value = serde_json::from_str(&run(&mut t, "read", json!({"path": image_ref}), false).0.unwrap_err()).unwrap();
+        assert_eq!((err["error"].as_str(), err["width"].as_u64().is_some_and(|w| w > 0)), (Some("IMAGE_NOT_SUPPORTED"), true), "{err}");
+
+        t.set_vision(true);
+        assert_eq!(ok(&mut t, "browser_screenshot", json!({}))["image_sent_to_model"], true);
+        let seen = ok(&mut t, "read", json!({"path": image_ref}));
+        assert_eq!(bribey_providers::image::attached(seen["image_id"].as_str().unwrap()).len(), 1, "{seen}");
+
+        // Every call left a line, without query strings.
+        let runs: Vec<_> = fs::read_dir(base.join("ws/runs")).unwrap().flatten().collect();
+        let log = fs::read_to_string(runs[0].path().join("browser.jsonl")).unwrap();
+        let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 6, "{log}");
+        assert_eq!((lines[0]["action"].as_str(), lines[0]["result"].as_str()), (Some("browser_open"), Some("OK")));
+        assert!(!log.contains("hunter2"), "{log}");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn each_failure_gets_the_code_for_its_cause() {
+        for (message, code) in [
+            ("the page did not load: net::ERR_CONNECTION_REFUSED", "LOAD_FAILED"),
+            ("the script failed: Error: permission denied, did not", "SCRIPT_ERROR"),
+            ("the browser did not answer in time", "TIMEOUT"),
+            ("the user did not approve this (ask mode); not run", "DENIED"),
+            ("refused by policy: fetch is not allowed in browser_eval", "REFUSED"),
+            ("unknown key: use an arrow key", "BAD_ARGS"),
+        ] {
+            assert_eq!(classify(message).0, code, "{message}");
+        }
+    }
+
+    /// The same two causes from real calls, so a reworded message cannot slip past the table.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_closed_port_and_a_refusal_are_not_timeouts() {
+        if !has_browser() {
+            eprintln!("SKIPPED: no browser installed");
+            return;
+        }
+        let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, mut t) = project("codes");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        for (yes, code) in [(false, "DENIED"), (true, "LOAD_FAILED")] {
+            let out = run(&mut t, "browser_open", json!({"url": format!("http://{closed}/")}), yes).0.unwrap_err();
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error"], code, "{out}");
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_browser_error_has_a_code_and_a_next_step_and_is_logged() {
+        let (base, mut t) = project("errors");
+        let err: Value = serde_json::from_str(&run(&mut t, "browser_inspect", json!({}), true).0.unwrap_err()).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(err["error"], "NO_PAGE", "{err}");
+        }
+        assert!(err["next"].is_string() && err["message"].is_string());
+        fs::remove_dir_all(base).unwrap();
     }
 }

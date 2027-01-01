@@ -169,12 +169,15 @@ fn usage_only(reply: Option<&Reply>) -> Reply {
 fn run_one(model: &mut dyn Model, scope: &Scope, prompt: &str, cap: u32) -> Done {
     let mut done = Done { answer: Ok(String::new()), outcome: "answered", steps: 0, replies: Vec::new() };
     let env = Rc::new(RefCell::new(Env {
+        vision: model.accepts_images(),
         root: scope.root.clone(),
         contract: scope.contract.clone(),
         read_only: true,
         check_timeout: scope.check_timeout,
         max_search_hits: 30,
         cancel: scope.cancel.clone(),
+        lint: Ok(Default::default()),
+        first_check: None,
     }));
     let policy = Rc::new(Policy { mode: Mode::Plan, rules: scope.rules.clone(), log: scope.log.clone() });
     // The same gated tools as the lead, minus everything that is not a read: the rest does not exist here.

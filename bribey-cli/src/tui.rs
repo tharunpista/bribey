@@ -1045,7 +1045,7 @@ fn finish_turn(app: &mut App, answer: Answer, question: &str) {
         app.totals.cost.add_reply(&model, r);
     });
     match answer.result {
-        Ok((reply, took, shown, served_by)) => {
+        Ok((reply, took, _, served_by)) => {
             app.totals.add(&reply);
             app.totals.cost.add_reply(&model, &reply);
             let counts = match (reply.prompt_tokens, reply.completion_tokens) {
@@ -1055,12 +1055,8 @@ fn finish_turn(app: &mut App, answer: Answer, question: &str) {
             app.history.push(Message { role: Role::User, content: question.to_string() });
             app.history.push(Message { role: Role::Assistant, content: reply.text.clone() });
             app.entries.push(Entry { who: Who::Reply(app.profile.name.clone()), text: reply.text });
-            // Show the model that really answered when the provider reports it, next to the one requested.
-            let served = match served_by {
-                Some(s) if s != shown => format!("requested {shown}, served by {s}"),
-                Some(s) => format!("served by {s}"),
-                None => shown.clone(),
-            };
+            // Show the model that really answered, as the reply reports it, next to the one requested.
+            let served = app.profile.served_line(served_by.as_deref());
             app.note(&format!("{} · {served} · {counts} · {:.1}s · {}", app.profile.name, took.as_secs_f64(), app.totals.line()));
             save_session(app);
         }

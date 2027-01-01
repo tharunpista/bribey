@@ -16,6 +16,7 @@ use bribey_core::{Message, Model, ModelError, Reply, Role, ToolCall, ToolSpec};
 pub mod asr;
 pub mod catalog;
 pub mod direct;
+pub mod image;
 pub mod keys;
 pub mod probe;
 pub mod secret_scan;
@@ -75,6 +76,8 @@ pub struct Profile {
     pub reasoning_effort: Option<String>,
     /// Upper bound on output tokens for this route. The caller's budget still applies when smaller.
     pub max_output_tokens: Option<u32>,
+    /// The endpoint takes images. Off unless the catalog says so.
+    pub vision: bool,
 }
 
 pub use bribey_core::model::{classify_status, classify_transport, ErrorKind};
@@ -116,6 +119,11 @@ impl Default for Retry {
 }
 
 impl Profile {
+    /// Whether an image can reach the model: only the two HTTP wires can carry one.
+    pub fn accepts_images(&self) -> bool {
+        self.vision && matches!(self.wire, Wire::OpenAi | Wire::Anthropic)
+    }
+
     /// Presence check only. Never makes a network call, except a TCP connect for local routes.
     pub fn ready(&self) -> Result<String, String> {
         if self.unverified {
@@ -231,6 +239,33 @@ impl Profile {
     /// The model picked for a CLI route; None for the CLI's own default. A leading `-` would read as a flag.
     pub fn chosen_model(&self) -> Option<&str> {
         Some(self.model.as_str()).filter(|m| !m.is_empty() && !m.ends_with("-cli-default") && !m.starts_with('-'))
+    }
+
+    /// The model name to print for this route. A CLI default is a placeholder, not a model.
+    pub fn model_label(&self) -> &str {
+        if self.access == Access::Subscription && self.chosen_model().is_none() { "CLI default (not pinned)" } else { &self.model }
+    }
+
+    /// The model this route's request names; None when no model flag is sent.
+    fn requested(&self) -> Option<&str> {
+        match self.wire {
+            _ if self.access == Access::Local => Some(&self.model),
+            Wire::GenericCli if !self.is_agy() => None,
+            _ => self.chosen_model(),
+        }
+    }
+
+    /// "requested X, served by Y", with the mismatch marked. Y is only ever what the reply reported.
+    pub fn served_line(&self, served_by: Option<&str>) -> String {
+        let asked = self.requested();
+        let label = asked.unwrap_or("CLI default (not pinned)");
+        // `model = name` is the catalog's placeholder for "whatever the local server loaded".
+        let asked = asked.filter(|a| !(self.access == Access::Local && *a == self.name));
+        match served_by {
+            Some(s) if asked.is_some_and(|a| !same_model(self.wire, a, s)) => format!("requested {label}, served by {s} (mismatch)"),
+            Some(s) => format!("requested {label}, served by {s}"),
+            None => format!("requested {label}, served by: not reported by {}", self.name),
+        }
     }
 
     /// The models a signed-in subscription CLI offers. Claude has no list command, so its aliases are returned.
@@ -376,6 +411,15 @@ impl Profile {
             Access::Subscription => "run `codex login` and choose ChatGPT sign-in".into(),
         }
     }
+}
+
+/// The same model: equal, or the served id only adds a date or version digits. A Claude CLI alias ("sonnet") is one
+/// segment of the served id. `[1m]` is a context-size suffix, not part of the name.
+fn same_model(wire: Wire, asked: &str, served: &str) -> bool {
+    let plain = |m: &str| m.split('[').next().unwrap_or_default().to_ascii_lowercase();
+    let (asked, served) = (plain(asked), plain(served));
+    let dated = served.strip_prefix(&asked).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    asked == served || dated || (wire == Wire::ClaudeCli && !asked.contains('-') && served.split('-').any(|part| part == asked))
 }
 
 /// `codex debug models`: the slugs the CLI itself shows in its picker.
@@ -751,7 +795,7 @@ pub struct ProviderModel {
     pub json_actions: bool,
     /// Retry policy for HTTP calls. CLI calls are not retried: each one is a full model run.
     pub retry: Retry,
-    /// The model that actually answered, when the provider says so (the claude CLI reports it). None otherwise.
+    /// The model that actually answered, when the reply says so (claude CLI, HTTP APIs). None otherwise.
     pub served_by: Option<String>,
     /// Set to true from any thread to stop the call in flight: the connection is closed, the CLI's process group is
     /// killed, or local generation returns. Share the same flag with `Limits::cancel`.
@@ -850,7 +894,7 @@ impl ProviderModel {
     /// HTTP POST with bounded exponential backoff for retryable failures only.
     fn http_post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> Result<Value, Failure> {
         // Checked once, before any attempt: a refused body is never sent, not even on retry.
-        if let Some(kind) = secret_scan::scan(&body.to_string(), &secret_scan::loaded_secrets()) {
+        if let Some(kind) = secret_scan::scan(&image::without_data(body.to_string()), &secret_scan::loaded_secrets()) {
             return Err(Failure::new(
                 ErrorKind::Other,
                 format!("refusing to send: the request contains {kind}; remove it from the prompt and try again"),
@@ -892,6 +936,18 @@ impl Model for ProviderModel {
         matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic)
     }
 
+    fn accepts_images(&self) -> bool {
+        self.profile.accepts_images()
+    }
+
+    fn requested_model(&self) -> Option<String> {
+        Some(self.profile.requested().unwrap_or("cli-default").to_string())
+    }
+
+    fn served_by(&self) -> Option<String> {
+        self.served_by.clone()
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
@@ -905,17 +961,18 @@ impl Model for ProviderModel {
         let max_tokens = p.max_output_tokens.map_or(max_tokens, |cap| cap.min(max_tokens));
         match p.wire {
             Wire::OpenAi => {
-                let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": role_name(m.role), "content": m.content})).collect();
+                let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
                 let mut headers = Vec::new();
                 headers.extend(p.auth_headers()?);
                 let body = openai_body(&p.model, msgs, max_tokens, self.json_actions, tools, p.reasoning_effort.as_deref());
                 let d = self.http_post(&endpoint(&p.url, "/chat/completions"), &body, &headers)?;
+                self.served_by = d["model"].as_str().map(String::from);
                 Ok(parse_openai(&d)?)
             }
             Wire::Anthropic => {
                 let system: String = messages.iter().filter(|m| m.role == Role::System).map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
                 let turns: Vec<Value> = messages.iter().filter(|m| m.role != Role::System)
-                    .map(|m| json!({"role": role_name(m.role), "content": m.content})).collect();
+                    .map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
                 let mut body = json!({"model": p.model, "max_tokens": max_tokens, "messages": turns});
                 if !system.is_empty() {
                     body["system"] = json!(system);
@@ -926,6 +983,7 @@ impl Model for ProviderModel {
                 let mut headers = p.auth_headers()?;
                 headers.push(("anthropic-version", "2023-06-01".into()));
                 let d = self.http_post(&format!("{}/messages", p.url.trim_end_matches('/')), &body, &headers)?;
+                self.served_by = d["model"].as_str().map(String::from);
                 Ok(parse_anthropic(&d)?)
             }
             Wire::ClaudeCli => {
@@ -991,6 +1049,20 @@ impl Model for ProviderModel {
     }
 }
 
+/// A message's content on an HTTP wire: its text, plus the images a tool result in it names.
+fn content(p: &Profile, m: &Message) -> Value {
+    let images = if m.role == Role::User && p.accepts_images() { image::attached(&m.content) } else { Vec::new() };
+    if images.is_empty() {
+        return json!(m.content);
+    }
+    let mut blocks = vec![json!({"type": "text", "text": m.content})];
+    blocks.extend(images.iter().map(|i| match p.wire {
+        Wire::Anthropic => json!({"type": "image", "source": {"type": "base64", "media_type": i.media_type, "data": i.data}}),
+        _ => json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", i.media_type, i.data)}}),
+    }));
+    Value::Array(blocks)
+}
+
 /// A reply that carries only text, with no usage or cost reported.
 fn text_reply(text: &str) -> Reply {
     Reply { text: text.to_string(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None }
@@ -1013,8 +1085,50 @@ mod tests {
             name: "t".into(), access, wire, model: "m".into(), url: "http://127.0.0.1:9".into(), key_env: String::new(),
             auth_header: String::new(), token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0,
             bin: String::new(), args: vec![], login: vec![], auth_file: String::new(), status: vec![], hint: String::new(), unverified: false,
-            reasoning_effort: None, max_output_tokens: None,
+            reasoning_effort: None, max_output_tokens: None, vision: false,
         }
+    }
+
+    #[test]
+    fn only_a_vision_http_route_gets_the_image_block() {
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        png.extend(b"IHDR");
+        png.extend([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        let out: Value = serde_json::from_str(&image::read("a.png", &png, true).unwrap()).unwrap();
+        let message = Message { role: Role::User, content: format!("Result of read: {out}") };
+        let mut p = profile(Access::Api, Wire::OpenAi);
+        assert!(content(&p, &message).is_string(), "vision is off by default");
+        p.vision = true;
+        assert!(content(&p, &message)[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+        assert!(content(&p, &Message { role: Role::Assistant, ..message.clone() }).is_string());
+        p.wire = Wire::Anthropic;
+        assert_eq!(content(&p, &message)[1]["source"]["media_type"], "image/png");
+        p.wire = Wire::ClaudeCli;
+        assert!(content(&p, &message).is_string() && !p.accepts_images());
+    }
+
+    #[test]
+    fn a_mismatch_is_a_different_model_not_a_longer_spelling() {
+        for (wire, asked, served, same) in [
+            (Wire::ClaudeCli, "sonnet", "claude-sonnet-5-6", true),
+            (Wire::ClaudeCli, "sonnet[1m]", "claude-sonnet-5-6", true),
+            (Wire::ClaudeCli, "sonnet", "claude-haiku-5-5", false),
+            (Wire::OpenAi, "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14", true),
+            (Wire::Anthropic, "claude-sonnet-5-6", "claude-sonnet-5-6-20260101", true),
+            (Wire::OpenAi, "gpt-5", "gpt-5-mini", false),
+        ] {
+            assert_eq!(same_model(wire, asked, served), same, "{asked} / {served}");
+        }
+    }
+
+    #[test]
+    fn a_local_route_reports_what_was_sent_and_the_placeholder_is_never_a_mismatch() {
+        let mut p = profile(Access::Local, Wire::OpenAi);
+        (p.name, p.model) = ("local".into(), "local".into());
+        assert_eq!(p.served_line(Some("qwen.gguf")), "requested local, served by qwen.gguf");
+        p.model = "a".into();
+        assert_eq!(p.served_line(Some("a")), "requested a, served by a");
+        assert_eq!(p.served_line(Some("b")), "requested a, served by b (mismatch)");
     }
 
     #[test]
@@ -1264,7 +1378,7 @@ mod cancel_tests {
         Profile {
             name: "t".into(), access, wire, model: "m".into(), url, key_env: String::new(), auth_header: String::new(),
             token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, bin, args: vec![], login: vec![],
-            auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None,
+            auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
         }
     }
 
