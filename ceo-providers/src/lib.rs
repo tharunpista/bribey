@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod direct;
 pub mod keys;
 pub mod probe;
+pub mod secret_scan;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -841,6 +842,13 @@ impl ProviderModel {
 
     /// HTTP POST with bounded exponential backoff for retryable failures only.
     fn http_post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> Result<Value, Failure> {
+        // Checked once, before any attempt: a refused body is never sent, not even on retry.
+        if let Some(kind) = secret_scan::scan(&body.to_string(), &secret_scan::loaded_secrets()) {
+            return Err(Failure::new(
+                ErrorKind::Other,
+                format!("refusing to send: the request contains {kind}; remove it from the prompt and try again"),
+            ));
+        }
         let mut attempt = 1;
         loop {
             match self.http_post_once(url, body, headers) {
