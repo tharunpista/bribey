@@ -419,6 +419,33 @@ fn sandbox_tmp(root: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The temp folder of one sandboxed check outside Linux. Dropped when the check has ended, it removes that folder and
+/// `target/` when this check created it and it is empty, so no check leaves `target/.ceo-tmp` behind in the project.
+#[cfg(not(target_os = "linux"))]
+struct ScratchTmp {
+    dir: PathBuf,
+    made_target: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ScratchTmp {
+    fn make(root: &Path) -> std::io::Result<Self> {
+        let made_target = !fs::canonicalize(root)?.join("target").exists();
+        Ok(Self { dir: sandbox_tmp(root)?, made_target })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for ScratchTmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        if let (true, Some(target)) = (self.made_target, self.dir.parent()) {
+            // Fails, harmlessly, if the check left anything else in target/.
+            let _ = fs::remove_dir(target);
+        }
+    }
+}
+
 // Unit-test builds of this crate start allowed, so tests run on hosts without bubblewrap. Release builds start refused.
 static ALLOW_UNSANDBOXED: AtomicBool = AtomicBool::new(cfg!(test));
 
@@ -583,15 +610,18 @@ fn spawn_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBoo
         command.env("TMPDIR", tmp.path()).env("HOME", tmp.path());
     }
     #[cfg(not(target_os = "linux"))]
-    if sandboxed {
-        match sandbox_tmp(root) {
-            Ok(tmp) => {
-                scratch_env(&mut command, &tmp);
-                command.env("TMPDIR", tmp)
+    let _scratch = if sandboxed {
+        match ScratchTmp::make(root) {
+            Ok(s) => {
+                scratch_env(&mut command, &s.dir);
+                command.env("TMPDIR", &s.dir);
+                Some(s)
             }
             Err(e) => return fail(format!("cannot sandbox: {e}")),
-        };
-    }
+        }
+    } else {
+        None
+    };
     if lint {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         if let Some(rustup) = std::env::var_os("RUSTUP_HOME").or_else(|| home.map(|h| PathBuf::from(h).join(".rustup").into())) {
@@ -898,19 +928,31 @@ mod tests {
         assert!(stat.is_empty() || stat.contains(") Z "), "grandchild still running: {stat}");
     }
 
-    // Unix only: the check runs `env` and asserts HOME is the staged copy, as Unix shells report it.
-    #[cfg(unix)]
     #[test]
     fn checks_see_only_the_allowlisted_environment() {
         // The parent has a key set; the check must not see it.
         std::env::set_var("OPENAI_API_KEY", "sk-test-should-not-leak");
         let root = scratch("env");
-        let r = run_one(&["env".into()], &root, Duration::from_secs(10), &Default::default());
+        // Each platform's own command that prints its environment.
+        // Windows: under the AppContainer a bare `set` lists only part of the block, so the names the test needs are
+        // printed one by one. `set NAME` prints nothing when NAME is absent, and `set OPENAI` would show a leaked key.
+        let printer: Vec<String> = if cfg!(windows) {
+            vec!["cmd".into(), "/C".into(), "set HOME & set PYTHONDONTWRITEBYTECODE & set PATH & set OPENAI & echo end".into()]
+        } else {
+            vec!["env".into()]
+        };
+        let r = run_one(&printer, &root, Duration::from_secs(10), &Default::default());
         assert_eq!(r.code, Some(0));
         assert!(!r.output.contains("OPENAI_API_KEY"), "{}", r.output);
         assert!(!r.output.contains("sk-test"), "{}", r.output);
-        // A sandboxed Linux check gets its temp folder as HOME, so tool caches are not counted as the model's files.
-        let home = if cfg!(target_os = "linux") && sandbox_mode() != "none" { "HOME=/tmp/bribey-".into() } else { format!("HOME={}", root.display()) };
+        // A confined check gets its own temp folder as HOME, so tool caches are not counted as the model's files.
+        let home = if cfg!(target_os = "linux") && sandbox_mode() != "none" {
+            "HOME=/tmp/bribey-".into()
+        } else if cfg!(windows) && sandbox_mode() != "none" {
+            format!("HOME={}", fs::canonicalize(&root).unwrap().join("target").join(".ceo-tmp").display())
+        } else {
+            format!("HOME={}", root.display())
+        };
         assert!(r.output.contains(&home), "{}", r.output);
         assert!(r.output.contains("PYTHONDONTWRITEBYTECODE=1"), "{}", r.output);
         let _ = fs::remove_dir_all(&root);

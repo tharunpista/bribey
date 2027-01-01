@@ -678,8 +678,6 @@ mod tests {
         root
     }
 
-    // Unix only: the assertions match '/' paths in the notes; Windows paths differ.
-    #[cfg(unix)]
     #[test]
     fn notes_come_from_parents_root_first_up_to_home() {
         let root = tree("parents");
@@ -688,7 +686,9 @@ mod tests {
         fs::write(root.join("a/b/AGENTS.md"), "shadowed").unwrap();
         let notes = project_notes(&root.join("a/b"), Some(&root), NOTES_CAP);
         assert!(notes.find("from-root").unwrap() < notes.find("from-leaf").unwrap(), "{notes}");
-        assert!(notes.contains("a/b/BRIBEY.md\">") && !notes.contains("shadowed"));
+        // The path is printed with the OS separator, so build it from components.
+        let leaf_note = format!("{}\">", Path::new("a").join("b").join("BRIBEY.md").display());
+        assert!(notes.contains(&leaf_note) && !notes.contains("shadowed"), "{notes}");
         assert!(!project_notes(&root.join("a/b"), Some(&root.join("a")), NOTES_CAP).contains("from-root"));
         assert!(!project_notes(&root.join("a/b"), None, NOTES_CAP).contains("from-root"));
         fs::remove_dir_all(&root).unwrap();
@@ -759,8 +759,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    // Only the Unix-only denied-check test builds it.
-    #[cfg_attr(not(unix), allow(dead_code))]
     struct Finishes(u32);
 
     impl Model for Finishes {
@@ -771,20 +769,31 @@ mod tests {
         }
     }
 
-    // Unix only: the check runs `touch`, and the audit log matches '/' paths.
-    #[cfg(unix)]
+    /// A check that creates `path` when it runs, with the rule that matches it and the text the audit log records.
+    fn creating_check(path: &Path) -> (Vec<String>, &'static str, String) {
+        let p = path.display().to_string();
+        if cfg!(windows) {
+            // `copy NUL` creates an empty file, as `touch` does on Unix.
+            (["cmd", "/C", "copy", "NUL", &p].map(String::from).to_vec(), "cmd /C copy *", format!("cmd /C copy NUL {p}"))
+        } else {
+            (["touch", &p].map(String::from).to_vec(), "touch *", format!("touch {p}"))
+        }
+    }
+
     #[test]
     fn a_denied_check_does_not_run_on_finish() {
         let root = tree("check");
         let source = root.join("a");
         fs::create_dir_all(source.join(".bribey")).unwrap();
-        fs::write(source.join(".bribey/permissions.toml"), "[[rule]]\naction = \"check\"\npattern = \"touch *\"\neffect = \"deny\"\n").unwrap();
         let ran = root.join("ran");
+        let (argv, pattern, audited) = creating_check(&ran);
+        let rule = format!("[[rule]]\naction = \"check\"\npattern = \"{pattern}\"\neffect = \"deny\"\n");
+        fs::write(source.join(".bribey/permissions.toml"), rule).unwrap();
         let spec = TaskSpec {
             goal: "g".into(),
             source,
             scratch: root.join("scratch"),
-            contract: Contract { checks: vec![vec!["touch".into(), ran.display().to_string()]], ..Default::default() },
+            contract: Contract { checks: vec![argv], ..Default::default() },
             limits: Limits::default(),
             apply: false,
             allow_delete: false,
@@ -803,8 +812,10 @@ mod tests {
         // Nor is the project copied and left behind.
         assert!(!spec.scratch.exists());
         let log = fs::read_to_string(permission::home().unwrap().join("audit.log")).unwrap();
-        let target = format!("touch {}", ran.display());
-        assert!(log.lines().any(|l| l.contains(&target) && l.contains(r#""decision":"deny""#)), "{log}");
+        // The log is JSON, so Windows backslashes in the path appear escaped.
+        let quoted = serde_json::to_string(&audited).unwrap();
+        let escaped = &quoted[1..quoted.len() - 1];
+        assert!(log.lines().any(|l| l.contains(escaped) && l.contains(r#""decision":"deny""#)), "{log}");
         fs::remove_dir_all(&root).unwrap();
     }
 

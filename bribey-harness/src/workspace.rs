@@ -262,20 +262,37 @@ mod tests {
         }
     }
 
-    /// A whole applying run whose only check is `script`, over a source that already holds a symlink.
-    fn run_with_check(name: &str, script: &str) -> (crate::TaskReport, std::path::PathBuf) {
+    /// Creates a symlink at `link` pointing at `target` (relative to `link`'s folder), where the OS allows it.
+    fn make_symlink(target: &str, link: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link);
+    }
+
+    /// Why this machine cannot create symlinks, or None when it can (Windows needs Developer Mode or admin).
+    fn symlink_refusal(dir: &std::path::Path) -> Option<String> {
+        let _ = fs::create_dir_all(dir);
+        fs::write(dir.join("probe-target"), "").ok()?;
+        let made = make_symlink("probe-target", &dir.join("probe-link"));
+        let _ = fs::remove_file(dir.join("probe-link"));
+        let _ = fs::remove_file(dir.join("probe-target"));
+        made.err().map(|e| e.to_string())
+    }
+
+    /// A whole applying run whose checks are `check`, over a source that already holds a symlink.
+    fn run_with_check(name: &str, check: Vec<String>) -> (crate::TaskReport, std::path::PathBuf) {
         let base = std::env::temp_dir().join(format!("ceo-ws-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let source = base.join("source");
         fs::create_dir_all(source.join("src")).unwrap();
         fs::write(source.join("src/a.txt"), "old\n").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("a.txt", source.join("src/existing")).unwrap();
+        make_symlink("a.txt", &source.join("src/existing")).unwrap();
         let spec = crate::TaskSpec {
             goal: "change old to new".into(),
             source: source.clone(),
             contract: crate::Contract {
-                checks: vec![vec!["sh".into(), "-c".into(), script.into()]],
+                checks: vec![check],
                 allowed: vec!["src".into()],
                 protected: vec![],
                 require_change: true,
@@ -299,11 +316,22 @@ mod tests {
         (crate::run_task(&spec, &mut model, &[], &mut crate::DenyAll).unwrap(), source)
     }
 
-    // Unix only: creating symlinks on Windows needs Developer Mode or admin, which the runner does not grant.
-    #[cfg(unix)]
     #[test]
     fn candidate_with_a_symlink_is_not_applied() {
-        let (report, source) = run_with_check("linked", "ln -sfn /etc/hostname src/link.txt");
+        let probe = std::env::temp_dir().join(format!("ceo-ws-symlink-probe-{}", std::process::id()));
+        if let Some(why) = symlink_refusal(&probe) {
+            let _ = fs::remove_dir_all(&probe);
+            eprintln!("SKIPPED candidate_with_a_symlink_is_not_applied: this machine cannot create symlinks ({why})");
+            return;
+        }
+        let _ = fs::remove_dir_all(&probe);
+        // The check makes the symlink in the staged copy: `ln` on Unix, `mklink` (a cmd builtin) on Windows.
+        let check: Vec<String> = if cfg!(windows) {
+            ["cmd", "/C", "mklink", "src\\link.txt", "a.txt"].map(String::from).to_vec()
+        } else {
+            ["sh", "-c", "ln -sfn /etc/hostname src/link.txt"].map(String::from).to_vec()
+        };
+        let (report, source) = run_with_check("linked", check);
         assert!(matches!(report.outcome, bribey_core::Outcome::NotDone(_)), "{:?}", report.outcome);
         assert!(report.manifest.contains_key("symlink:src/link.txt"), "{:?}", report.manifest);
         assert!(report.applied.is_empty());
@@ -315,7 +343,7 @@ mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "uses Git for Windows sh/true, which fail DLL init inside the AppContainer (exit 0xC0000142); rewrite the fixture to cmd/powershell to run it")]
     fn symlink_already_in_the_source_does_not_block_apply() {
-        let (report, source) = run_with_check("kept", "true");
+        let (report, source) = run_with_check("kept", ["sh", "-c", "true"].map(String::from).to_vec());
         assert_eq!(report.outcome, bribey_core::Outcome::Done);
         assert_eq!(report.applied, vec!["src/a.txt".to_string()]);
         let _ = fs::remove_dir_all(source.parent().unwrap());
