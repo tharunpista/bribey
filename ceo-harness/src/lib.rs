@@ -12,6 +12,7 @@
 //! background shell jobs that outlive one chat turn
 //! sandbox    confinement for the shell and checks: Landlock+seccomp, Seatbelt, or a Windows Job Object
 //! plugins    tools from plugin.toml folders, project ones only when trusted
+//! winshell   the user's opt-in to an unconfined shell on Windows
 //! permission allow, ask or deny for every model action, and the audit log
 //! run        one task end to end
 //! subagents  read-only research jobs, shared by chat and coding runs, in parallel for the latter
@@ -36,6 +37,7 @@ pub mod skills;
 pub mod subagents;
 pub mod tools;
 pub mod verify;
+pub mod winshell;
 pub mod workspace;
 
 pub use approval::{Approver, DenyAll, TerminalApprover};

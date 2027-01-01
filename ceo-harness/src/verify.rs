@@ -223,7 +223,7 @@ pub fn sandbox_mode() -> &'static str {
 /// command may write. Without LOCALAPPDATA the AppContainer launch fails.
 #[cfg(windows)]
 pub(crate) fn scratch_env(command: &mut Command, scratch: &Path) {
-    command.env("TEMP", scratch).env("TMP", scratch).env("USERPROFILE", scratch).env("HOME", scratch).env("LOCALAPPDATA", scratch);
+    command.env("TEMP", scratch).env("TMP", scratch).env("HOME", scratch).env("LOCALAPPDATA", scratch);
 }
 
 #[cfg(not(windows))]
@@ -253,10 +253,11 @@ pub fn allow_unsandboxed() {
     ALLOW_UNSANDBOXED.store(true, Ordering::SeqCst);
 }
 
-/// One line for `doctor`: the platform, its sandbox, and the tools that cannot run without one. The shell tools
-/// have no fallback; checks can be allowed by the user.
+/// One line for `doctor`: the platform, its sandbox, and the tools that cannot run without one. Without one the
+/// shell tools run only under the Windows opt-in (`winshell`); checks can be allowed by the user.
 pub fn platform_line(mode: &str) -> String {
     let off = match mode {
+        "none" if crate::winshell::unconfined() => "disabled: plugin tools; run_check needs --allow-unsandboxed-checks; shell tools are on with no file or network confinement",
         "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (the AppContainer self-test did not pass)",
         "none" => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks",
         // Plugins are only wired up on Linux (plugins.rs).
@@ -331,11 +332,15 @@ pub(crate) fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
         .collect();
     env.push(("HOME".into(), root.as_os_str().to_os_string()));
     env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
-    // Windows programs fail to start without these.
+    // Windows programs fail to start without these. USERPROFILE is deliberately not passed: it would expose the real
+    // profile (ssh keys, package-manager tokens) to repository code. RUSTUP_HOME and CARGO_HOME are passed explicitly.
     #[cfg(windows)]
     {
-        env.extend(["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP"].iter().filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))));
-        env.push(("USERPROFILE".into(), root.as_os_str().to_os_string()));
+        env.extend(
+            ["SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP", "COMSPEC", "RUSTUP_HOME"]
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
+        );
     }
     env
 }
@@ -351,6 +356,12 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
     if argv.is_empty() {
         return fail("empty check".into());
     }
+    // Windows: resolve the program through PATHEXT (npm -> npm.cmd) and apply its python3/sh fallbacks. Unix: unchanged.
+    let resolved = match ceo_providers::program::check_argv(argv) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let argv = &resolved[..];
     // The single place a check is spawned, so the refusal lives here.
     if let Err(e) = check_gate() {
         return fail(e);
@@ -583,7 +594,8 @@ mod tests {
         } else if cfg!(target_os = "macos") {
             assert!(platform_line("seatbelt").ends_with("sandbox: seatbelt; disabled: plugin tools"));
         } else {
-            assert!(line.contains("sandbox: none; disabled: shell, shell_output, shell_stop"), "{line}");
+            // This crate's Windows tests run with the shell opt-in on.
+            assert!(line.contains("sandbox: none; disabled: plugin tools"), "{line}");
         }
     }
 
@@ -599,10 +611,13 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let (flag, pid_file) = (cancel.clone(), dir.join("pid"));
         let watcher = thread::spawn(move || {
+            // Bounded: a check that never starts must fail the test, not hang it.
+            let started = Instant::now();
             let pid = loop {
                 if let Ok(Ok(pid)) = fs::read_to_string(&pid_file).map(|s| s.trim().parse::<i32>()) {
                     break pid;
                 }
+                assert!(started.elapsed() < Duration::from_secs(30), "the check never wrote its pid");
                 thread::sleep(Duration::from_millis(5));
             };
             let asked = Instant::now();

@@ -281,17 +281,15 @@ fn env_value(command: &Command, key: &str) -> Option<OsString> {
     command.get_envs().find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key)).and_then(|(_, v)| v.map(ToOwned::to_owned))
 }
 
-/// The folders a run may read besides its own scratch: the program's folder, and the cargo and rustup folders that
-/// the command's environment names. The Windows system folder is skipped: AppContainer tokens can already read it.
+/// The folders a run may read besides its own scratch: the program's folder and cargo's `bin`. The Windows system
+/// folder is skipped, since AppContainer tokens can already read it. The registry and the rustup toolchains are not
+/// granted: their ACL edit walks thousands of files on every run (about 40 s), so checks that need them do not run
+/// confined yet.
 fn read_folders(program: &Path, command: &Command) -> Vec<PathBuf> {
     let system = std::env::var_os("SystemRoot").map(|s| PathBuf::from(s).to_string_lossy().to_lowercase());
     let mut folders: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
     if let Some(cargo) = env_value(command, "CARGO_HOME") {
-        folders.push(PathBuf::from(&cargo).join("bin"));
-        folders.push(PathBuf::from(&cargo).join("registry"));
-    }
-    if let Some(rustup) = env_value(command, "RUSTUP_HOME") {
-        folders.push(PathBuf::from(rustup).join("toolchains"));
+        folders.push(PathBuf::from(cargo).join("bin"));
     }
     folders.retain(|f| f.is_dir() && !system.as_ref().is_some_and(|s| f.to_string_lossy().to_lowercase().starts_with(s.as_str())));
     folders.sort();

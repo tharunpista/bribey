@@ -9,7 +9,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use ceo_providers::route::{self, Candidate, Choice, SpecialistChoice, Tier as ModelTier};
+
 use super::specialists::Specialist;
+use crate::approval::Approver;
 use super::work::{check_request, Tier};
 
 /// Used when `prices.toml` is absent. `model` entries take their input price from `crate::cost`.
@@ -74,6 +77,32 @@ impl Estimates {
         let per_million = self.per_million(tier).ok_or_else(|| format!("the price of the {tier:?} tier is unknown"))?;
         Ok(request.len().div_ceil(4) as f64 * per_million / 1e6)
     }
+}
+
+/// The capability a work tier needs, as ranked in ceo-providers' `tiers.toml`.
+pub fn model_tier(tier: Tier) -> ModelTier {
+    match tier {
+        Tier::Local => ModelTier::Local,
+        Tier::Standard => ModelTier::Strong,
+        Tier::High => ModelTier::Top,
+    }
+}
+
+/// The cheapest ready route for a work tier, priced from `crate::cost`.
+pub fn find_specialist(tier: Tier, candidates: &[Candidate], cache: &ceo_providers::probe::Cache, now: u64) -> SpecialistChoice {
+    // A 1,000-token request, as in `per_million`.
+    let price = |model: &str| crate::cost::price(model, crate::cost::Usage { input: 1000, ..Default::default() }).usd;
+    route::pick_specialist(model_tier(tier), candidates, cache, now, price)
+}
+
+/// The route a specialist runs on. A higher tier than asked for is used only when the approver says yes.
+pub fn specialist_route(found: SpecialistChoice, approver: &mut dyn Approver) -> Result<Choice, String> {
+    if let Some(pick) = found.pick {
+        return Ok(pick);
+    }
+    let offer = found.offer.ok_or("no ready model meets this tier")?;
+    let question = format!("No ready model at this tier. Use the higher one instead? {}", offer.reason);
+    if approver.approve(&question) { Ok(offer) } else { Err("the higher tier was not approved".into()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -223,5 +252,32 @@ mod tests {
         assert_eq!(Estimates::load(&dir).unwrap().prices_checked, "2030-01-01");
         fs::write(dir.join("prices.toml"), "garbage").unwrap();
         assert!(Estimates::load(&dir).is_err());
+    }
+}
+
+#[cfg(test)]
+mod escalation_tests {
+    use super::*;
+    use crate::approval::DenyAll;
+
+    struct Yes;
+    impl Approver for Yes {
+        fn approve(&mut self, _question: &str) -> bool {
+            true
+        }
+    }
+
+    fn offer_only() -> SpecialistChoice {
+        let profile = ceo_providers::catalog::builtin().remove(0);
+        let offer = Choice { profile, tier: ModelTier::Top, reason: "r".into(), warning: None };
+        SpecialistChoice { pick: None, offer: Some(offer) }
+    }
+
+    #[test]
+    fn a_higher_tier_is_used_only_with_approval() {
+        assert!(specialist_route(offer_only(), &mut DenyAll).is_err());
+        assert_eq!(specialist_route(offer_only(), &mut Yes).unwrap().tier, ModelTier::Top);
+        assert_eq!(model_tier(Tier::High), ModelTier::Top);
+        assert_eq!(model_tier(Tier::Standard), ModelTier::Strong);
     }
 }

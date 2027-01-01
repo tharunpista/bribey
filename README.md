@@ -17,8 +17,8 @@ Give a developer a coding agent that is:
 |---|---|---|---|
 | Builds (`cargo build`) | Tested | Compile check only | Compile check only (C code not compiled) |
 | Unit and integration tests | 360 pass (`cargo test --workspace`) | Not run | Not run |
-| Shell and checks in a sandbox | Yes (Landlock and seccomp) | Refused: no sandbox yet | Refused: no sandbox yet |
-| Background shell jobs | Yes | Refused | Refused |
+| Shell and checks in a sandbox | Yes (Landlock and seccomp) | No sandbox: refused (shell has an opt-in, below) | Refused: no sandbox yet |
+| Background shell jobs | Yes | Refused unless opted in (not run on Windows) | Refused |
 | Installer | Not built | Not built | Not built |
 | CI | Workflow written (`.github/workflows/ci.yml`), not yet run on GitHub | | |
 
@@ -156,7 +156,8 @@ Test files are protected separately: a change to one needs its own approval, and
 ## Sandbox
 
 - **Linux:** shell commands and checks run with Landlock (file access limited to the project and a scratch folder) and seccomp (no network sockets except local ones). `bribey doctor` reports the mode.
-- **macOS and Windows:** no sandbox exists yet. Shell commands and checks are refused with a message. Checks can be run without a sandbox only with `--allow-unsandboxed-checks`, which records that in the run.
+- **Windows:** no sandbox exists. Shell commands are refused unless `settings.toml` in your settings folder (`%APPDATA%\bribey`, or `BRIBEY_HOME`) has the line `windows_shell = "job-object"`. The shell then runs in a Job Object with **no file or network confinement**: it can read any file you can. Every command is asked about, allow rules included. Not yet run on Windows.
+- **No sandbox:** checks are refused with a message. Checks can be run without a sandbox only with `--allow-unsandboxed-checks`, which records that in the run.
 - `--require-sandbox` refuses to run checks when no sandbox is available.
 
 Checks run code the model may have edited. Treat an untrusted repository as untrusted code.
@@ -198,7 +199,7 @@ BRIBEY-GAPS.md      the list of what is not built yet
 
 ## Known limits
 
-- Windows and macOS are not tested, and have no sandbox, no background shell and no installer.
+- Windows and macOS are not tested and have no installer. Windows has no sandbox.
 - Local models (GGUF, in-process) do not yet use the tool format reliably; the cloud routes do.
 - Chat keeps each tool result under 1,200 tokens.
 - Esc cancels a model answer or a running check; Ctrl-C handling has not been tested in a live terminal.

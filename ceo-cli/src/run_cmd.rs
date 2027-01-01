@@ -101,11 +101,33 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     }
 }
 
+/// Windows console handler. Same rule as `on_interrupt`: the first Ctrl-C while a model call or check runs
+/// sets the cancel flag and is handled (returns TRUE); anything else returns FALSE so Windows ends the process.
+#[cfg(windows)]
+unsafe extern "system" fn on_console_ctrl(event: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    let watched = ceo_core::kernel::ACTIVE.load(Ordering::SeqCst) || ceo_harness::verify::CHECKING.load(Ordering::SeqCst) > 0;
+    // Short-circuit like on_interrupt: the flag is only touched while something is watching it.
+    if !watched {
+        return 0;
+    }
+    i32::from(CANCEL.get().is_some_and(|c| !c.swap(true, Ordering::SeqCst)))
+}
+
 pub(crate) fn cancel_on_ctrl_c() -> Arc<AtomicBool> {
     let flag = CANCEL.get_or_init(Arc::default).clone();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    // SAFETY: the handler only reads and sets atomics, so it is safe to run on Windows' console thread.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
     }
     flag
 }
