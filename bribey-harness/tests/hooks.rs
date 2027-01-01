@@ -2,14 +2,15 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bribey_core::model::{ModelError, ToolSpec};
 use bribey_core::{Limits, Message, Model, Outcome, Reply};
+use bribey_harness::hooks::{load, pending, trust};
 use bribey_harness::{run_task, Contract, DenyAll, TaskReport, TaskSpec};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const WRITE: &str = r#"{"tool":"write","args":{"path":"made.txt","content":"new"}}"#;
 const FINISH: &str = r#"{"tool":"finish","args":{}}"#;
@@ -49,6 +50,14 @@ impl Ran {
     }
 }
 
+/// The test binary's runs share one settings folder, so grants take turns.
+fn grant(project: &Path, home: &Path) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let found = pending(project, home).unwrap().expect("hooks to trust");
+    trust(home, &found).unwrap();
+}
+
 fn run(name: &str, settings: &str, trusted: bool, script: &[&str]) -> Ran {
     run_with(name, settings, trusted, &[], script)
 }
@@ -64,8 +73,7 @@ fn run_with(name: &str, settings: &str, trusted: bool, files: &[(&str, &str)], s
         fs::write(source.join(path), text).unwrap();
     }
     if trusted {
-        let hash: String = Sha256::digest(settings.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        fs::write(source.join(".bribey/plugins-trusted"), format!("hooks {hash}\n")).unwrap();
+        grant(&source, &bribey_harness::permission::home().unwrap());
     }
     let spec = TaskSpec {
         goal: "g".into(),
@@ -180,9 +188,13 @@ fn a_hook_sees_the_step_and_args_capped_at_2_kb() {
 }
 
 #[test]
-#[should_panic(expected = "timeout_secs")]
-fn a_bad_hook_table_stops_the_run() {
-    run("bad", &hook("pre_tool", "*", &["true"], "timeout_secs = 61"), true, &[FINISH]);
+fn a_bad_hook_table_in_a_trusted_project_stops_the_run() {
+    let (project, home) = pair("bad");
+    grant(&project, &home);
+    fs::write(project.join(".bribey/settings.toml"), hook("pre_tool", "*", &["true"], "timeout_secs = 61")).unwrap();
+    assert!(load(&project, Some(&home)).err().unwrap().contains("timeout_secs"));
+    // The same file with no trust entry is only reported.
+    assert!(!runs(&project, &home.join("none")));
 }
 
 #[test]
@@ -212,4 +224,59 @@ fn a_blocked_finish_is_not_refused_by_a_stop_hook() {
     assert_eq!(r.report.outcome, Outcome::NotDone("model reports it cannot complete: no access".into()));
     assert_eq!(r.report.kernel.model_calls, 1);
     assert!(r.lines("r1/hooks.jsonl").is_empty());
+}
+
+/// (project with one stop hook, settings folder).
+fn pair(name: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("bribey-hooks-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (project, home) = (root.join("project"), root.join("home"));
+    fs::create_dir_all(project.join(".bribey")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(project.join(".bribey/settings.toml"), hook("stop", "*", &["true"], "")).unwrap();
+    (project, home)
+}
+
+fn runs(project: &Path, home: &Path) -> bool {
+    let found = load(project, Some(home)).unwrap();
+    assert_eq!(found.is_empty(), found.untrusted.is_some());
+    !found.is_empty()
+}
+
+#[test]
+fn trust_shipped_inside_the_project_does_not_count() {
+    let (project, home) = pair("archive");
+    grant(&project, &home);
+    // A real, matching entry: shipped in the project it is worth nothing.
+    let entry = fs::read_to_string(home.join("hook_trust.toml")).unwrap();
+    fs::remove_file(home.join("hook_trust.toml")).unwrap();
+    for file in ["hook_trust.toml", ".bribey/hook_trust.toml", ".bribey/plugins-trusted"] {
+        fs::write(project.join(file), &entry).unwrap();
+    }
+    assert!(!runs(&project, &home));
+    // Nor when the settings folder is pointed into the project.
+    assert!(!runs(&project, &project));
+    assert!(trust(&project, &pending(&project, &project).unwrap().unwrap()).is_err());
+    // The same entry in the user's folder counts.
+    fs::write(home.join("hook_trust.toml"), entry).unwrap();
+    assert!(runs(&project, &home));
+}
+
+#[test]
+fn changing_any_field_or_moving_the_project_ends_the_trust() {
+    let (project, home) = pair("change");
+    grant(&project, &home);
+    assert!(runs(&project, &home) && pending(&project, &home).unwrap().is_none());
+    for changed in [
+        hook("stop", "*", &["true", "x"], ""),
+        hook("pre_tool", "*", &["true"], ""),
+        hook("stop", "write", &["true"], ""),
+        hook("stop", "*", &["true"], "timeout_secs = 11"),
+        hook("stop", "*", &["true"], "") + &hook("stop", "*", &["false"], ""),
+    ] {
+        fs::write(project.join(".bribey/settings.toml"), &changed).unwrap();
+        assert!(!runs(&project, &home), "{changed}");
+    }
+    let (other, _) = pair("change-copy");
+    assert!(!runs(&other, &home));
 }

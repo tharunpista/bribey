@@ -113,6 +113,10 @@ fn ruleset(root: &Path, tmp: Option<&Path>) -> io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
 
     let root = fs::canonicalize(root)?;
+    // A command that can write the settings folder could trust hooks or rewrite the user's rules.
+    if crate::permission::home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h.starts_with(&root)) {
+        return Err(io::Error::other("refusing to make the settings folder writable to a command"));
+    }
     if let Some(home) = std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()) {
         if home.starts_with(&root) {
             return Err(io::Error::other("refusing to make the home folder, or a parent of it, writable to a check"));

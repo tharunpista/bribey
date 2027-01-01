@@ -3,15 +3,17 @@
 //! A hook is an argv run in the sandbox on the staged copy, with one JSON object on stdin:
 //! `{"event", "tool", "args", "run_id", "step"}`. Exit 0 allows, exit 2 blocks (`pre_tool`, `stop`; the first line
 //! of stdout is the reason), anything else or a timeout is a failure, which refuses a `pre_tool` call and a finish.
-//! Project hooks run only when `.bribey/plugins-trusted` has `hooks <sha256 of the project settings.toml>`.
+//! Project hooks run only when the user's `<home>/hook_trust.toml` maps the project's path to the SHA-256 of its hook
+//! definitions (event, match, argv, timeout). Only `bribey hooks trust` writes it; nothing inside a project counts.
 //
 // shortcut: they cover `run_task` (not the terminal chat), and `match` is one tool name or "*".
 // A `pre_tool` or `stop` hook fails when a file its argv names differs from the original: the model cannot edit its gate.
-// shortcut: trust covers settings.toml only, as with plugins, and the comparison does not see paths inside a `sh -c`
-// string or files a script imports.
+// shortcut: trust covers the definitions, not the scripts argv runs, and the comparison does not see paths inside a
+// `sh -c` string or files a script imports.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -106,6 +108,8 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+const TRUST_FILE: &str = "hook_trust.toml";
+
 /// The user's hooks, then the project's if trusted. A bad file that would be obeyed is an error: the run stops.
 pub fn load(project: &Path, home: Option<&Path>) -> Result<Hooks, String> {
     let mut out = Hooks::default();
@@ -114,26 +118,99 @@ pub fn load(project: &Path, home: Option<&Path>) -> Result<Hooks, String> {
             out.list = parse(&path, &text)?;
         }
     }
+    let Some((path, text)) = project_settings(project)? else { return Ok(out) };
+    let parsed = parse(&path, &text);
+    if parsed.as_ref().is_ok_and(|l| l.is_empty()) {
+        return Ok(out);
+    }
+    let trusted = match home.filter(|h| !inside(h, project)) {
+        Some(h) => trust_table(h)?.remove(&project_key(project)?),
+        None => None,
+    };
+    match (trusted, parsed) {
+        (Some(_), Err(e)) => return Err(e),
+        (Some(hash), Ok(list)) if hash.as_str() == Some(digest(&list).as_str()) => out.list.extend(list),
+        _ => {
+            out.untrusted = Some("project hooks are untrusted and do not run; to review and trust them run: bribey hooks trust".into());
+        }
+    }
+    Ok(out)
+}
+
+fn project_settings(project: &Path) -> Result<Option<(PathBuf, String)>, String> {
     let path = project.join(".bribey/settings.toml");
     // A symlink could point the read anywhere.
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("settings {}: must not be a symlink", path.display()));
     }
-    // Read once: what is hashed for trust is what is parsed.
-    let Some(text) = read(&path)? else { return Ok(out) };
-    let hash = plugins::sha256_hex(text.as_bytes());
-    let (trust, tracked) = plugins::trust_lines(project);
-    if plugins::trusted(&trust, "hooks", &hash) {
-        out.list.extend(parse(&path, &text)?);
-    } else if !parse(&path, &text).is_ok_and(|l| l.is_empty()) {
-        let how = if tracked {
-            "git tracks .bribey/plugins-trusted, so it is ignored; untrack it, then list"
-        } else {
-            "to trust them add to .bribey/plugins-trusted"
-        };
-        out.untrusted = Some(format!("project hooks are untrusted and do not run; {how} the line: hooks {hash}"));
+    Ok(read(&path)?.map(|text| (path, text)))
+}
+
+/// A settings folder inside the project could have come with it, or be written by its commands.
+fn inside(home: &Path, project: &Path) -> bool {
+    matches!((fs::canonicalize(home), fs::canonicalize(project)), (Ok(h), Ok(p)) if h.starts_with(&p))
+}
+
+fn project_key(project: &Path) -> Result<String, String> {
+    let full = fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
+    // Lossy text could give two folders one key.
+    full.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", full.display()))
+}
+
+fn digest(list: &[Hook]) -> String {
+    let exact: Vec<_> = list.iter().map(|h| (h.event.name(), &h.on, &h.argv, h.timeout_secs)).collect();
+    plugins::sha256_hex(json!(exact).to_string().as_bytes())
+}
+
+/// Project path to trusted hash.
+fn trust_table(home: &Path) -> Result<toml::Table, String> {
+    let path = home.join(TRUST_FILE);
+    match read(&path)? {
+        Some(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(toml::Table::new()),
     }
-    Ok(out)
+}
+
+/// The hooks of a project that the user has not trusted yet.
+pub struct Pending {
+    key: String,
+    hash: String,
+    /// One line per hook, escaped so that no argument can rewrite the terminal.
+    pub shown: Vec<String>,
+}
+
+/// None when the project has no hooks, or they are trusted.
+pub fn pending(project: &Path, home: &Path) -> Result<Option<Pending>, String> {
+    let Some((path, text)) = project_settings(project)? else { return Ok(None) };
+    let list = parse(&path, &text)?;
+    let (key, hash) = (project_key(project)?, digest(&list));
+    let known = !inside(home, project) && trust_table(home)?.get(&key).and_then(|v| v.as_str()) == Some(hash.as_str());
+    if list.is_empty() || known {
+        return Ok(None);
+    }
+    let shown = list
+        .iter()
+        .map(|h| format!("event = {:?}, match = {:?}, argv = {:?}, timeout_secs = {}", h.event.name(), h.on, h.argv, h.timeout_secs))
+        .collect();
+    Ok(Some(Pending { key, hash, shown }))
+}
+
+/// Records the user's yes to exactly the hooks in `pending`. Never call this for a model.
+pub fn trust(home: &Path, pending: &Pending) -> Result<(), String> {
+    let path = home.join(TRUST_FILE);
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    fs::create_dir_all(home).map_err(fail)?;
+    if inside(home, Path::new(&pending.key)) {
+        return Err("the settings folder is inside this project, so it cannot hold trust for it".into());
+    }
+    let mut table = trust_table(home)?;
+    table.insert(pending.key.clone(), pending.hash.clone().into());
+    let tmp = home.join(format!("{TRUST_FILE}.{}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&tmp).and_then(|mut f| f.write_all(table.to_string().as_bytes())).and_then(|()| fs::rename(&tmp, &path)).map_err(fail)
 }
 
 impl Hooks {

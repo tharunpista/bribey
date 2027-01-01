@@ -28,7 +28,7 @@ pub fn is_secret_name(name: &str) -> bool {
         || n.starts_with("id_ecdsa")
         || n.contains("secret")
         || n.contains("credential")
-        || matches!(n.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
+        || matches!(n.as_str(), "hook_trust.toml" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc")
 }
 
 /// For rules that refuse: macOS and Windows file systems ignore case, so there `Tests` must match `tests`.

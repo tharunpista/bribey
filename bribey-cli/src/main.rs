@@ -432,6 +432,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("run") {
         return cmd_run(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("hooks") {
+        return cmd_hooks(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("doctor") {
         return diagnostics::doctor().map(|_| 0);
     }
@@ -493,6 +496,7 @@ const USAGE: &str = "usage:
   bribey login NAME
   bribey setup
   bribey key set NAME | key list | key remove NAME
+  bribey hooks trust [DIR]     review a project's hooks and trust them (terminal only; saved in SETTINGS/hook_trust.toml)
   bribey doctor
   bribey stats [--ledger FILE]
   bribey --version
@@ -520,6 +524,39 @@ fn cmd_undo(args: &[String]) -> Result<(), String> {
         false => println!("restored: {}", files.join(", ")),
     }
     Ok(())
+}
+
+/// The only way trust is granted: the user reads each hook and types yes on a terminal. Exit 2 when still pending.
+fn cmd_hooks(args: &[String]) -> Result<i32, String> {
+    let dir = match args {
+        [sub] if sub == "trust" => ".",
+        [sub, dir] if sub == "trust" => dir,
+        _ => return Err("usage: bribey hooks trust [DIR]".into()),
+    };
+    let home = bribey_harness::permission::home().ok_or("no settings folder; set BRIBEY_HOME")?;
+    let Some(pending) = bribey_harness::hooks::pending(std::path::Path::new(dir), &home)? else {
+        println!("no hooks to trust: this project has none, or they are already trusted");
+        return Ok(0);
+    };
+    println!("project hooks in {dir:?} (they run commands on a copy of the project, in the sandbox):");
+    for line in &pending.shown {
+        println!("  {line}");
+    }
+    if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprintln!("not trusted: run `bribey hooks trust` in a terminal");
+        return Ok(2);
+    }
+    print!("trust these hooks? type yes: ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer).map_err(|e| e.to_string())?;
+    if answer.trim() != "yes" {
+        println!("not trusted");
+        return Ok(2);
+    }
+    bribey_harness::hooks::trust(&home, &pending)?;
+    println!("trusted");
+    Ok(0)
 }
 
 /// Split a check string on spaces. No shell: quotes and pipes are not interpreted.

@@ -2087,6 +2087,11 @@ mod tests {
         let log = fs::read_to_string(home.join("audit.log")).unwrap();
         assert!(!log.contains("y = 7") && !log.contains("NEWBODY"), "{log}");
         assert_eq!(log.lines().count(), 7, "one line per call: {log}");
+        // Hook trust is the user's alone, even when the project holds the settings folder.
+        for path in ["hook_trust.toml", "cfg/Hook_Trust.toml"] {
+            assert!(call(&mut t, "write", json!({"path": path, "content": "x"}), true).0.is_err(), "{path}");
+            assert!(call(&mut t, "edit", json!({"path": path, "old": "a", "new": "b"}), true).0.unwrap_err().contains("PATH_SECRET"));
+        }
         let _ = fs::remove_dir_all(d);
         let _ = fs::remove_dir_all(home);
     }

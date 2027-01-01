@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - Lifecycle hooks: `[[hook]]` (`event` = pre_tool | post_tool | stop | session_start, `match`, `argv`, `timeout_secs`) in
   `SETTINGS/settings.toml` and `DIR/.bribey/settings.toml`. JSON on stdin, exit 0 allows, exit 2 blocks; project hooks
-  need `hooks <sha256>` in `.bribey/plugins-trusted`; calls are logged to `runs/<id>/hooks.jsonl`. Task runs only, not
+  need `bribey hooks trust` (saved in `SETTINGS/hook_trust.toml`, never in the project); calls are logged to `runs/<id>/hooks.jsonl`. Task runs only, not
   the chat.
 
 - Windows opt-in for the shell tools, off by default: `windows_shell = "job-object"` in the user `settings.toml`. No file or network confinement.

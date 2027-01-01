@@ -487,6 +487,10 @@ mod tests {
 
     #[test]
     fn protected_paths_are_denied_in_every_mode_even_with_an_allow_rule() {
+        let all = rules(&[(Action::Write, "*", Effect::Allow), (Action::Edit, "*", Effect::Allow)]);
+        for (mode, action) in [(Mode::AcceptEdits, Action::Write), (Mode::Ask, Action::Edit)] {
+            assert!(matches!(decide(mode, &all, action, "a/Hook_Trust.toml"), Decision::Deny(_)));
+        }
         let all = rules(&ACTIONS.map(|a| (a, "*", Effect::Allow)));
         for mode in Mode::ALL {
             for action in [Action::Read, Action::Write, Action::Edit] {
