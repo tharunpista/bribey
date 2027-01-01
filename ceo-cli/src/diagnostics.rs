@@ -61,7 +61,9 @@ pub fn doctor() -> Result<(), String> {
     }
     plugins();
     let ledger = PathBuf::from("runs/ledger.jsonl");
-    match std::fs::OpenOptions::new().create(true).append(true).open(&ledger) {
+    // runs/ is created on first use; a fresh folder must not fail the check for lacking it.
+    let opened = std::fs::create_dir_all("runs").and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&ledger));
+    match opened {
         Ok(_) => line("OK", "ledger", &format!("writable: {}", ledger.display())),
         Err(e) => {
             failures += 1;
