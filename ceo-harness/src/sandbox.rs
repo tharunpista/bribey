@@ -1,188 +1,61 @@
-//! Check confinement without user namespaces: Landlock for files, seccomp for sockets. Raw libc syscalls.
+//! The model's shell and the project's checks run confined. One module per platform supplies `MODE`, `supported`,
+//! `wrap` (argv to a confined `Command`) and `spawn` (child plus a handle that kills its whole process tree).
 //!
-//! Limits: Landlock does not mediate metadata changes (chmod, utime) or access() outside the granted paths.
+//! linux    Landlock and seccomp
+//! macos    Seatbelt, through /usr/bin/sandbox-exec
+//! windows  a Job Object only: process control, no file or network confinement, so `MODE` is "none"
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// <linux/landlock.h>, not in libc.
-const EXECUTE: u64 = 1;
-const WRITE_FILE: u64 = 1 << 1;
-const READ_FILE: u64 = 1 << 2;
-const READ_DIR: u64 = 1 << 3;
-const TRUNCATE: u64 = 1 << 14;
-const IOCTL_DEV: u64 = 1 << 15;
-const FILE_ONLY: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV;
-const READ: u64 = READ_FILE | READ_DIR;
-const RUN: u64 = READ | EXECUTE;
+#[cfg(unix)]
+#[path = "sandbox_unix.rs"]
+mod unix;
 
-#[repr(C)]
-struct RulesetAttr {
-    handled_access_fs: u64,
-    handled_access_net: u64,
-    scoped: u64,
-}
+#[cfg(target_os = "linux")]
+#[path = "sandbox_linux.rs"]
+mod os;
+#[cfg(target_os = "macos")]
+#[path = "sandbox_mac.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "sandbox_windows.rs"]
+mod os;
 
-#[repr(C, packed)]
-struct PathBeneath {
-    allowed_access: u64,
-    parent_fd: i32,
-}
+pub use os::*;
 
-// <linux/audit.h>
-#[cfg(target_arch = "x86_64")]
-const ARCH: Option<u32> = Some(0xC000_003E);
-#[cfg(target_arch = "aarch64")]
-const ARCH: Option<u32> = Some(0xC000_00B7);
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const ARCH: Option<u32> = None;
+// The profile is text, so its tests also run on Linux.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sandbox_mac.rs"]
+#[allow(dead_code)]
+mod mac_profile;
 
-fn abi() -> i64 {
-    // SAFETY: version query (flag 1) takes no pointers.
-    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) }
-}
-
-/// ABI 3 is the first that stops truncate() outside the writable folder.
-pub fn supported() -> bool {
-    ARCH.is_some() && abi() >= 3
-}
-
-/// What a check may touch besides its own folder. Landlock cannot subtract from a grant, so the home folder
-/// entries are single toolchain folders, never a parent that also holds credentials.
-fn grants() -> Vec<(PathBuf, u64)> {
-    let mut g: Vec<(PathBuf, u64)> = Vec::new();
-    let mut add = |p: PathBuf, a: u64| g.push((p, a));
-    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
-        add(p.into(), RUN);
-    }
-    add("/etc".into(), READ);
-    add("/proc".into(), READ); // other processes' environ stays closed: Landlock restricts ptrace access
-    add("/dev/null".into(), READ_FILE | WRITE_FILE | TRUNCATE);
-    for p in ["/dev/zero", "/dev/random", "/dev/urandom"] {
-        add(p.into(), READ_FILE);
-    }
+/// The toolchain folders under the home folder that a confined command may read; true when it may also execute.
+/// Single folders only, never a parent that also holds credentials.
+#[cfg(unix)]
+fn toolchains() -> Vec<(PathBuf, bool)> {
+    let mut t = Vec::new();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cargo = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cargo")));
     if let Some(c) = cargo {
-        add(c.join("bin"), RUN);
+        t.push((c.join("bin"), true));
         for p in ["registry", "git", "config", "config.toml", ".package-cache", ".package-cache-mutate"] {
-            add(c.join(p), READ);
+            t.push((c.join(p), false));
         }
     }
     if let Some(h) = home {
         for p in [".rustup/toolchains", ".nvm/versions"] {
-            add(h.join(p), RUN);
+            t.push((h.join(p), true));
         }
-        add(h.join(".rustup/settings.toml"), READ);
-        add(h.join(".npm/_cacache"), READ);
+        t.push((h.join(".rustup/settings.toml"), false));
+        t.push((h.join(".npm/_cacache"), false));
     }
-    g
-}
-
-fn ruleset(root: &Path) -> io::Result<OwnedFd> {
-    let abi = abi();
-    // Every filesystem right this ABI knows is denied unless a rule grants it.
-    let all: u64 = match abi {
-        ..=2 => return Err(io::Error::other("Landlock ABI 3 or newer is required")),
-        3 | 4 => (1 << 15) - 1,
-        _ => (1 << 16) - 1,
-    };
-    // ABI 6: no signals or abstract Unix sockets to processes outside the check.
-    let attr = RulesetAttr { handled_access_fs: all, handled_access_net: 0, scoped: if abi >= 6 { 3 } else { 0 } };
-    let size: usize = if abi >= 6 { 24 } else { 8 };
-    // SAFETY: attr outlives the call and is at least `size` bytes.
-    let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &attr as *const RulesetAttr, size, 0u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a new descriptor that nothing else owns.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-
-    let root = fs::canonicalize(root)?;
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()) {
-        if home.starts_with(&root) {
-            return Err(io::Error::other("refusing to make the home folder, or a parent of it, writable to a check"));
-        }
-    }
-    for (path, access) in grants().into_iter().chain([(root, all)]) {
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let allowed = if file.metadata()?.is_dir() { access } else { access & FILE_ONLY };
-        let rule = PathBeneath { allowed_access: allowed & all, parent_fd: file.as_raw_fd() };
-        // SAFETY: rule and both descriptors are live; rule type 1 is PATH_BENEATH.
-        let r = unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule as *const PathBeneath, 0u32) };
-        if r != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(fd)
-}
-
-/// Seccomp program: EPERM for non-AF_UNIX sockets, for connect() (a Unix socket such as docker's or the user
-/// systemd bus would otherwise run commands outside the sandbox) and for io_uring (bypasses the filter).
-fn filter(arch: u32) -> Vec<libc::sock_filter> {
-    const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-    const JEQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-    const JGE: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
-    const RET: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
-    let op = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
-    let deny = op(RET, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, 0, 0);
-    let allow = op(RET, libc::SECCOMP_RET_ALLOW, 0, 0);
-    // seccomp_data: nr at 0, arch at 4, args[0] low word at 16.
-    let mut f = vec![op(LOAD, 4, 0, 0), op(JEQ, arch, 1, 0), deny, op(LOAD, 0, 0, 0)];
-    if cfg!(target_arch = "x86_64") {
-        f.extend([op(JGE, 0x4000_0000, 0, 1), deny]); // x32 numbers
-    }
-    for nr in [libc::SYS_connect, libc::SYS_io_uring_setup] {
-        f.extend([op(JEQ, nr as u32, 0, 1), deny]);
-    }
-    f.extend([
-        op(JEQ, libc::SYS_socket as u32, 2, 0),
-        op(JEQ, libc::SYS_socketpair as u32, 1, 0),
-        allow,
-        op(LOAD, 16, 0, 0),
-        op(JEQ, libc::AF_UNIX as u32, 0, 1),
-        allow,
-        deny,
-    ]);
-    f
-}
-
-/// Confines the process `cmd` will start, and everything it starts. Any failure stops the spawn.
-pub fn confine(cmd: &mut Command, root: &Path) -> io::Result<()> {
-    let arch = ARCH.ok_or_else(|| io::Error::other("no seccomp filter for this architecture"))?;
-    let fd = ruleset(root)?;
-    let mut program = filter(arch);
-    let hook = move || {
-        let prog = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
-        // SAFETY: only async-signal-safe syscalls between fork and exec, on data built before the fork.
-        let ok = unsafe {
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                && libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0u32) == 0
-                && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) == 0
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    };
-    // SAFETY: the hook allocates nothing and takes no locks.
-    unsafe {
-        cmd.pre_exec(hook);
-    }
-    Ok(())
+    t
 }
 
 pub struct ShellOutput {
@@ -218,7 +91,7 @@ fn trim((bytes, dropped): &mut (Vec<u8>, usize)) {
     *dropped += extra;
 }
 
-/// `/tmp` is closed inside the sandbox, so temporary files go under the project's `target/`.
+/// The system temp folder is closed inside the sandbox, so temporary files go under the project's `target/`.
 fn temp_inside(root: &Path) -> io::Result<PathBuf> {
     let mut dir = fs::canonicalize(root)?;
     for part in ["target", ".ceo-tmp"] {
@@ -235,15 +108,14 @@ fn temp_inside(root: &Path) -> io::Result<PathBuf> {
 
 /// The only way the model runs a command: argv, no shell, always confined to `root`. There is no unsandboxed
 /// fallback, and `--allow-unsandboxed-checks` does not apply here.
-// shortcut: a child that calls setsid outlives the group kill (still confined); use a cgroup if that matters.
+// shortcut: on Unix a child that calls setsid outlives the group kill (still confined); use a cgroup if that matters.
 pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<ShellOutput, String> {
     let mut command = command(argv, root)?;
     let program = &argv[0];
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
-    let mut child = command.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
-    let group = -(child.id() as i32);
+    let (mut child, tree) = spawn(&mut command).map_err(|e| format!("cannot start {program}: {e}"))?;
     let output = Arc::new(Mutex::new((Vec::new(), 0)));
     drain(child.stdout.take(), output.clone());
     drain(child.stderr.take(), output.clone());
@@ -259,8 +131,8 @@ pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // SAFETY: a plain syscall on the group this child leads; it also ends anything left running in the background.
-    unsafe { libc::kill(group, libc::SIGKILL) };
+    // Also ends anything left running in the background.
+    tree.kill();
     let _ = child.wait();
     let drained = Instant::now() + Duration::from_millis(500);
     while Arc::strong_count(&output) > 1 && Instant::now() < drained {
@@ -275,39 +147,68 @@ pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
     Ok(ShellOutput { code: status.and_then(|s| s.code()), timed_out, output, dropped: all.1 })
 }
 
-/// The confined command, ready to spawn: its own process group, output piped.
-pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
-    if crate::verify::sandbox_mode() != "landlock+seccomp" {
-        return Err("no OS sandbox is available on this linux kernel (Linux with Landlock ABI 3+ and seccomp); shell commands do not run".into());
+/// Why the model's shell cannot run here, if it cannot.
+fn shell_ready() -> Result<(), String> {
+    // Windows has nothing to confine with, so only the user's explicit opt-in to host execution lets the shell run.
+    let opted_in = cfg!(windows) && crate::verify::sandbox_label() == "unsandboxed";
+    if opted_in || (MODE != "none" && crate::verify::sandbox_mode() == MODE) {
+        return Ok(());
     }
-    let (program, args) = argv.split_first().ok_or("empty command")?;
-    let mut command = Command::new(program);
-    command.args(args).current_dir(root).env_clear();
+    Err(refusal())
+}
+
+pub(crate) fn refusal() -> String {
+    format!("no OS sandbox is available on this {} host (needs {NEEDS}); shell commands do not run", std::env::consts::OS)
+}
+
+/// The confined command, ready to `spawn`: output piped, environment cleared.
+pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
+    shell_ready()?;
+    let program = argv.first().ok_or("empty command")?;
+    let fail = |e: io::Error| format!("cannot sandbox: {e}");
+    let tmp = temp_inside(root).map_err(fail)?;
+    let mut command = if MODE == "none" {
+        let mut host = Command::new(program);
+        host.args(&argv[1..]);
+        host
+    } else {
+        wrap(argv, root).map_err(fail)?
+    };
+    command.current_dir(root).env_clear();
     for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
         }
     }
     // HOME moves below, so rustup and cargo are told where their toolchains and registry are.
+    let real_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
     for (key, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-        let real = std::env::var_os(key).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(folder).into()));
+        let real = std::env::var_os(key).or_else(|| real_home.as_ref().map(|h| PathBuf::from(h).join(folder).into()));
         if let Some(real) = real {
             command.env(key, real);
         }
     }
     command.env("PYTHONDONTWRITEBYTECODE", "1");
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    temp_inside(root)
-        .and_then(|tmp| {
-            // Caches tools drop in HOME must not land among the project's files.
-            command.env("TMPDIR", &tmp).env("HOME", &tmp);
-            confine(&mut command, root)
-        })
-        .map_err(|e| format!("cannot sandbox: {e}"))?;
+    // Windows programs fail to start without these.
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "SystemDrive", "PATHEXT"] {
+            if let Some(v) = std::env::var_os(key) {
+                command.env(key, v);
+            }
+        }
+        command.env("TEMP", &tmp).env("TMP", &tmp).env("USERPROFILE", &tmp);
+    }
+    // Caches tools drop in HOME must not land among the project's files.
+    command.env("TMPDIR", &tmp).env("HOME", &tmp);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // `spawn` does this too; set here as well for a caller that spawns the command itself and kills the group.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     Ok(command)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::verify::{run_checks, sandbox_mode, CheckResult, Contract};

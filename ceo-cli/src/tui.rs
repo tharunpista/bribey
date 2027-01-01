@@ -82,6 +82,8 @@ enum Msg {
     Note(String),
     /// The task list changed. Stored on arrival, so it outlives an interrupted or failed turn.
     Plan(String),
+    /// A tool changed the permission mode. Stored on arrival, like `Plan`.
+    Mode(Mode),
     /// A tool call that needs a yes or no. Dropping the sender is a no.
     Ask(String, Sender<bool>),
     /// The `ask_user` question. Dropping the sender cancels it.
@@ -407,6 +409,7 @@ fn stop_turn(app: &mut App, limit: Duration) {
     while let Ok(msg) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
         match msg {
             Msg::Plan(plan) => app.summary.todo = plan,
+            Msg::Mode(mode) => app.mode = mode,
             Msg::Done(_) => break,
             _ => {}
         }
@@ -462,6 +465,7 @@ fn poll_turn(app: &mut App) {
         match turn.rx.try_recv() {
             Ok(Msg::Note(text)) => app.note(&text),
             Ok(Msg::Plan(plan)) => app.summary.todo = plan,
+            Ok(Msg::Mode(mode)) => app.mode = mode,
             Ok(Msg::Ask(question, reply)) => {
                 app.note(&format!("{question}\nallow? type y and Enter; anything else is no"));
                 app.scroll_up = 0;
@@ -1001,7 +1005,10 @@ fn start_turn(app: &mut App, text: String) {
         let mut plan = |p: &str| {
             let _ = tx.send(Msg::Plan(p.to_string()));
         };
-        let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan };
+        let mut set_mode = |m| {
+            let _ = tx.send(Msg::Mode(m));
+        };
+        let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan, mode: &mut set_mode };
         let (asked, took) = agent::turn(&mut model, &history, &mut summary, &text, mode, &root, checks, &mut ui, &flag);
         let result = asked.reply.map(|reply| (reply, took, shown, model.served_by.clone()));
         let _ = tx.send(Msg::Done(Box::new(Answer { result, notes: asked.notes, spent: asked.spent, summary })));
@@ -1282,6 +1289,25 @@ mod resume_tests {
             title: String::new(),
             code: Default::default(),
             mode: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_mode_set_by_a_tool_outlives_the_turn_and_an_interrupt() {
+        let p = ceo_providers::default_profiles().remove(0);
+        let mut a = app(p, "m");
+        for interrupted in [false, true] {
+            a.mode = Mode::Ask;
+            let (tx, rx) = mpsc::channel();
+            a.turn = Some(Turn { rx, ask: None, question: "q".into(), cancel: Default::default() });
+            tx.send(Msg::Mode(Mode::Plan)).unwrap();
+            drop(tx);
+            if interrupted {
+                interrupt(&mut a);
+            } else {
+                poll_turn(&mut a);
+            }
+            assert_eq!(a.mode, Mode::Plan, "interrupted: {interrupted}");
         }
     }
 

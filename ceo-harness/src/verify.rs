@@ -203,17 +203,17 @@ pub fn fresh_check(
     result
 }
 
-/// Which isolation a check runs under: "landlock+seccomp", or "none" (host filesystem and network; the env
-/// allowlist still applies). Probed once per process by running `true` inside the sandbox.
+/// Which isolation a check runs under: "landlock+seccomp" (Linux), "seatbelt" (macOS), or "none" (host filesystem
+/// and network; the env allowlist still applies). Probed once per process by running `true` inside the sandbox.
 pub fn sandbox_mode() -> &'static str {
     static MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
-        let mut probe = Command::new("true");
-        probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let works = sandbox::supported()
-            && sandbox::confine(&mut probe, Path::new("/dev/null")).is_ok()
-            && probe.status().is_ok_and(|s| s.success());
-        if works { "landlock+seccomp" } else { "none" }
+        let probe = || {
+            let mut probe = sandbox::wrap(&["true".into()], Path::new("/dev/null")).ok()?;
+            probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            probe.status().ok()
+        };
+        if sandbox::supported() && probe().is_some_and(|s| s.success()) { sandbox::MODE } else { "none" }
     })
 }
 
@@ -245,7 +245,10 @@ pub fn allow_unsandboxed() {
 /// have no fallback; checks can be allowed by the user.
 pub fn platform_line(mode: &str) -> String {
     let off = match mode {
-        "none" => "disabled: shell, shell_output, shell_stop; run_check needs --allow-unsandboxed-checks",
+        "none" if cfg!(windows) => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks (Job Object only: no file or network confinement)",
+        "none" => "disabled: shell, shell_output, shell_stop, plugin tools; run_check needs --allow-unsandboxed-checks",
+        // Plugins are only wired up on Linux (plugins.rs).
+        "seatbelt" => "disabled: plugin tools",
         _ => "disabled: none",
     };
     format!("{} {}; sandbox: {mode}; {off}", std::env::consts::OS, std::env::consts::ARCH)
@@ -256,7 +259,7 @@ fn gate(mode: &str, allowed: bool) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "refusing to run checks: no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp), \
+        "refusing to run checks: no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp, or macOS with sandbox-exec), \
          and checks execute repository code. Either run on such a kernel, or pass --allow-unsandboxed-checks to run them on this host",
         std::env::consts::OS
     ))
@@ -309,7 +312,7 @@ impl Drop for Checking {
 }
 
 /// The only variables a check sees. Everything else, API keys included, is dropped.
-fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
+pub(crate) fn check_env(root: &Path) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = ["PATH", "LANG", "LC_ALL", "TERM", "CARGO_HOME"]
         .iter()
         .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
@@ -340,39 +343,40 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
     if let Err(e) = check_gate() {
         return fail(e);
     }
-    let (program, args) = argv.split_first().expect("checked non-empty above");
-    let mut command = Command::new(program);
+    let sandboxed = sandbox_mode() != "none";
+    let mut command = if sandboxed {
+        match sandbox::wrap(argv, root) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("cannot sandbox: {e}")),
+        }
+    } else {
+        let mut host = Command::new(&argv[0]);
+        host.args(&argv[1..]);
+        host
+    };
     command
-        .args(args)
         .current_dir(root)
         .env_clear()
         .envs(check_env(root))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Its own group, so a timeout can kill everything the check started.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    if sandbox_mode() != "none" {
-        let confined = sandbox_tmp(root).and_then(|tmp| {
-            command.env("TMPDIR", tmp);
-            sandbox::confine(&mut command, root)
-        });
-        if let Err(e) = confined {
-            return fail(format!("cannot sandbox: {e}"));
-        }
+    if sandboxed {
+        match sandbox_tmp(root) {
+            Ok(tmp) => command.env("TMPDIR", tmp),
+            Err(e) => return fail(format!("cannot sandbox: {e}")),
+        };
     }
     CHECKING.fetch_add(1, Ordering::SeqCst);
     let _checking = Checking;
     if cancel.load(Ordering::SeqCst) {
         return fail("cancelled".into());
     }
-    let spawned = command.spawn();
-    let mut child = match spawned {
+    // The tree handle lets a timeout kill everything the check started.
+    let (mut child, tree) = match sandbox::spawn(&mut command) {
         Ok(c) => c,
         Err(e) => return fail(format!("cannot start: {e}")),
     };
-    let pid = child.id();
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -397,7 +401,7 @@ fn run_one(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool)
         }
     };
     // Kill what the check left behind, then give the pipes a moment to close.
-    ceo_providers::kill_tree(pid);
+    tree.kill();
     let _ = child.wait();
     let until = Instant::now() + DRAIN_WAIT;
     while readers.iter().any(|r| !r.load(Ordering::SeqCst)) && Instant::now() < until {
@@ -561,6 +565,8 @@ mod tests {
         assert!(line.starts_with(std::env::consts::OS), "{line}");
         if cfg!(target_os = "linux") {
             assert!(platform_line("landlock+seccomp").ends_with("sandbox: landlock+seccomp; disabled: none"));
+        } else if cfg!(target_os = "macos") {
+            assert!(platform_line("seatbelt").ends_with("sandbox: seatbelt; disabled: plugin tools"));
         } else {
             assert!(line.contains("sandbox: none; disabled: shell, shell_output, shell_stop"), "{line}");
         }

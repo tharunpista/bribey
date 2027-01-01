@@ -337,7 +337,7 @@ impl Policy {
     }
 
     /// Decide, log, and turn the decision into go or a tool error. An unlogged action does not run.
-    fn permit(&self, action: Action, target: &str) -> Result<(), String> {
+    pub(crate) fn permit(&self, action: Action, target: &str) -> Result<(), String> {
         let name = format!("{action:?}").to_lowercase();
         match decide(self.mode, &self.rules, action, target) {
             Decision::Allow(why) => self.record(&name, target, "allow", &why),

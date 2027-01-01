@@ -17,6 +17,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 
 use crate::permission::{Action, Mode, Policy, Rules};
+use crate::plugins::{PluginTool, Plugins};
 use crate::verify::{checks_pass, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
 use crate::workspace::safe_rel;
 
@@ -143,6 +144,9 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("finish", "The work is ready to be verified. Call after your last edit.", json!({}), &[]),
         spec("ask_user", "Ask the user one question instead of guessing; the answer comes from the user. question: at most 300 characters. choices: optional, at most 4 of at most 80 characters.", json!({"question": text, "choices": {"type": "array", "items": {"type": "string"}}}), &["question"]),
         spec("todo", "Your task list for multi-step work. Each call replaces the whole list. items: [{text, status: pending|doing|done}].", json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": text, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text", "status"]}}}), &["items"]),
+        spec("enter_plan_mode", "Plan first: only read tools until the user lets you leave. plan: short, at most 4000 bytes.", json!({"plan": text}), &["plan"]),
+        spec("exit_plan_mode", "Ask the user to leave plan mode and allow changes.", json!({}), &[]),
+        spec("task", "Give a read-only subagent one research job; returns only its answer. It sees nothing but prompt. max_steps: 1 to 12.", json!({"prompt": text, "max_steps": int}), &["prompt"]),
     ].into_iter().chain(crate::search::spec()).collect()
 }
 
@@ -158,9 +162,16 @@ pub fn refusal(name: &str, context: Context) -> Option<String> {
         (Context::Chat, "finish") => Some(format!("{name} is only available in a coding run")),
         // A command could read the task's protected files in the staged copy.
         (Context::Task, "shell" | "shell_output" | "shell_stop" | "fetch" | "web_search") => Some(format!("{name} is not available in a coding run")),
+        (Context::Task, "enter_plan_mode" | "exit_plan_mode" | "task") => Some(format!("{name} is not available in a coding run")),
         _ => None,
     }
 }
+
+/// All that runs in plan mode (besides `exit_plan_mode`) and in a subagent.
+const READ_ONLY: [&str; 9] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo"];
+const MAX_PLAN_BYTES: usize = 4000;
+const DEFAULT_TASK_STEPS: u64 = 8;
+const MAX_TASK_STEPS: u64 = 12;
 
 /// A name the harness answers to, if only with a refusal.
 pub fn known(name: &str) -> bool {
@@ -730,7 +741,7 @@ const NOT_A_REPO: &str = "the workspace is not a git repository";
 
 /// Read-only git on the workspace's own `.git` folder, argv only. Settings that make git run programs are turned off.
 // shortcut: no timeout, and a linked worktree or submodule root (`.git` file) counts as not a repo; add if needed.
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     // Git does not take the `\\?\` form that `canonicalize` returns on Windows.
     #[cfg(windows)]
     let root = &PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -875,7 +886,7 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
         Box::new(TodoTool),
         Box::new(AskUserTool),
     ];
-    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
+    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search", "enter_plan_mode", "exit_plan_mode", "task"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
         tools.push(Box::new(Refused(name)));
     }
     tools
@@ -895,6 +906,10 @@ pub struct ChatTools {
     outputs: Option<PathBuf>,
     /// Why there is no check to run.
     no_check: String,
+    /// A subagent's tools: read only, whatever the mode says.
+    subagent: bool,
+    /// The trusted plugins of this project and user.
+    plugins: Rc<Plugins>,
 }
 
 const MAX_RESULT_BYTES: usize = 8000;
@@ -991,7 +1006,7 @@ const PREVIEW_LINES: usize = 40;
 const OPERATORS: &[&str] = &["&&", "||", "|", ";", "&", ">", ">>", "<", "2>", "2>&1"];
 
 /// Text shown in an approval question: nothing in it may move the cursor or reorder what is read.
-fn visible_text(text: &str) -> String {
+pub fn visible_text(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' => c,
@@ -1064,7 +1079,7 @@ fn command_argv(args: &Value) -> Result<Vec<String>, String> {
 
 /// The argv as one line. Words are quoted only when they would read as something else, so that `--flag=x` in a
 /// rule matches what runs.
-fn command_text(argv: &[String]) -> Result<String, String> {
+pub(crate) fn command_text(argv: &[String]) -> Result<String, String> {
     let special = |c: char| c.is_whitespace() || c.is_control() || "'\"\\;|&<>`$".contains(c);
     if argv.iter().all(|a| !a.is_empty() && !a.contains(special)) {
         return Ok(argv.join(" "));
@@ -1140,12 +1155,78 @@ impl ChatTools {
         let contract = Contract { allow_new_files: true, ..Default::default() };
         let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default() };
         let outputs = home.map(|h| h.join("outputs"));
+        let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
-        Ok(ChatTools { env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new() })
+        Ok(ChatTools { env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, plugins })
     }
 
     pub fn specs() -> Vec<ToolSpec> {
         specs(Context::Chat)
+    }
+
+    /// `specs` plus the tools of the trusted plugins.
+    pub fn all_specs(&self) -> Vec<ToolSpec> {
+        Self::specs().into_iter().chain(self.plugins.tools().map(|t| t.spec.clone())).collect()
+    }
+
+    fn plugin(&self, name: &str) -> Option<PluginTool> {
+        self.plugins.tools().find(|t| t.spec.name == name).cloned()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.policy.mode
+    }
+
+    /// Whether a call by this name may run now. A name check, so no allow rule opens plan mode or a subagent.
+    pub fn allows(&self, name: &str) -> bool {
+        if self.subagent {
+            return READ_ONLY.contains(&name);
+        }
+        self.policy.mode != Mode::Plan || name == "exit_plan_mode" || READ_ONLY.contains(&name)
+    }
+
+    /// Whether the model is told about this tool now.
+    pub fn offers(&self, name: &str) -> bool {
+        self.allows(name) && (name != "exit_plan_mode" || self.policy.mode == Mode::Plan)
+    }
+
+    fn gate(&self, name: &str) -> Result<(), String> {
+        if self.allows(name) {
+            return Ok(());
+        }
+        let why = if self.subagent { "a subagent" } else { "plan mode" };
+        // Only registry names are logged as the target; anything else is the model's own text.
+        let target = if known(name) || self.plugin(name).is_some() { name } else { "" };
+        self.policy.record("unknown", target, "deny", why)?;
+        Err(format!("permission denied: {name} is not available in {why}"))
+    }
+
+    /// The `task` call, checked like a read: the prompt, the step cap and the tools the subagent runs with.
+    /// The model loop is the caller's. The prompt is never logged.
+    pub fn task(&mut self, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<(String, u32, ChatTools), String> {
+        self.gate("task")?;
+        let prompt = args.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty());
+        let Some(prompt) = prompt else {
+            self.policy.record("task", "", "invalid", "bad arguments")?;
+            return Err("missing string argument 'prompt'".into());
+        };
+        let steps = args.get("max_steps").and_then(Value::as_u64).unwrap_or(DEFAULT_TASK_STEPS).clamp(1, MAX_TASK_STEPS) as u32;
+        let mut ask = || approve("start a read-only subagent?") && !cancel.load(Ordering::SeqCst);
+        self.policy.authorize(Action::Read, ".", "task", false, &mut ask)?;
+        let policy = Policy { mode: Mode::Plan, rules: self.policy.rules.clone(), log: self.policy.log.clone() };
+        let child = ChatTools {
+            env: self.env.clone(),
+            policy,
+            logged: false,
+            max_result: self.max_result,
+            max_shell: self.max_shell,
+            outputs: self.outputs.clone(),
+            no_check: String::new(),
+            subagent: true,
+            // Not in `READ_ONLY`, so a subagent could not call them.
+            plugins: Default::default(),
+        };
+        Ok((prompt.to_string(), steps, child))
     }
 
     /// For a model with little room: results are paged and cut to fit, markers included.
@@ -1320,13 +1401,15 @@ impl ChatTools {
             self.policy.record("unknown", name, "deny", &why)?;
             return Err(why);
         }
+        self.gate(name)?;
         // Record the tests before anything can change them. A failure is kept and makes `run_check` fail.
-        if matches!(name, "edit" | "multi_edit" | "write" | "shell") {
+        // Any plugin can write inside the sandbox, whatever it declares.
+        if matches!(name, "edit" | "multi_edit" | "write" | "shell") || self.plugin(name).is_some() {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
         if !self.logged {
-            let known = Self::specs().iter().any(|s| s.name == name);
+            let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
             self.policy.record(action, target, "invalid", why)?;
         }
@@ -1472,6 +1555,15 @@ impl ChatTools {
     fn call(&mut self, name: &str, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
         let root = self.env.borrow().root.clone();
         let env = self.env.clone();
+        if let Some(plugin) = self.plugin(name) {
+            let shown: String = args.to_string().chars().take(2000).collect();
+            let question = format!("run plugin tool {name}: {}?\nargs: {shown}", command_text(&plugin.command)?);
+            self.permit(plugin.action, &plugin.target(), false, &question, approve, cancel)?;
+            self.hide_unreadable(cancel)?;
+            let contract = self.env.borrow().contract.clone();
+            let clean = |text: &str| if contract.protected.is_empty() { text.to_string() } else { redact(&root, &contract, text) };
+            return plugin.run(&root, args, cancel, &clean);
+        }
         match name {
             // The chat calls `ask_user` with its prompt; through here there is none, which is a cancel.
             "run_check" => self.run_check(cancel),
@@ -1487,6 +1579,32 @@ impl ChatTools {
                 self.policy.record("todo", "", "allow", "changes no files")?;
                 Ok(out)
             }
+            "enter_plan_mode" => {
+                let plan = arg(args, "plan")?;
+                if plan.trim().is_empty() || plan.len() > MAX_PLAN_BYTES {
+                    return Err(format!("the plan must have 1 to {MAX_PLAN_BYTES} bytes"));
+                }
+                self.logged = true;
+                self.policy.record("enter_plan_mode", "", "allow", "only restricts")?;
+                self.policy.mode = Mode::Plan;
+                Ok("plan mode on: only read tools work. Call exit_plan_mode when the user should let you make changes.".into())
+            }
+            "exit_plan_mode" => {
+                if self.policy.mode != Mode::Plan {
+                    return Err("not in plan mode".into());
+                }
+                self.logged = true;
+                let yes = approve("leave plan mode and switch to ask mode? Edits and commands can then be requested.") && !cancel.load(Ordering::SeqCst);
+                self.policy.record("exit_plan_mode", "", if yes { "approved" } else { "refused" }, "needs the user's yes")?;
+                if !yes {
+                    return Err("the user did not approve this; still in plan mode".into());
+                }
+                // Always `ask`: the mode before plan is not kept across turns, and this is the safe one.
+                self.policy.mode = Mode::Ask;
+                Ok("plan mode off; the mode is now ask".into())
+            }
+            // The chat runs the model loop itself, through `task`.
+            "task" => Err("task needs a model; it runs only from the chat".into()),
             "read" => {
                 let path = arg(args, "path")?;
                 if let Some(saved) = self.saved_output(path) {

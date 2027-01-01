@@ -321,8 +321,15 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
         }
         match line {
             "/exit" | "/quit" => break,
-            "/help" => println!("/use NAME  switch route (refused if not ready)\n/models    list routes and their state\n/clear     start a new conversation\n/exit      quit"),
+            "/help" => println!("/use NAME  switch route (refused if not ready)\n/models    list routes and their state\n/clear     start a new conversation\n/mode NAME ask, accept-edits, plan or dont-ask\n/exit      quit"),
             "/models" => cmd_models(),
+            l if l == "/mode" || l.starts_with("/mode ") => {
+                use ceo_harness::permission::{mode, set_mode, Mode};
+                if let Some(wanted) = Mode::parse(l["/mode".len()..].trim()) {
+                    set_mode(wanted);
+                }
+                println!("mode: {}", mode().name());
+            }
             "/clear" => {
                 history.clear();
                 summary = Default::default();
@@ -356,7 +363,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                     let mut answer = String::new();
                     (io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
                 };
-                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {} };
+                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, mode: &mut ceo_harness::permission::set_mode };
                 let mode = ceo_harness::permission::mode();
                 // Ctrl-C during a check stops the check; anywhere else in line mode it still quits.
                 let cancel = run_cmd::cancel_on_ctrl_c();
@@ -453,6 +460,7 @@ const USAGE: &str = "usage:
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
                --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
                [--allow-new-files] [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+               [--subagents N]  the model may start up to N read-only subagents, 3 at a time
   bribey undo RUN_ID           restore what an applied run replaced (from the folder holding runs/)
   bribey models
   bribey login NAME
@@ -469,9 +477,10 @@ SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribe
 
 platform limits (`bribey doctor` shows this machine):
   Linux    shell and checks run under Landlock+seccomp (needs Landlock ABI 3+); without it they are refused
-  macOS    no sandbox: shell, shell_output, shell_stop are off; checks need --allow-unsandboxed-checks
-  Windows  as macOS; also no 0600: files are only as private as their folder, so keep BRIBEY_HOME inside your
-           user profile; a timeout cannot catch processes left behind by a finished command; subscription
+  macOS    shell and checks run under Seatbelt (/usr/bin/sandbox-exec); without it they are refused
+  Windows  no sandbox: shell, shell_output, shell_stop are off; checks need --allow-unsandboxed-checks and run in a
+           Job Object (kills the process tree; does not limit files or network); also no 0600: files are only as private as their folder, so keep BRIBEY_HOME inside your
+           user profile; subscription
            CLIs must be .exe files on PATH; Ctrl-C does not cancel gracefully
   the in-process llama.cpp and speech-to-text routes are built on Linux only";
 
@@ -505,6 +514,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         time_limit: None,
         old_bytes: None,
         patch: None,
+        subagents: 0,
     };
     let mut it2 = args.iter();
     while let Some(flag) = it2.next() {
@@ -525,6 +535,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),
             "--old-bytes" => r.old_bytes = it2.next().and_then(|v| v.parse().ok()),
             "--allow-delete" => r.allow_delete = true,
+            "--subagents" => r.subagents = it2.next().and_then(|v| v.parse().ok()).ok_or("--subagents needs a number")?,
             "--require-sandbox" => r.require_sandbox = true,
             "--allow-unsandboxed-checks" => ceo_harness::verify::allow_unsandboxed(),
             "--patch" => r.patch = Some(PathBuf::from(it2.next().cloned().ok_or("--patch needs a file")?)),

@@ -9,7 +9,8 @@ use ceo_core::kernel::parse_action;
 use ceo_core::model::{ModelError, ToolSpec};
 use ceo_core::{Limits, Message, Model, Reply};
 use ceo_harness::ledger::Ledger;
-use ceo_harness::{run_task, skills, Approver, Contract, TaskReport, TaskSpec, TerminalApprover};
+use ceo_harness::subagents::{self, Subagents, MAX_PARALLEL};
+use ceo_harness::{cost, run_task_with, skills, Approver, Contract, TaskReport, TaskSpec, TerminalApprover};
 use ceo_providers::{default_profiles, Profile, ProviderModel, Wire};
 use serde_json::json;
 
@@ -35,6 +36,39 @@ pub struct RunArgs {
     pub time_limit: Option<u64>,
     pub old_bytes: Option<usize>,
     pub patch: Option<PathBuf>,
+    /// Read-only subagents the lead model may start; 0 offers none.
+    pub subagents: u32,
+}
+
+/// What a run cost: the lead's calls, each subagent's, and the sum.
+struct RunCost {
+    lead: cost::Cost,
+    each: Vec<(String, cost::Total)>,
+    theirs: cost::Total,
+    usd: Option<f64>,
+    line: String,
+    unreported: u32,
+}
+
+fn run_cost(label: &str, report: &TaskReport) -> RunCost {
+    let (lead, lead_unreported) = cost::for_run(label, &report.kernel);
+    let (each, theirs) = subagents::totals(&report.subagents, label);
+    let (mut usd, mut line, mut unreported) = (lead.usd, lead.line(), lead_unreported);
+    if !report.subagents.is_empty() {
+        let mut run = theirs;
+        // A lead with no usage at all is already counted as unreported, not also as unpriced.
+        if lead.usd.is_some() || lead_unreported == 0 {
+            run.add(&lead);
+        }
+        run.unreported += lead_unreported;
+        (usd, line, unreported) = (run.dollars(), run.line(), run.unreported);
+    }
+    RunCost { lead, each, theirs, usd, line, unreported }
+}
+
+/// The name a run is priced under.
+fn price_label<'a>(profile: &'a Profile, served_by: Option<&'a str>) -> &'a str {
+    if profile.access == ceo_providers::Access::Local { "local" } else { served_by.or(profile.chosen_model()).unwrap_or("unknown") }
 }
 
 /// Adds who answered to the report and appends it, with the cost, to the ledger. Unknown values stay null.
@@ -46,7 +80,7 @@ fn record_route(report: &mut TaskReport, model: &ProviderModel, spec: &TaskSpec)
             "run": spec.run_id, "provider": spec.provider,
             "requested_model": model.profile.chosen_model(),
             "served_by": report.kernel.served_by,
-            "cost_usd": ceo_harness::cost::for_run(if model.profile.access == ceo_providers::Access::Local { "local" } else { report.kernel.served_by.as_deref().or(model.profile.chosen_model()).unwrap_or("unknown") }, &report.kernel).0.usd,
+            "cost_usd": run_cost(price_label(&model.profile, report.kernel.served_by.as_deref()), report).usd,
         })))
         .map_err(|e| format!("ledger: {e}"))
 }
@@ -167,7 +201,7 @@ pub(crate) fn execute(
     progress: &mut dyn FnMut(String),
 ) -> Result<(TaskReport, Option<String>), String> {
     if args.require_sandbox && ceo_harness::verify::sandbox_mode() == "none" {
-        return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp), and --require-sandbox was given", std::env::consts::OS));
+        return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp, or macOS with sandbox-exec), and --require-sandbox was given", std::env::consts::OS));
     }
     // Refuse before any model call is spent.
     ceo_harness::verify::check_gate()?;
@@ -181,6 +215,19 @@ pub(crate) fn execute(
     let provider = profile.name.clone();
     // Only an in-process model's window is known.
     let window = (profile.wire == Wire::Gguf).then(|| profile.n_ctx.max(0) as usize);
+    // A subagent answers in plain text, so no JSON mode. One at a time for an in-process model.
+    let subagents = (args.subagents > 0).then(|| {
+        let (profile, cancel) = (profile.clone(), cancel.clone());
+        Subagents {
+            max_jobs: args.subagents,
+            parallel: if profile.wire == Wire::Gguf { 1 } else { MAX_PARALLEL },
+            model: Box::new(move || {
+                let mut model = ProviderModel::new(profile.clone(), Duration::from_secs(600));
+                model.cancel = Some(cancel.clone());
+                Box::new(model) as Box<dyn Model + Send>
+            }),
+        }
+    });
     let mut model = ProviderModel::for_actions(profile, Duration::from_secs(600));
     model.cancel = Some(cancel.clone());
     let available = skills::load_dir(&args.skills_dir).unwrap_or_default();
@@ -218,7 +265,7 @@ pub(crate) fn execute(
     };
     let log = (spec.ledger.clone().unwrap_or_default(), spec.run_id.clone());
     let mut watched = Watched { model, started: false, progress, plan: String::new(), log, sent: Vec::new() };
-    let mut report = run_task(&spec, &mut watched, &available, approver)?;
+    let mut report = run_task_with(&spec, &mut watched, &available, approver, subagents)?;
     // Not fatal: the run may already be applied, so its summary must still be shown.
     let warning = record_route(&mut report, &watched.model, &spec).err();
     Ok((report, warning))
@@ -257,8 +304,15 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
         Some(false) => "FAIL",
         None => "NOT_RUN",
     };
-    let label = if profile.access == ceo_providers::Access::Local { "local" } else { k.served_by.as_deref().or(profile.chosen_model()).unwrap_or("unknown") };
-    let (cost, unreported) = ceo_harness::cost::for_run(label, k);
+    let cost = run_cost(price_label(&profile, k.served_by.as_deref()), &report);
+    let delegated = (!report.subagents.is_empty()).then(|| json!({
+        "lead_cost_line": cost.lead.line(),
+        "cost_line": cost.theirs.line(),
+        "jobs": report.subagents.iter().zip(&cost.each).map(|(s, (id, own))| json!({
+            "id": id, "steps": s.steps, "outcome": s.outcome, "model_calls": s.replies.len(),
+            "cost_usd": own.dollars(), "cost_line": own.line(), "cost_unreported_calls": own.unreported,
+        })).collect::<Vec<_>>(),
+    }));
     let summary = json!({
         "run_id": run_id,
         "provider": profile.name,
@@ -269,7 +323,8 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
         },
         "requested_model": profile.chosen_model(),
         "served_by": k.served_by,
-        "cost_usd": cost.usd, "cost_basis": cost.basis, "cost_line": cost.line(), "cost_unreported_calls": unreported,
+        "cost_usd": cost.usd, "cost_basis": cost.lead.basis, "cost_line": cost.line, "cost_unreported_calls": cost.unreported,
+        "subagents": delegated,
         "outcome": report.outcome.label(),
         "fresh_check": fresh_check,
         "applied": !report.applied.is_empty(),
@@ -301,6 +356,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use ceo_harness::run_task;
 
     /// The window of an in-process route reaches the kernel: a task too large for it is refused, not sent.
     #[test]
@@ -313,11 +369,54 @@ mod tests {
         let args = RunArgs {
             provider: "gguf".into(), workspace: dir.join("ws"), goal: "go".into(), checks: vec![vec!["true".into()]], allowed: vec![],
             protected: vec![], apply: false, allow_new_files: true, allow_delete: false, require_sandbox: false, max_steps: 2,
-            skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None,
+            skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None, subagents: 0,
         };
         let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}).unwrap();
         assert_eq!(report.kernel.model_calls, 0);
         assert!(matches!(&report.outcome, ceo_core::Outcome::NotDone(why) if why.starts_with("not sent: ")), "{:?}", report.outcome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bribey run --subagents`: `execute` offers them, and the ledger's route cost includes theirs.
+    #[test]
+    fn a_delegating_run_records_the_lead_and_subagent_costs() {
+        let dir = std::env::temp_dir().join(format!("bribey-sub-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        ceo_harness::verify::allow_unsandboxed();
+        let cli = dir.join("claude.sh");
+        // A subagent answers at $0.25; the lead delegates once, then asks to finish, at $0.50 a call.
+        std::fs::write(&cli, r#"#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn": true}'; exit 0; fi
+input=$(cat)
+case "$input" in
+  *"You are a subagent"*) echo '{"result":"found","total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5}}' ;;
+  *"Job 1:"*) echo '{"result":"{\\"tool\\":\\"finish\\",\\"args\\":{}}","total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":5}}' ;;
+  *) echo '{"result":"{\\"tool\\":\\"task\\",\\"args\\":{\\"jobs\\":[{\\"prompt\\":\\"a\\"},{\\"prompt\\":\\"b\\"}]}}","total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":5}}' ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut profile = default_profiles().into_iter().find(|p| format!("{:?}", p.wire) == "ClaudeCli").unwrap();
+        profile.bin = cli.display().to_string();
+        let args = RunArgs {
+            provider: profile.name.clone(), workspace: dir.join("ws"), goal: "go".into(), checks: vec![vec!["true".into()]], allowed: vec![],
+            protected: vec![], apply: false, allow_new_files: true, allow_delete: false, require_sandbox: false, max_steps: 2,
+            skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None, subagents: 2,
+        };
+        let ledger = dir.join("ledger.jsonl");
+        let (report, _) = execute(args, profile.clone(), Arc::default(), &mut TerminalApprover, ledger.clone(), new_run_id(), &mut |_| {}).unwrap();
+        assert_eq!(report.subagents.len(), 2, "{:?}", report.outcome);
+        assert_eq!(report.kernel.cost_usd, Some(1.0));
+        let cost = run_cost("opus", &report);
+        assert_eq!((cost.usd, cost.theirs.usd, cost.unreported), (Some(1.5), 0.5, 0), "{}", cost.line);
+        let lines = std::fs::read_to_string(&ledger).unwrap();
+        let route: serde_json::Value = lines.lines().map(|l| serde_json::from_str(l).unwrap()).find(|v: &serde_json::Value| v["event"] == "route").unwrap();
+        assert_eq!(route["cost_usd"], json!(1.5));
+
+        // A lead that reported nothing is unreported once, not also "unknown price".
+        let mut silent = report;
+        (silent.kernel.cost_usd, silent.kernel.tokens_unreported_calls) = (None, silent.kernel.model_calls);
+        assert_eq!(run_cost("unpriced-model", &silent).line, "cost $0.5000 (2 priced, 2 unreported)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

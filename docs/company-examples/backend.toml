@@ -1,0 +1,9 @@
+# Example only: copy to <BRIBEY_HOME>/company/specialists/ and adjust. Nothing installs it.
+name = "backend"
+role = "Builds and fixes server code, data handling and command-line tools."
+skills = []
+tools = ["read", "list", "glob", "grep", "find_symbol", "find_references", "edit", "multi_edit", "write", "run_check", "finish"]
+keywords = ["backend", "api", "server", "database", "endpoint", "cli"]
+default_tier = "local"
+max_cost_usd_per_task = 0.50
+checks = [["cargo", "test"]]

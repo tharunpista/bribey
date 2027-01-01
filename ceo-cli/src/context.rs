@@ -122,14 +122,7 @@ pub(crate) fn is_context_error(e: &str) -> bool {
         .any(|p| e.contains(p))
 }
 
-/// The answer after a reasoning model's thinking; empty when the thinking never finished.
-pub(crate) fn without_thinking(s: &str) -> &str {
-    match s.rsplit_once("</think>") {
-        Some((_, answer)) => answer.trim(),
-        None if s.contains("<think>") => "",
-        None => s.trim(),
-    }
-}
+pub(crate) use ceo_harness::subagents::without_thinking;
 
 fn fraction(setting: Option<&str>) -> f64 {
     setting.and_then(|s| s.trim().parse().ok()).filter(|f| (0.1..=COMPACT_AT).contains(f)).unwrap_or(COMPACT_AT)

@@ -1,3 +1,24 @@
-runs/
-__pycache__/
+# Build output
 target/
+
+# Bribey run ledgers, saved patches and candidate copies
+runs/
+
+# Python caches
+__pycache__/
+
+# Secrets: environment files, the encrypted key vault and its lock, private keys
+.env
+.env.*
+!.env.example
+credentials.vault
+credentials.lock
+*.vault
+*.pem
+*.p12
+*.key
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/

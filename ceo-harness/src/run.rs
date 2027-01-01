@@ -17,6 +17,7 @@ use crate::changes::{self, Changes, Kind, Verified};
 use crate::ledger::Ledger;
 use crate::permission::{self, Action, Decision, Policy, Rules};
 use crate::skills::{self, Skill};
+use crate::subagents::{self, SubReport, Subagents, TaskTool};
 use crate::tools::{default_tools, Env};
 use crate::verify::{self, CheckResult, Contract};
 use crate::workspace::{self, Snapshot};
@@ -64,6 +65,8 @@ pub struct TaskReport {
     pub test_changes: Changes,
     /// The original tests fail on this change: it passes only with its own test edits.
     pub tests_required: bool,
+    /// What each subagent did and cost; empty unless the run offered them.
+    pub subagents: Vec<SubReport>,
 }
 
 /// Write `candidate/` and `change.patch` into a new run folder. An earlier run's folder is never reused.
@@ -136,6 +139,17 @@ pub fn run_task(
     available_skills: &[Skill],
     approver: &mut dyn Approver,
 ) -> Result<TaskReport, String> {
+    run_task_with(spec, model, available_skills, approver, None)
+}
+
+/// `run_task`, where the lead model may also delegate research to read-only subagents.
+pub fn run_task_with(
+    spec: &TaskSpec,
+    model: &mut dyn Model,
+    available_skills: &[Skill],
+    approver: &mut dyn Approver,
+    subagents: Option<Subagents>,
+) -> Result<TaskReport, String> {
     let started = Instant::now();
     let started_at = unix_secs();
     // Read from the originals, before anything runs: a bad rules file stops the run.
@@ -171,12 +185,16 @@ pub fn run_task(
         verified: None,
         test_changes: Changes::new(),
         tests_required: false,
+        subagents: vec![],
     };
 
     if spec.contract.checks.is_empty() {
         log("blocked", json!({"reason": "no checks configured"}));
         return Ok(empty_report(Outcome::Blocked("no checks configured".into()), 0));
     }
+
+    // From the originals, like the rules: nothing the run writes can add a plugin.
+    let plugins = crate::plugins::load(&spec.source, home_dir.as_deref());
 
     // Checks that may not run end the task here: nothing is copied and no model call is spent.
     let policy = Rc::new(Policy { mode, rules, log: home_dir.map(|h| h.join("audit.log")) });
@@ -220,6 +238,26 @@ pub fn run_task(
         max_search_hits: 30,
     }));
     let mut tools = permission::gate(default_tools(env.clone()), &env, policy.clone());
+    tools.extend(crate::plugins::for_run(&plugins, &env, &policy));
+    let mut limits = spec.limits.clone();
+    let sub_reports: Rc<RefCell<Vec<SubReport>>> = Default::default();
+    if let Some(subagents) = subagents.filter(|s| s.max_jobs > 0) {
+        let scope = subagents::Scope {
+            root: spec.scratch.clone(),
+            contract: env.borrow().contract.clone(),
+            rules: policy.rules.clone(),
+            log: policy.log.clone(),
+            check_timeout: spec.check_timeout,
+            cancel: env.borrow().cancel.clone(),
+            deadline: started + spec.limits.deadline,
+            window: spec.limits.context_tokens,
+            max_output: spec.limits.max_output_tokens,
+        };
+        // In place of the entry that only refuses `task`.
+        tools.retain(|t| t.name() != "task");
+        tools.push(Box::new(TaskTool { subagents, scope, run_id: spec.run_id.clone(), started: 0, reports: sub_reports.clone() }));
+        limits.max_observation_bytes = limits.max_observation_bytes.max(TaskTool::RESULT_BYTES);
+    }
 
     let mut verify_ms = 0u128;
     let mut checks_out: Vec<CheckResult> = Vec::new();
@@ -244,7 +282,15 @@ pub fn run_task(
         outcome
     };
 
-    let report = kernel::run(&goal, model, &mut tools, spec.limits.clone(), &mut verifier);
+    let report = kernel::run(&goal, model, &mut tools, limits, &mut verifier);
+    let sub_reports = sub_reports.take();
+    for s in &sub_reports {
+        let sum = |f: fn(&ceo_core::Reply) -> Option<u64>| s.replies.iter().filter_map(f).sum::<u64>();
+        log("subagent", json!({
+            "id": s.id, "steps": s.steps, "outcome": s.outcome, "model_calls": s.replies.len(),
+            "prompt_tokens": sum(|r| r.prompt_tokens), "completion_tokens": sum(|r| r.completion_tokens),
+        }));
+    }
     let outcome = report.outcome.clone().unwrap_or(Outcome::Error("kernel ended without an outcome".into()));
     log("kernel", json!({
         "outcome": outcome.label(), "steps": report.steps, "model_calls": report.model_calls,
@@ -433,6 +479,7 @@ pub fn run_task(
         verified,
         test_changes,
         tests_required,
+        subagents: sub_reports,
     })
 }
 

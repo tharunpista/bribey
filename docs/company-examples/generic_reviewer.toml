@@ -1,0 +1,9 @@
+# Example only: copy to <BRIBEY_HOME>/company/specialists/ and adjust. Nothing installs it.
+name = "generic_reviewer"
+role = "Reads code and reports problems. Has no tool that changes files."
+skills = []
+tools = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "finish"]
+keywords = ["review", "audit"]
+default_tier = "local"
+max_cost_usd_per_task = 0.25
+checks = [["cargo", "clippy", "--", "-D", "warnings"]]

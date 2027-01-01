@@ -10,29 +10,34 @@
 //! skills     TOML skill files loaded from disk on each run
 //! search     the web_search tool, for the endpoint set in the providers file
 //! background shell jobs that outlive one chat turn
-//! sandbox    Landlock and seccomp confinement for checks
+//! sandbox    confinement for the shell and checks: Landlock+seccomp, Seatbelt, or a Windows Job Object
+//! plugins    tools from plugin.toml folders, project ones only when trusted
 //! permission allow, ask or deny for every model action, and the audit log
 //! run        one task end to end
+//! subagents  read-only research jobs, shared by chat and coding runs, in parallel for the latter
 
 pub mod approval;
-// Both need Linux system calls; elsewhere a stub with the same functions refuses.
-#[cfg_attr(not(target_os = "linux"), path = "background_off.rs")]
+// On platforms other than Linux, macOS and Windows, stubs with the same functions refuse.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "background_off.rs")]
 pub mod background;
 pub mod changes;
+pub mod company;
 pub mod cost;
 pub mod diff;
 pub mod ledger;
 pub mod nav;
 pub mod permission;
+pub mod plugins;
 pub mod run;
-#[cfg_attr(not(target_os = "linux"), path = "sandbox_off.rs")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "sandbox_off.rs")]
 pub mod sandbox;
 pub mod search;
 pub mod skills;
+pub mod subagents;
 pub mod tools;
 pub mod verify;
 pub mod workspace;
 
 pub use approval::{Approver, DenyAll, TerminalApprover};
-pub use run::{run_task, TaskReport, TaskSpec};
+pub use run::{run_task, run_task_with, TaskReport, TaskSpec};
 pub use verify::Contract;

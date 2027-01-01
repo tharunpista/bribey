@@ -59,6 +59,7 @@ pub fn doctor() -> Result<(), String> {
             line("FAIL", "skills", &e);
         }
     }
+    plugins();
     let ledger = PathBuf::from("runs/ledger.jsonl");
     match std::fs::OpenOptions::new().create(true).append(true).open(&ledger) {
         Ok(_) => line("OK", "ledger", &format!("writable: {}", ledger.display())),
@@ -71,6 +72,31 @@ pub fn doctor() -> Result<(), String> {
         Err(format!("{failures} check(s) failed"))
     } else {
         Ok(())
+    }
+}
+
+/// The plugins of this folder and the user: loaded, waiting for trust, or broken.
+fn plugins() {
+    let found = ceo_harness::plugins::load(&PathBuf::from("."), ceo_harness::permission::home().as_deref());
+    for p in &found.loaded {
+        let tools: Vec<&str> = p.tools.iter().map(|t| t.spec.name.as_str()).collect();
+        line("OK", &format!("plugin {}", p.name), &format!("{} loaded, tools: {}", p.version, tools.join(", ")));
+    }
+    for p in &found.untrusted {
+        let runs: Vec<String> = p.tools.iter().map(|t| format!("{} runs {:?}", t.spec.name, t.command)).collect();
+        line("WARN", &format!("plugin {}", p.name), &format!("untrusted, not loaded; {}", runs.join("; ")));
+        let how = if found.trust_tracked {
+            "git tracks .bribey/plugins-trusted, so it is ignored; untrack it, then list".to_string()
+        } else {
+            "to trust it, add to .bribey/plugins-trusted the line".to_string()
+        };
+        line("", "", &format!("{how}: {} {}", p.name, p.hash));
+    }
+    for (dir, why) in &found.invalid {
+        line("WARN", "plugin", &format!("{}: {}", dir.display(), why.replace('\n', " ")));
+    }
+    if found.loaded.is_empty() && found.untrusted.is_empty() && found.invalid.is_empty() {
+        line("OK", "plugins", "none");
     }
 }
 

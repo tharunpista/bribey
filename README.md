@@ -44,6 +44,22 @@ Only the Linux column has been tested. Everything else is work in progress.
 | `ceo-vault` | Encrypted key storage. |
 | `ceo-cli` | The `bribey` binary: the terminal UI, commands and sessions. |
 
+## Install
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tharunpista/bribey/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/tharunpista/bribey/main/install.ps1 | iex
+```
+
+The installer downloads the binary from the latest GitHub release, checks it against `SHA256SUMS`, installs it to `~/.local/bin` (Windows: `%LOCALAPPDATA%\bribey\bin`) and adds that folder to your PATH if needed. It works once a release has been published. The Windows and macOS installers have not been tested yet.
+
 ## Build
 
 Requires a Rust toolchain (rustup, stable).
@@ -116,9 +132,11 @@ Esc cancels the current answer or a running check.
 
 Shared by chat and coding runs (the names are the same in both):
 
-`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`.
+`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
 
-Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only.
+Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
+
+In plan mode only `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `git_status`, `git_diff`, `todo`, `tool_search` and `exit_plan_mode` work, whatever the rules allow. Leaving takes `/mode` or your yes. `task` runs a read-only subagent (8 tool steps by default, at most 12) and returns only its answer, at most 4000 bytes.
 
 ## Permissions
 

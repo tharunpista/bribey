@@ -266,6 +266,7 @@ fn start(app: &mut App, goal: &str) {
         time_limit: None,
         old_bytes: None,
         patch: None,
+        subagents: 0,
     };
     let profile: Profile = app.profile.clone();
     let ledger = app.code.ledger.clone();

@@ -1,0 +1,9 @@
+# Example only: copy to <BRIBEY_HOME>/company/specialists/ and adjust. Nothing installs it.
+name = "frontend"
+role = "Builds and fixes web pages: HTML, CSS and browser JavaScript."
+skills = []
+tools = ["read", "list", "glob", "grep", "edit", "multi_edit", "write", "run_check", "finish"]
+keywords = ["frontend", "html", "css", "javascript", "page", "button", "ui"]
+default_tier = "local"
+max_cost_usd_per_task = 0.50
+checks = [["npm", "test"]]
