@@ -52,11 +52,12 @@ fn run(call: &mut Call, args: &Value) -> Result<String, String> {
     let matches: Vec<String> = visible.iter().filter(|f| matcher.is_match(f)).cloned().collect();
     let focus = args["focus"].as_str().unwrap_or("");
     let mut hits = if find::terms(focus).is_empty() { matches.clone() } else { Vec::new() };
-    // Words, not a pattern that names files: rank by them.
-    let words = if !focus.is_empty() { focus } else if hits.is_empty() && !pattern.contains(['*', '?']) { arg(args, "pattern")? } else { "" };
+    // Words, not a pattern that names files: rank every file by them, with `focus` as more words.
+    let by_words = matches.is_empty() && !pattern.contains(['*', '?']);
+    let words = &if by_words { format!("{} {focus}", arg(args, "pattern")?) } else { focus.to_string() };
     let mut top = None;
     if !find::terms(words).is_empty() {
-        let all = if focus.is_empty() { visible } else { matches };
+        let all = if by_words { visible } else { matches };
         let file = |p: &str| checked_file(&base, p.strip_prefix(&prefix).unwrap_or(p)).ok();
         let modified = |p: &str| file(p).and_then(|(_, m)| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
         let text = |p: &str| file(p).filter(|(_, m)| m.len() <= MAX_TEXT_BYTES).and_then(|(f, _)| fs::read_to_string(f).ok());

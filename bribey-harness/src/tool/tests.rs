@@ -326,3 +326,11 @@ fn find_by_meaning_reads_documents_notes_and_kept_pages_but_nothing_protected() 
     let out = p.run("find", json!({"pattern": "zebra crossing"})).unwrap();
     assert!(out.contains("away/zebra-crossing.txt") && out.contains("memory note walk"), "{out}");
 }
+
+#[test]
+fn find_by_words_looks_at_every_file_when_focus_is_given_too() {
+    let mut p = project("words-focus", "");
+    p.put("calc.py", "def add(a, b): pass\n");
+    let out = p.run("find", json!({"pattern": "calc", "focus": "calc"})).unwrap();
+    assert!(out.contains("calc.py") && p.asked.is_empty(), "{out} {:?}", p.asked);
+}

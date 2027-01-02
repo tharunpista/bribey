@@ -53,6 +53,13 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
+/// The name that `wanted` most likely means: one holds the other, or they differ by a few letters.
+pub(crate) fn closest<'a>(wanted: &str, names: &[&'a str]) -> Option<&'a str> {
+    let wanted = wanted.to_lowercase();
+    let far = |n: &str| if wanted.len() > 2 && (n.contains(&wanted) || wanted.contains(n)) { 0 } else { distance(&wanted, n) };
+    names.iter().copied().min_by_key(|n| far(n)).filter(|n| far(n) <= (wanted.len() / 3).max(1))
+}
+
 /// How well one word of a path answers one word of the question.
 fn word_score(term: &str, word: &str) -> usize {
     let (short, long) = (term.len().min(word.len()), term.len().max(word.len()));

@@ -447,7 +447,7 @@ impl Policy {
                     return self.record(&name, logged, "approved", &why);
                 }
                 self.record(&name, logged, "refused", &why)?;
-                Err(format!("the user did not approve this ({why}); not run"))
+                Err(format!("the user did not approve this ({why}); not run. Do not try it again or another way: go on without it, and tell the user what was not done"))
             }
             // Edits only reach the staged copy: the question is asked when they are applied (apply? y/n, --apply).
             (Decision::Ask(why), None) if self.mode != Mode::DontAsk && matches!(action, Action::Write | Action::Edit) => {

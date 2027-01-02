@@ -57,7 +57,7 @@ pub fn actions(reply: &Reply, specs: &[ToolSpec]) -> Vec<(String, Value)> {
         return vec![(call.name.clone(), call.args.clone())];
     }
     let text = without_thinking(&reply.text);
-    let bare = text.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let bare = unfenced(text);
     if let Some(calls) = calls(bare, specs) {
         return calls;
     }
@@ -74,6 +74,35 @@ pub fn actions(reply: &Reply, specs: &[ToolSpec]) -> Vec<(String, Value)> {
     }
 }
 
+/// A reply that is one fenced block, without the fence.
+fn unfenced(text: &str) -> &str {
+    let inside = text.strip_prefix("```").map_or(text, |t| t.trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+    inside.trim_end_matches("```").trim()
+}
+
+/// Whether a reply that holds no call `actions` can read was still meant as one: cut off, without the tool's name, in
+/// an unknown form, or after prose where it does not run. A call quoted in a code fence or inside a line is not.
+pub fn broken_call(text: &str) -> bool {
+    if text.rfind("<tool_call>").is_some_and(|at| !text[at..].contains("</tool_call>")) {
+        return true;
+    }
+    let text = without_thinking(text);
+    let bare = unfenced(text);
+    let keys = |t: &str| ["tool", "args"].iter().any(|k| t.strip_prefix('{').is_some_and(|t| t.trim_start().starts_with(&format!("\"{k}\""))));
+    let whole = match serde_json::from_str::<Value>(bare) {
+        Ok(v) => bribey_core::protocol::json_call(&v).is_some() || v["args"].is_object() && v.as_object().is_some_and(|o| o.len() == 1),
+        Err(_) => keys(bare),
+    };
+    let mut fenced = false;
+    let marked = |line: &str| {
+        fenced ^= line.trim_start().starts_with("```");
+        !fenced && ["<tool>", "<tool_call>", "<function="].iter().any(|m| line.trim_start().starts_with(m))
+    };
+    // A JSON call that ends a reply after other text did not run: it needs the whole reply.
+    let trailing = text.rfind("\n{\"tool\"").map(|at| text[at..].trim_end().trim_end_matches("```"));
+    whole || bare.lines().any(marked) || trailing.is_some_and(|t| serde_json::from_str::<Value>(t).is_ok_and(|v| v["args"].is_object()))
+}
+
 /// `text` as nothing but calls; None when anything else is in it.
 fn calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<(String, Value)>> {
     // Old and coding-only names are calls too: the harness refuses them and says why.
@@ -87,14 +116,16 @@ fn calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<(String, Value)>> {
         if text.starts_with('{') {
             let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
             let value = values.next()?.ok()?;
-            let name = value["tool"].as_str().filter(|n| known(n))?.to_string();
-            out.push((name, value.get("args").cloned().unwrap_or_else(|| json!({}))));
+            let call = match (value["tool"].as_str(), bribey_core::protocol::json_call(&value)) {
+                (Some(name), _) if known(name) => (name.to_string(), value.get("args").cloned().unwrap_or_else(|| json!({}))),
+                // Nothing but a tool and its arguments is a call, if to a tool that does not exist: the answer says which do.
+                (tool, Some(call)) if known(&call.name) || (tool.is_some() && value.as_object().is_some_and(|o| o.len() == 2)) => (call.name, call.args),
+                _ => return None,
+            };
+            out.push(call);
             text = &text[values.byte_offset()..];
         } else {
             let tagged = bribey_core::protocol::tagged_calls(text, specs)?;
-            if !tagged.iter().all(|c| known(&c.name)) {
-                return None;
-            }
             out.extend(tagged.into_iter().map(|c| (c.name, c.args)));
             return Some(out);
         }

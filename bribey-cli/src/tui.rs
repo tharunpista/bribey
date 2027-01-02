@@ -447,8 +447,15 @@ fn poll_turn(app: &mut App) {
     while let Some(turn) = &app.turn {
         match turn.rx.try_recv() {
             Ok(Msg::Note(text)) => app.note(&text),
-            Ok(Msg::Plan(plan)) => app.summary.todo = plan,
-            Ok(Msg::Work(work)) => app.summary.work = work,
+            // On disk at once, so a crash in the middle of a turn loses nothing that is done.
+            Ok(Msg::Plan(plan)) => {
+                app.summary.todo = plan;
+                save_session(app);
+            }
+            Ok(Msg::Work(work)) => {
+                app.summary.work = work;
+                save_session(app);
+            }
             Ok(Msg::Ask(question, reply)) => {
                 app.note(&format!("{question}\nallow? type y and Enter; anything else is no"));
                 app.scroll_up = 0;
@@ -852,6 +859,8 @@ fn session_json(app: &App) -> serde_json::Value {
         "model_id": app.profile.model,
         "model_path": app.profile.model_path,
         "messages": messages,
+        // Only a turn that is still running has one: after a crash it is the message without an answer.
+        "pending": app.turn.as_ref().map(|t| &t.question),
         "summary": app.summary.to_json(),
     })
 }
@@ -962,6 +971,10 @@ fn load_conversation(app: &mut App, v: &serde_json::Value) {
     app.summary = Summary::from_json(&v["summary"], app.history.len());
     app.title = v["title"].as_str().unwrap_or("").to_string();
     app.scroll_up = 0;
+    if let Some(question) = v["pending"].as_str() {
+        app.input = question.to_string();
+        app.note("Bribey ended while it was working on this message. What it had done is kept; press Enter to send the message again and go on.");
+    }
 }
 
 /// Puts the conversation back on its saved route, and says where the next message goes if that changes
@@ -1030,6 +1043,7 @@ fn start_turn(app: &mut App, text: String) {
         let _ = tx.send(Msg::Done(Box::new(Answer { result, notes: asked.notes, spent: asked.spent, summary })));
     });
     app.turn = Some(Turn { rx, ask: None, question, cancel });
+    save_session(app);
 }
 
 fn finish_turn(app: &mut App, answer: Answer, question: &str) {
@@ -1403,6 +1417,30 @@ mod resume_tests {
             eprintln!("ask round trip {typed:?}: {:?}", started.elapsed());
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_a_turn_leaves_a_session_that_goes_on() {
+        let dir = std::env::temp_dir().join(format!("bribey-crash-{}", std::process::id()));
+        let mut a = app(claude(), "fable");
+        a.session = Some(dir.join("1.json"));
+        let before = a.history.len();
+        let (tx, rx) = mpsc::channel();
+        a.turn = Some(Turn { rx, ask: None, question: "fix the parser".into(), cancel: Default::default() });
+        let mut done = crate::work::Work::default();
+        done.record(std::path::Path::new("/"), None, "write", &serde_json::json!({"path": "made.txt", "content": "x"}), &Ok("created".into()), false);
+        tx.send(Msg::Work(done.clone())).unwrap();
+        poll_turn(&mut a);
+        // Nothing runs after this: the process is gone.
+        let saved = sessions::list(&dir).0;
+        let mut b = app(claude(), "fable");
+        load_conversation(&mut b, &saved[0].1);
+        assert_eq!((b.input.as_str(), &b.summary.work, b.history.len()), ("fix the parser", &done, before));
+        // An answered message is not pending any more.
+        a.turn = None;
+        save_session(&mut a);
+        assert!(sessions::list(&dir).0[0].1["pending"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

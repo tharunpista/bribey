@@ -105,7 +105,7 @@ impl From<Failure> for ModelError {
     }
 }
 
-/// Retry policy for HTTP calls. `sleep` is injected so tests run without waiting.
+/// Retry policy for model calls. `sleep` is injected so tests run without waiting.
 #[derive(Debug, Clone, Copy)]
 pub struct Retry {
     pub attempts: u32,
@@ -533,10 +533,13 @@ pub fn default_profiles() -> Vec<Profile> {
 
 /// Turn a provider reply into text + counts. Missing usage stays `None`.
 /// A reply with a tool call may have `"content": null`; that is text "".
+/// Ends a reply that the length limit cut short.
+pub const CUT: &str = "\n[cut off: the reply hit the length limit]";
+
 /// A reply the server cut short says so.
 fn marked(text: &str, cut: bool) -> String {
-    let note = if cut { "\n[cut off: the reply hit the length limit]" } else { "" };
-    format!("{}{note}", text.trim())
+    // The space at a cut belongs to what comes next.
+    if cut { format!("{}{CUT}", text.trim_start()) } else { text.trim().to_string() }
 }
 
 pub fn parse_openai(d: &Value) -> Result<Reply, ModelError> {
@@ -544,6 +547,7 @@ pub fn parse_openai(d: &Value) -> Result<Reply, ModelError> {
     let text = match d["choices"][0]["message"]["content"].as_str() {
         Some(t) => t,
         None if tool_call.is_some() || d["choices"][0]["finish_reason"] == "length" => "",
+        None if d["choices"][0]["message"].is_object() => return Err(ModelError::new(ErrorKind::Empty, "the model sent an empty reply")),
         None => return Err(ModelError::other(format!("unexpected reply: {}", short(d)))),
     };
     Ok(Reply {
@@ -607,7 +611,7 @@ pub fn parse_claude_cli(d: &Value) -> Reply {
         (None, None)
     };
     Reply {
-        text: d["result"].as_str().unwrap_or("").trim().to_string(),
+        text: marked(d["result"].as_str().unwrap_or(""), d["stop_reason"] == "max_tokens"),
         tool_call: None,
         cached_prompt_tokens: cached,
         prompt_tokens: prompt,
@@ -718,6 +722,25 @@ struct Out {
     status: String,
     stdout: String,
     stderr: String,
+}
+
+/// A vendor CLI gives its service's error as text only. A used-up plan is no reason to try again in a second.
+fn cli_failure(msg: String) -> Failure {
+    let text = msg.to_lowercase();
+    let code = |codes: &[&str]| text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| codes.contains(&w));
+    let says = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
+    let kind = if says(&["usage limit", "limit reached", "hit your limit", "quota"]) {
+        ErrorKind::Other
+    } else if code(&["429"]) || says(&["rate limit", "rate_limit", "too many requests"]) {
+        ErrorKind::RateLimited
+    } else if code(&["500", "502", "503", "504", "529"]) || says(&["overloaded", "internal server error"]) {
+        ErrorKind::Server
+    } else if says(&["econnreset", "econnrefused", "etimedout", "enotfound", "eai_again", "fetch failed", "socket hang up", "connection error", "connection reset", "connection refused", "network error"]) {
+        ErrorKind::Unavailable
+    } else {
+        ErrorKind::Other
+    };
+    Failure::new(kind, msg)
 }
 
 fn is_set(cancel: Option<&AtomicBool>) -> bool {
@@ -870,7 +893,7 @@ pub struct ProviderModel {
     /// Ask OpenAI-style servers for a JSON object. Without it, local servers returned empty replies
     /// (measured: content "" with finish "stop" on 3 of 3 plain requests; valid JSON on 3 of 3 with it).
     pub json_actions: bool,
-    /// Retry policy for HTTP calls. CLI calls are not retried: each one is a full model run.
+    /// Retry policy. A CLI call is retried only when its service was busy or unreachable, never after a timeout.
     pub retry: Retry,
     /// The model that actually answered, when the reply says so (claude CLI, HTTP APIs). None otherwise.
     pub served_by: Option<String>,
@@ -952,8 +975,13 @@ impl ProviderModel {
         let result = match req.send_json(body.clone()) {
             Ok(resp) => resp.into_json::<Value>().map_err(|e| {
                 // Windows reports a stalled body with a kind other than TimedOut, so the text is checked for a timeout too.
-                let timed_out = e.kind() == std::io::ErrorKind::TimedOut || classify_transport(&e.to_string()) == ErrorKind::Timeout;
-                let kind = if timed_out { ErrorKind::Timeout } else { ErrorKind::Other };
+                let text = e.to_string();
+                let kind = match classify_transport(&text) {
+                    _ if e.kind() == std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+                    // The connection dropped in the middle of the reply.
+                    ErrorKind::Other if text.contains("EOF while parsing") || text.contains("closed before") => ErrorKind::Unavailable,
+                    kind => kind,
+                };
                 Failure::new(kind, format!("bad or unfinished JSON from {url}: {e}"))
             }),
             Err(ureq::Error::Status(code, resp)) => {
@@ -970,7 +998,7 @@ impl ProviderModel {
         if is_set(self.cancel.as_deref()) { Err(cancelled()) } else { result }
     }
 
-    /// HTTP POST with bounded exponential backoff for retryable failures only.
+    /// HTTP POST, retried.
     fn http_post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> Result<Value, Failure> {
         // Checked once, before any attempt: a refused body is never sent, not even on retry.
         if let Some(kind) = secret_scan::scan(&image::without_data(body.to_string()), &secret_scan::loaded_secrets()) {
@@ -979,10 +1007,15 @@ impl ProviderModel {
                 format!("refusing to send: the request contains {kind}; remove it from the prompt and try again"),
             ));
         }
+        self.retried(true, || self.http_post_once(url, body, headers))
+    }
+
+    /// Runs `call` again, with bounded exponential backoff, after a failure that may pass.
+    fn retried<T>(&self, timeouts: bool, call: impl Fn() -> Result<T, Failure>) -> Result<T, Failure> {
         let mut attempt = 1;
         loop {
-            match self.http_post_once(url, body, headers) {
-                Err(f) if f.kind.retryable() && attempt < self.retry.attempts => {
+            match call() {
+                Err(f) if f.kind.retryable() && (timeouts || f.kind != ErrorKind::Timeout) && attempt < self.retry.attempts => {
                     let mut left = self.retry.base * 2u32.pow(attempt - 1);
                     // A cancellable wait is sliced so Esc is seen during backoff.
                     let slice = if self.cancel.is_some() { Duration::from_millis(50) } else { left };
@@ -993,6 +1026,12 @@ impl ProviderModel {
                     }
                     attempt += 1;
                 }
+                Err(mut f) if attempt > 1 => {
+                    if f.msg != "cancelled" {
+                        f.msg.push_str(&format!(" (tried {attempt} times)"));
+                    }
+                    return Err(f);
+                }
                 other => return other,
             }
         }
@@ -1001,13 +1040,15 @@ impl ProviderModel {
     /// Subscription CLI call, bounded by the profile timeout. A non-zero exit is an error.
     /// Stdout and stderr of a CLI that exited 0.
     fn run_cli(&self, program: &str, args: &[&str], input: &str) -> Result<(String, String), Failure> {
-        let out = run_bounded(program, args, input, self.timeout, self.cancel.as_deref())?;
-        if !out.ok {
-            // Some CLIs report their real error on stdout, not stderr.
-            let err = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
-            return Err(Failure::other(format!("{program} exited {}: {}", out.status, tail(err))));
-        }
-        Ok((out.stdout, out.stderr))
+        self.retried(false, || {
+            let out = run_bounded(program, args, input, self.timeout, self.cancel.as_deref())?;
+            if !out.ok {
+                // Some CLIs report their real error on stdout, not stderr.
+                let err = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
+                return Err(cli_failure(format!("{program} exited {}: {}", out.status, tail(err))));
+            }
+            Ok((out.stdout, out.stderr))
+        })
     }
 }
 
@@ -1096,18 +1137,22 @@ impl Model for ProviderModel {
                 if let Some(m) = p.chosen_model() {
                     args.extend(["--model", m]);
                 }
-                let out = run_bounded(&p.cli(), &args, &flatten(messages), self.timeout, self.cancel.as_deref())?;
-                let (v, mut calls) = claude_stream(&out.stdout);
-                if calls.is_empty() {
-                    if !out.ok {
-                        let why = v.as_ref().and_then(|v| v["result"].as_str()).unwrap_or(if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
-                        return Err(Failure::other(format!("{} exited {}: {}", p.cli(), out.status, tail(why))).into());
+                let prompt = flatten(messages);
+                let (v, mut calls) = self.retried(false, || {
+                    let out = run_bounded(&p.cli(), &args, &prompt, self.timeout, self.cancel.as_deref())?;
+                    let (v, calls) = claude_stream(&out.stdout);
+                    if calls.is_empty() {
+                        if !out.ok {
+                            let why = v.as_ref().and_then(|v| v["result"].as_str()).unwrap_or(if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
+                            return Err(cli_failure(format!("{} exited {}: {}", p.cli(), out.status, tail(why))));
+                        }
+                        let v = v.as_ref().ok_or_else(|| Failure::other("claude output was not JSON"))?;
+                        if v["is_error"].as_bool() == Some(true) {
+                            return Err(cli_failure(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
+                        }
                     }
-                    let v = v.as_ref().ok_or_else(|| ModelError::other("claude output was not JSON"))?;
-                    if v["is_error"].as_bool() == Some(true) {
-                        return Err(ModelError::other(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
-                    }
-                }
+                    Ok((v, calls))
+                })?;
                 let v = v.unwrap_or_default();
                 // modelUsage names the model that really ran; record it so the interface can show it.
                 self.served_by = main_model(&v);
@@ -1117,7 +1162,7 @@ impl Model for ProviderModel {
                     reply.tool_call = Some(calls.remove(0));
                     self.more = calls;
                 } else if reply.text.is_empty() {
-                    return Err(ModelError::other("claude returned no answer"));
+                    return Err(ModelError::new(ErrorKind::Empty, "claude returned no answer"));
                 }
                 Ok(reply)
             }
@@ -1129,6 +1174,7 @@ impl Model for ProviderModel {
                 let a = direct::chat(&path, p.n_gpu_layers, p.n_ctx, &msgs, max_tokens as i32, thinking, self.timeout, self.cancel.as_deref())?;
                 self.served_by = Some(format!("{} on {}", p.model, a.device));
                 let (text, mut calls) = tagged_reply(a.text, tools);
+                let text = marked(&text, a.completion_tokens >= u64::from(max_tokens));
                 let tool_call = (!calls.is_empty()).then(|| calls.remove(0));
                 self.more = calls;
                 Ok(Reply {
@@ -1184,7 +1230,7 @@ impl Model for ProviderModel {
                 result?;
                 let text = text.map_err(|_| ModelError::other("codex exited 0 but wrote no answer file"))?;
                 if text.trim().is_empty() {
-                    return Err(ModelError::other("codex exited 0 but gave no answer"));
+                    return Err(ModelError::new(ErrorKind::Empty, "codex exited 0 but gave no answer"));
                 }
                 Ok(text_reply(text.trim()))
             }

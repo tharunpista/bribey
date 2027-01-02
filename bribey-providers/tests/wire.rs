@@ -173,6 +173,15 @@ fn server_errors_are_retried_up_to_three_attempts_then_fail() {
 }
 
 #[test]
+fn a_connection_that_drops_in_the_middle_of_a_reply_is_retried() {
+    let whole = json!({"choices": [{"message": {"content": "done"}}]}).to_string();
+    // The first body is valid HTTP but ends inside the JSON.
+    let mock = serve(vec![(200, whole[..20].to_string()), (200, whole)]);
+    assert_eq!(model(profile(&mock.url, Wire::OpenAi)).complete(&user("hi"), &[], 5).unwrap().text, "done");
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn auth_failure_is_never_retried() {
     let mock = serve(vec![(401, "{}".into()), (200, "{}".into())]);
     assert!(model(profile(&mock.url, Wire::OpenAi)).complete(&user("hi"), &[], 5).is_err());

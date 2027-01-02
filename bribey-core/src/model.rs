@@ -49,6 +49,8 @@ pub enum ErrorKind {
     Auth,
     BadRequest,
     Unavailable,
+    /// The model answered with nothing at all.
+    Empty,
     Other,
 }
 
@@ -94,7 +96,7 @@ impl ModelError {
         Self { kind, message: message.into() }
     }
 
-    /// For failures with no category (an empty reply, a parse error). Not retried.
+    /// For failures with no category (a parse error). Not retried.
     pub fn other(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Other, message)
     }

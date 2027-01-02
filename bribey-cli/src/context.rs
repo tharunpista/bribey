@@ -128,7 +128,7 @@ pub(crate) fn head(s: &str, bytes: usize) -> &str {
 
 pub(crate) fn is_context_error(e: &str) -> bool {
     let e = e.to_lowercase();
-    ["longer than the model context", "context_length_exceeded", "maximum context length", "prompt is too long", "available context size", "exceed_context_size"]
+    ["longer than the model context", "context_length_exceeded", "maximum context length", "prompt is too long", "input is too long", "exceeds the context window", "reduce the length of the messages", "available context size", "exceed_context_size"]
         .iter()
         .any(|p| e.contains(p))
 }
@@ -151,7 +151,7 @@ pub(crate) fn trigger(budget: usize) -> usize {
 /// because a stub would hide the exact failure and the model would repeat the same attempt.
 /// shortcut: matched on words in the text, not on the tool that produced it; upgrade when tools return a status field.
 pub(crate) fn needed_for_repair(content: &str) -> bool {
-    const MARKS: [&str; 6] = ["FAILED", "panicked", "error:", "not approved", "denied", "refused"];
+    const MARKS: [&str; 7] = ["FAILED", "panicked", "error:", "not approved", "did not approve", "denied", "refused"];
     MARKS.iter().any(|m| content.contains(m))
 }
 

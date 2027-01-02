@@ -4,7 +4,8 @@
     scripts/realtest.py [--provider claude-sub] [--bin PATH] [task ...]
 
 Each task uses a fresh folder. Approvals are answered yes, except for anything that deletes,
-uses sudo, sends or downloads, or opens apps and browsers.
+uses sudo, sends or downloads, reaches outside the task's folder, or opens apps and browsers. Notes, logs and
+undo copies go to a throwaway settings folder, never to the user's.
 """
 import argparse, os, pty, re, select, shutil, subprocess, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 REFUSE = re.compile(r"\brm\b|delete|sudo|\bopen\b|browser|desktop|send|download", re.I)
-PRINTED = re.compile(r'\{\s*"(args|tool)"\s*:')
+PRINTED = re.compile(r'\{\s*"(args|tool)"\s*:|<tool>|<tool_call>|<function=')
 
 
 def read(root, name):
@@ -87,9 +88,11 @@ def run(name, binary, provider, timeout):
     root = Path(tempfile.mkdtemp(prefix=f"bribey-real-{name}-"))
     if seed:
         seed(root)
+    home = tempfile.mkdtemp(prefix="bribey-real-home-")
     master, slave = pty.openpty()
     p = subprocess.Popen(["setsid", "--ctty", "--wait", binary, "chat", "--provider", provider],
-                         cwd=root, stdin=slave, stdout=subprocess.PIPE, stderr=slave, start_new_session=True)
+                         cwd=root, stdin=slave, stdout=subprocess.PIPE, stderr=slave, start_new_session=True,
+                         env={**os.environ, "BRIBEY_HOME": home})
     os.close(slave)
     out, tty, seen_out, seen_tty = "", "", 0, 0
     queue, start, finished = ["/mode accept-edits", *turns], time.time(), False
@@ -111,9 +114,10 @@ def run(name, binary, provider, timeout):
             seen_tty = len(tty)
             send("")
         elif tty[seen_tty:].rstrip().endswith("[y/N]"):
-            question = tty[seen_tty:].strip().splitlines()[-1]
+            question = tty[seen_tty:].strip()
             seen_tty = len(tty)
-            send("n" if REFUSE.search(question) else "y")
+            # The body of an edit follows its question, so only "outside" is looked for in all of it.
+            send("n" if "outside the project" in question or REFUSE.search(question.splitlines()[-1]) else "y")
         elif out[seen_out:].endswith("answer> "):
             seen_out = len(out)
             send("teal")
@@ -134,6 +138,7 @@ def run(name, binary, provider, timeout):
             p.kill()
             p.wait()
     os.close(master)
+    shutil.rmtree(home, ignore_errors=True)
     (root / "transcript.txt").write_text(out + "\n--- terminal ---\n" + tty)
     ok = finished and check(root)
     why = "" if ok else "result not on disk" if finished else "exited early" if exited else "timed out"

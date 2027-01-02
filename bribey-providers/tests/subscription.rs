@@ -106,3 +106,26 @@ fn silent_or_error_replies_are_errors() {
     assert!(err.to_string().contains("auto-denied"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A busy or unreachable service behind a CLI is asked again, a bounded number of times; a used-up plan is not.
+#[test]
+fn a_cli_is_retried_only_when_its_service_was_busy_or_unreachable() {
+    let dir = std::env::temp_dir().join(format!("bribey-busy-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ask = [Message { role: Role::User, content: "hi".into() }];
+    for (says, tries) in [("API Error: 529 Overloaded", 3), ("API Error: 429 rate_limit_error", 3), ("getaddrinfo EAI_AGAIN api.anthropic.com", 3), ("Claude usage limit reached, resets 5pm", 1), ("Invalid API key", 1)] {
+        let (bin, count) = (dir.join("claude"), dir.join("count"));
+        std::fs::write(&count, "").unwrap();
+        let body = format!("#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && {{ echo '{{\"loggedIn\": true}}'; exit 0; }}\ncat >/dev/null\necho x >> {}\necho '{{\"is_error\":true,\"result\":\"{says}\"}}'\n", count.display());
+        std::fs::write(&bin, body).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut p: Profile = catalog::builtin().into_iter().find(|p| p.name == "claude-sub").unwrap();
+        p.bin = bin.display().to_string();
+        let mut m = ProviderModel::new(p, Duration::from_secs(10));
+        m.retry.sleep = |_| {};
+        let err = m.complete(&ask, &[], 100).unwrap_err().to_string();
+        assert!(err.contains(says) && err.contains("(tried 3 times)") == (tries == 3), "{err}");
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), tries, "{says}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

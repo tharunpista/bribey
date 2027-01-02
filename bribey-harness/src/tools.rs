@@ -169,11 +169,12 @@ pub fn registry() -> Vec<ToolSpec> {
 }
 
 /// Names that were replaced, each with the one to use now.
-pub const RENAMED: [(&str, &str); 15] = [
+pub const RENAMED: [(&str, &str); 16] = [
     ("search", "grep"),
     ("create_file", "write"),
     ("list_dir", "list"),
     ("open_app", "open"),
+    ("bash", "shell"),
     ("fetch", "web"),
     ("web_search", "web"),
     ("web_read", "web"),
@@ -1472,7 +1473,12 @@ impl ChatTools {
         if !self.broad() && (matches!(name, "edit" | "multi_edit" | "write" | "shell") || self.plugin(name).is_some()) {
             let _ = self.original_tests();
         }
-        let out = self.call(name, args, approve, cancel);
+        // A former name has its own arguments, which its tool reads.
+        let spec = self.all_specs().into_iter().find(|s| s.name == name);
+        let out = match spec.map_or_else(|| Ok(args.clone()), |s| bribey_core::protocol::fit_args(&s, args)) {
+            Ok(args) => self.call(name, &args, approve, cancel),
+            Err(why) => Err(why),
+        };
         if !self.logged {
             let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
@@ -1672,6 +1678,13 @@ impl ChatTools {
         Ok(changes.into_keys().collect())
     }
 
+    fn unknown(&self, name: &str) -> String {
+        let all = self.all_specs();
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).filter(|n| self.offers(n)).collect();
+        let closest = find::closest(name, &names).map_or_else(String::new, |n| format!(" Did you mean {n}?"));
+        format!("unknown tool: {name}.{closest} Nothing ran. The tools are: {}", names.join(", "))
+    }
+
     fn call(&mut self, name: &str, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
         if crate::tool::get(name).is_some() {
             return crate::tool::run(&mut crate::tool::Call { chat: self, approve, cancel }, name, args);
@@ -1713,7 +1726,7 @@ impl ChatTools {
                     _ => FindReferencesTool(env).run(args),
                 }
             }
-            other => Err(format!("unknown tool: {other}")),
+            other => Err(self.unknown(other)),
         }
     }
 }
