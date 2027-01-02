@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 
 /// Tools whose schema is sent only once a turn asks for them: name, the words that ask, what `tool_search` says of it.
 /// Every other tool is always sent.
-pub(super) const DEFERRED: [(&str, &str, &str); 22] = [
+pub(super) const DEFERRED: [(&str, &str, &str); 19] = [
     (
         "web_read",
         "web internet online search url http https latest news docs website",
@@ -67,21 +67,6 @@ pub(super) const DEFERRED: [(&str, &str, &str); 22] = [
         "web_search",
         "web online internet google news latest",
         "search the web",
-    ),
-    (
-        "multi_edit",
-        "rename refactor multiple several replacements",
-        "several edits to one file",
-    ),
-    (
-        "shell_output",
-        "background output log logs",
-        "output of a background command",
-    ),
-    (
-        "shell_stop",
-        "background stop kill job",
-        "stop a background command",
     ),
     (
         "find_symbol",

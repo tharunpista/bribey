@@ -43,6 +43,7 @@ mod script;
 pub mod search;
 pub mod skills;
 pub mod subagents;
+mod tool;
 pub mod tools;
 pub mod verify;
 pub mod web_read;

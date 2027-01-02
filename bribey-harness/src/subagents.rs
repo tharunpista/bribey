@@ -47,7 +47,7 @@ pub fn action(reply: &Reply, specs: &[ToolSpec]) -> Option<(String, Value)> {
 
 /// The only tools that run when bare JSON calls follow prose: they look, or change project files that /undo restores.
 /// Anything that runs a command or reaches outside the project must be the whole reply.
-const AFTER_PROSE: [&str; 12] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit"];
+const AFTER_PROSE: [&str; 13] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit", "find"];
 
 /// Every call in a reply. Without a structured one, the text must be calls alone, as JSON objects or `<tool_call>`
 /// blocks. After prose, calls must end the reply, outside any code fence: `<tool_call>` blocks are the model's own

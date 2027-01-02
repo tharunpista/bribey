@@ -59,3 +59,30 @@ Rebuilt on its own git branch; merged only with the owner's approval.
 ## Done means
 
 All realtest tasks pass on the three model kinds, and tokens per task are no higher than before.
+
+## Findings from the references (read 2027-01-02)
+
+Paths are under `~/Projects/reference/`. OC = `opencode/packages/core/src/tool`, CX = `codex/codex-rs`,
+CL = `openclaw/src/agents`.
+
+- **Codex has no read or grep tool.** It gives the model a shell (`CX/core/src/tools/handlers/shell_spec.rs`:
+  `exec_command`, `write_stdin`, session ids, `yield_time_ms`, `max_output_tokens`) and `apply_patch`.
+  Output keeps head and tail (`CX/utils/head-tail-buffer`).
+- **Read** (`OC/plugin/read.ts`, `OC/read-filesystem.ts`, `CL/sessions/tools/read.ts`): `path`, `offset`,
+  `limit`; folders are listed; 2,000 lines / 50 KB a page; says where the next page starts; streams large
+  files; a NUL byte means binary; the description says the line-number prefix is not file content.
+- **Edit** (`OC/plugin/edit.ts`, `CX/apply-patch/src/seek_sequence.rs`, `CL/sessions/tools/edit-diff.ts`):
+  match in tiers (exact, typographic punctuation, trailing whitespace) on an LF view; must be unique unless
+  replace-all; ambiguity lists the matching lines; a miss returns the closest current lines so no re-read is
+  needed, and only if reading is allowed. Codex also ignores indentation; we do that only when the whole
+  block is shifted consistently, and re-indent the new text the same way.
+- **Grep / glob** (`OC/plugin/grep.ts`, `glob.ts`): include filter, literal flag, result limit, long lines
+  previewed, a notice that says how to narrow.
+- **Shell** (`OC/plugin/shell.ts`, `CL/bash-tools.schemas.ts`): command, workdir, timeout (default 2 min,
+  max 10), background; the full output goes to a file that is named. OpenCode and OpenClaw move a command to
+  the background at its timeout; not copied (our sandbox kills the process tree at the limit).
+- **Write** (`OC/plugin/write.ts`, `CL/sessions/tools/write.ts`): create or overwrite with parents, and send
+  the model to edit for partial changes. We keep the `overwrite` flag and its question.
+
+Not done in this step: the coding run still uses the old tools; `git_status`, `git_diff` and `run_check`
+stay separate (plan mode, `ask` and subagents have no shell).
