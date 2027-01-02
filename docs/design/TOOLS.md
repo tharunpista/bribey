@@ -88,4 +88,6 @@ Not done in this step: the coding run still uses the old tools; `git_status`, `g
 stay separate (plan mode, `ask` and subagents have no shell).
 
 Output limit as built: 2,000 lines or 50 KB is the ceiling; the chat loop still lowers it to 8,000 bytes a
-result (16 KB for shell), so a task does not cost more tokens than before.
+result (16 KB for shell). The "tokens no higher" criterion is NOT met as measured: on qwen4-local, the same
+`memory` task took 4734 input tokens against 3982 on the installed build (first reply 1584 against 1338,
+longer descriptions and schemas). Not re-measured since native Qwen calls were merged.
