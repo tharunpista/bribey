@@ -56,7 +56,11 @@ impl Runtime {
         args: &Value,
         mut dispatch: impl FnMut(&str, &Value) -> Result<String, String>,
     ) -> Observation {
-        let result = dispatch(name, args);
+        // A provider puts the reason here when the model's arguments could not be read.
+        let result = match args.as_str() {
+            Some(why) => Err(why.to_string()),
+            None => dispatch(name, args),
+        };
         // Only a missing relative read may trigger one additional, independently gated lookup.
         let recovery =
             if name == "read" && matches!(&result,Err(e) if e.starts_with("FILE_MISSING:")) {
@@ -84,6 +88,12 @@ impl Runtime {
             recovery,
         }
     }
+}
+
+#[test]
+fn unreadable_arguments_run_nothing() {
+    let reply = Runtime::execute("list", &json!("bad JSON"), |_, _| panic!("ran"));
+    assert_eq!(reply.message(), "Tool error: bad JSON");
 }
 
 #[test]

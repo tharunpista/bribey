@@ -65,6 +65,7 @@ fn signed_in_clis_are_listed_and_receive_the_chosen_model() {
         assert!(reply.text.contains(flag), "{}: {}", v.profile.name, reply.text);
         if v.profile.name == "antigravity-sub" {
             assert!(reply.text.starts_with(flag), "{}", reply.text);
+            assert!(reply.text.contains("--sandbox") && reply.text.contains("You have no tools of your own") && !reply.text.contains("--dangerously"), "{}", reply.text);
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -95,5 +96,13 @@ fn silent_or_error_replies_are_errors() {
     let claude = route("claude-sub", script("claude", "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\": true}'; exit 0; }\ncat >/dev/null\necho '{\"is_error\":true,\"result\":\"quota exceeded\"}'\n"));
     let err = ProviderModel::new(claude, Duration::from_secs(10)).complete(&ask, &[], 100).unwrap_err();
     assert!(err.to_string().contains("quota exceeded"), "{err}");
+    // agy exits 0 with nothing on stdout: the reason it gave on stderr is shown.
+    let agy = route("antigravity-sub", script("agy", "#!/bin/sh\n[ \"$1 $2\" = \"login --status\" ] && { echo \"Signed in\"; exit 0; }\necho 'command was auto-denied' >&2\nexit 0\n"));
+    let mut agy = agy;
+    if !agy.status.is_empty() {
+        agy.status[0] = agy.bin.clone();
+    }
+    let err = ProviderModel::new(agy, Duration::from_secs(10)).complete(&ask, &[], 100).unwrap_err();
+    assert!(err.to_string().contains("auto-denied"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

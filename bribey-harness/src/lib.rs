@@ -2,6 +2,7 @@
 //!
 //! workspace  staged copies, secret and path rules
 //! changes    manifest, conflict check, all-or-nothing apply with rollback, unified patch
+//! desktop    reads and operates other programs' windows through accessibility
 //! diff       line diff used for the patch file
 //! cost       what model calls cost, from reported token counts
 //! verify     the contract and the outcome decision, check runner with time limits
@@ -26,7 +27,9 @@ pub mod browser;
 pub mod changes;
 pub mod company;
 pub mod cost;
+pub mod desktop;
 pub mod diff;
+mod find;
 pub mod hooks;
 pub mod ledger;
 pub mod lint;
@@ -36,11 +39,13 @@ pub mod plugins;
 pub mod run;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "sandbox_off.rs")]
 pub mod sandbox;
+mod script;
 pub mod search;
 pub mod skills;
 pub mod subagents;
 pub mod tools;
 pub mod verify;
+pub mod web_read;
 pub mod winshell;
 pub mod workspace;
 

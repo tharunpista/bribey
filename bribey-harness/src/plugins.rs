@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::permission::{Action, Policy};
+use crate::permission::{Action, Policy, Risk};
 use crate::tools::{self, Shared};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -29,7 +29,7 @@ const MAX_TIMEOUT_SECS: u64 = 120;
 const MAX_STDOUT_BYTES: usize = 8000;
 const CAPPED: &str = "\n[output capped]";
 /// Names the chat adds outside the registry, or that the registry has only when configured.
-const RESERVED: [&str; 3] = ["memory", "tool_search", "web_search"];
+const RESERVED: [&str; 4] = ["memory", "tool_search", "web_read", "web_search"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +160,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// The project's trust lines, and whether git tracks the file: then it came with the repository, is not the user's
 /// approval, and no line counts.
 pub(crate) fn trust_lines(project: &Path) -> (String, bool) {
-    if tools::git(project, &["ls-files", "--error-unmatch", ".bribey/plugins-trusted"]).is_ok() {
+    // A git that cannot answer in a repository counts as tracked: trust must not come with the project.
+    let tracked = tools::git(project, &["ls-files", "--", ".bribey/plugins-trusted"]);
+    if tracked.map_or_else(|_| project.join(".git").is_dir(), |list| !list.is_empty()) {
         return (String::new(), true);
     }
     (fs::read_to_string(project.join(".bribey/plugins-trusted")).unwrap_or_default(), false)
@@ -350,7 +352,8 @@ impl Tool for InRun {
         self.tool.spec.schema.clone()
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
-        self.policy.permit(self.tool.action, &self.tool.target())?;
+        let target = self.tool.target();
+        self.policy.permit(self.tool.action, &target, &target, Risk::Routine, None)?;
         let env = self.env.borrow();
         let clean = |text: &str| crate::verify::redact(&env.root, &env.contract, text);
         let out = self.tool.run(&env.root, args, &env.cancel, &clean)?;

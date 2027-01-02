@@ -83,14 +83,6 @@ impl Verified {
         let same = |p: &str| matches!(read_current(root, p), Ok(Some(f)) if self.matches(p, Some(&f)));
         self.files.keys().filter(|p| !same(p)).cloned().collect()
     }
-
-    /// For a saved candidate folder, which holds the changed files and nothing else: altered, removed or added files.
-    pub fn candidate_drift(&self, dir: &Path) -> Result<Vec<String>, String> {
-        let mut out = self.altered(dir);
-        let present = workspace::snapshot(dir).map_err(|e| format!("reading the candidate: {e}"))?;
-        out.extend(present.into_keys().filter(|p| !self.files.contains_key(p)));
-        Ok(out.into_iter().collect())
-    }
 }
 
 fn fingerprint(bytes: &[u8]) -> (u64, String) {
@@ -274,6 +266,12 @@ fn save_undo(dir: &Path, project: &Path, ops: &[Op]) -> Result<(), String> {
     let project = fs::canonicalize(project).map_err(err)?;
     let project = project.to_str().ok_or("project path is not valid UTF-8")?;
     fs::write(dir.join("manifest.json"), json!({"project": project, "files": entries}).to_string()).map_err(err)
+}
+
+/// Undo data for changes already made in `project`; `before` holds the originals. `undo` reverses them.
+pub(crate) fn keep_undo(dir: &Path, project: &Path, before: &Path, changes: &Changes) -> Result<(), String> {
+    let op = |path: &String| Ok(Op { path: path.clone(), old: read_current(before, path)?, new: read_current(project, path)? });
+    save_undo(dir, project, &changes.keys().map(op).collect::<Result<Vec<_>, String>>()?)
 }
 
 /// Append to the ledger next to the run folder. A failed write never changes the result of what already happened.
@@ -469,14 +467,7 @@ mod tests {
     fn apply_verified_writes_only_what_the_manifest_lists_unaltered() {
         let (base, project, staged, changes) = saved_run("verified");
         let verified = Verified::seal(&staged, &changes).unwrap();
-        let candidate = base.join("runs/r1/candidate");
-        assert!(verified.candidate_drift(&candidate).unwrap().is_empty());
         let untouched = || fs::read_to_string(project.join("a.txt")).unwrap() == "orig-a" && project.join("gone.txt").exists();
-
-        fs::write(candidate.join("extra.txt"), "x").unwrap();
-        fs::remove_file(candidate.join("new/n.txt")).unwrap();
-        fs::write(candidate.join("a.txt"), "new-A").unwrap(); // same size
-        assert_eq!(verified.candidate_drift(&candidate).unwrap(), ["a.txt", "extra.txt", "new/n.txt"]);
 
         fs::write(staged.join("a.txt"), "new-A").unwrap();
         let err = apply_verified(&project, &staged, &changes, &verified).unwrap_err();

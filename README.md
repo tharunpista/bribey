@@ -123,51 +123,25 @@ The private file `BRIBEY_HOME/checkpoints/edit-NAME.json` contains edit argument
 
 ## Interactive session
 
+Type the task in plain words. Bribey does it with its tools, asks in the chat (`y` or no) when the mode needs it, runs the project's own tests after it changes files and says whether they passed.
+
 | Command | What it does |
 |---|---|
+| `/model` | Lists the models and picks one by number or name. |
 | `/connect` | Adds or signs in a model. |
-| `/model` (or `/models`) | Lists the models and picks one by number or name. |
-| `/mode` | Shows or sets the permission mode. Shift+Tab cycles modes. |
-| `/project PATH` | Selects the project for chat and staged work. |
-| `/open PATH` | Preview a project file or list a folder. An exact root path wins, then a unique visible name or file stem. Ties show choices. |
-| `/find WORDS` | Rank visible files and folders by path keywords. Use wildcards for file patterns. |
-| `/search TEXT` | Search inside files for literal text, ignoring case. |
-| `/read [PATH]` | Read a file or refresh the exact selection. |
-| `/close` | Clear the file selection. |
-| `/check ARGV` | Sets the command that verifies a task. |
-| `/task TEXT` | Runs a coding task and reviews the diff before applying. |
-| `/undo RUN_ID` | Restores the files an applied task replaced. |
-| `/memory` | Lists what Bribey has saved across chats. |
+| `/project PATH` | Selects the folder Bribey works in. |
+| `/mode` | Shows or sets the permission mode. Shift+Tab cycles modes, also during a turn. |
+| `/undo` | Reverses the file changes of the last turn that changed files. |
 | `/resume` | Reopens a saved conversation. |
 | `/copy` | Copies the whole conversation to the clipboard. |
 | `/clear` | Starts a new conversation. |
-| `/help`, `/exit` | Lists commands; quits. |
+| `/help` | Lists commands. Ctrl-C quits. |
 
-The terminal also handles `list root files`, `find main.rs`, `open README.md`, `read it` and `close it` locally. A resumed chat restores its file selection only in the same project. Later model requests include the selected path. Reading the contents requires a tool call.
-
-Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matching filenames and directories. A missing relative read may return filename suggestions from one permission-checked search. Verify the path before editing.
+Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matching filenames and directories.
 
 Esc cancels the current answer or a running check.
 
-## Private navigation and external commands
-
-Enter `/private on` in an idle terminal chat before handling sensitive files. Navigation is local by default. Unrecognized input stays local. Bribey skips session saves, command history and the directory cache, and substitutes a private marker for navigation audit targets. The terminal still displays the requested text. Existing transcripts remain on disk. `/private off` clears the private display and selection and returns to the previous chat context. Use `/clear` to start a new conversation.
-
-For local analysis, select an in-process GGUF model before entering private mode. Use `/private ask QUESTION` to analyze the selected file preview or ask a standalone question. No cloud fallback or model tools are used.
-
-For optional cloud advice, select an HTTPS API-key route before entering private mode. Type `/private plan debug rust` to preview a fixed prompt and its destination. Only an explicit `y` sends the prompt, including in dont-ask mode. The provider sees the generic task, optional language, model, account and connection metadata. The planner receives no chat history, project context, attachments or tools. Its response is displayed only. This is data minimization, not encrypted inference. Type `/private plan` to list supported categories.
-
-Normal chat offers these explicit commands from a project directory.
-
-| Command | Behavior |
-|---|---|
-| `/apps editor`, `/app NAME` | Search Linux desktop entries and request launch by exact name or ID. |
-| `/tool cargo`, `/run cargo --version` | Locate an executable on PATH or use the normal command runner. |
-| `/browse https://example.org` | Request an external Linux desktop browser launch. |
-| `/web QUERY` | Search using the configured search service. |
-| `/inspect http://localhost:3000` | Inspect a local page with the headless browser. |
-
-Desktop launches run outside the command sandbox. In dont-ask mode, exact desktop app launches can proceed automatically. Browser URLs still require confirmation. A launch request does not confirm the window opened. A project shell command can have broader access than the direct file tools. Credential detection checks recognized patterns and known environment secrets. It cannot detect all personal information or recover redacted data.
+The model opens apps, web addresses, files and folders with `open`, reads and operates app windows with `desktop` (Linux, through accessibility), and uses websites with `browser_web`, a visible browser with its own profile in Bribey's settings folder. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, and for controls such as Send, Pay or Delete.
 
 ## Tools the model can call
 
@@ -216,7 +190,7 @@ Bribey never prints keys, puts them in error text, or passes them as command-lin
 ## Memory and context
 
 - Instruction files: `~/.config/bribey/BRIBEY.md` (yours), and `BRIBEY.md` or `AGENTS.md` in the project, loaded at the start and reloaded after compaction.
-- Notes the model saves through the `memory` tool are kept in `~/.config/bribey/memory/`. `/memory` lists them. Secret-looking text is refused.
+- Notes the model saves through the `memory` tool are kept in `~/.config/bribey/memory/`. Secret-looking text is refused.
 - When a conversation nears the model's context limit, older tool output is cut first, then older turns are summarised. Each compaction is logged without message text.
 
 ## Cost

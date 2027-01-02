@@ -20,7 +20,9 @@ mod context;
 mod diagnostics;
 mod connect;
 mod keys_cmd;
+mod learned;
 mod memory;
+mod work;
 mod tui;
 mod run_cmd;
 
@@ -199,7 +201,7 @@ async fn setup_async() -> Result<(), String> {
         }
     }
     println!("(sign-in state is checked live; a subscription route is ready only when its CLI reports a signed-in account)");
-    println!("{ready} route(s) ready. Pick one with `bribey run --provider NAME` or `/use NAME` in chat.");
+    println!("{ready} route(s) ready. Pick one with `bribey run --provider NAME` or `/model NAME` in chat.");
     Ok(())
 }
 
@@ -281,7 +283,7 @@ pub(crate) fn switch_target(name: &str) -> Result<Profile, String> {
 
 fn switch_with(name: &str, ready: impl Fn(&Profile) -> Result<String, String>) -> Result<Profile, String> {
     if name.is_empty() {
-        return Err("usage: /use NAME".into());
+        return Err("usage: /model NAME".into());
     }
     let p = find(name)?;
     ready(&p).map_err(|why| format!("cannot use {}: {why}", p.name))?;
@@ -313,7 +315,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
     if let Some(shell) = bribey_harness::winshell::status() {
         println!("{}", shell.map_or_else(|e| e, String::from));
     }
-    println!("type a message to ask; /use NAME switches route, /models lists them, /help for more, /exit to quit");
+    println!("type a message; /model NAME switches route, /model lists them, /help for more, /exit to quit");
     let stdin = io::stdin();
     loop {
         print!("bribey> ");
@@ -329,8 +331,9 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
         }
         match line {
             "/exit" | "/quit" => break,
-            "/help" => println!("/use NAME  switch route (refused if not ready)\n/models    list routes and their state\n/clear     start a new conversation\n/mode NAME ask, accept-edits, plan or dont-ask\n/exit      quit"),
-            "/models" => cmd_models(),
+            "/help" => println!("/model NAME  switch route (refused if not ready); /model lists them\n/clear       start a new conversation\n/mode NAME   ask, accept-edits, plan or dont-ask\n/undo        reverse the last turn's file changes"),
+            "/model" => cmd_models(),
+            "/undo" => println!("{}", tui::undo_last(&tui::launch_project())),
             l if l == "/mode" || l.starts_with("/mode ") => {
                 use bribey_harness::permission::{mode, set_mode, Mode};
                 if let Some(wanted) = Mode::parse(l["/mode".len()..].trim()) {
@@ -343,8 +346,8 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                 summary = Default::default();
                 println!("conversation cleared");
             }
-            l if l.starts_with("/use ") => {
-                match switch_target(l[5..].trim()) {
+            l if l.starts_with("/model ") => {
+                match switch_target(l[7..].trim()) {
                     Ok(p) => {
                         profile = p;
                         model = ProviderModel::new(profile.clone(), TIMEOUT);
@@ -359,7 +362,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
             }
             l if l.starts_with('/') => println!("unknown command {l}"),
             text => {
-                let root = std::env::current_dir().map_err(|e| e.to_string())?;
+                let root = tui::launch_project();
                 let mut approve = |q: &str| bribey_harness::Approver::approve(&mut bribey_harness::TerminalApprover, q);
                 // End of input counts as a cancel, and so does a pipe: its next line is a message, not an answer.
                 let mut ask = |q: &str| {
@@ -371,7 +374,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                     let mut answer = String::new();
                     (io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
                 };
-                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, mode: &mut bribey_harness::permission::set_mode };
+                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, work: &mut |_| {}, mode: &mut bribey_harness::permission::set_mode, switched: &mut || None };
                 let mode = bribey_harness::permission::mode();
                 // Ctrl-C during a check stops the check; anywhere else in line mode it still quits.
                 let cancel = run_cmd::cancel_on_ctrl_c();
@@ -513,10 +516,10 @@ const USAGE: &str = "usage:
   bribey stats [--ledger FILE]
   bribey --version
 
-in the session, /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what a task may do;
+in the session, type the task; /undo reverses the last turn; /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what runs without asking;
 dont-ask allows routine actions and confirms downloads and removals.
-rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml
-memory: saved automatically from chat; /memory lists it; notes in SETTINGS/memory/
+rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml (a project file may only ask or deny)
+memory: saved automatically from chat; notes in SETTINGS/memory/
 SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribey (Windows)
 
 platform limits (`bribey doctor` shows this machine):
@@ -659,7 +662,7 @@ mod switch_tests {
 
     #[test]
     fn empty_name_is_a_usage_error() {
-        assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /use NAME");
+        assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /model NAME");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use bribey_core::{Message, Model, Reply, Role, Tool};
 use serde_json::{json, Value};
 
 use crate::cost::Total;
-use crate::permission::{self, Action, Mode, Policy, Rules};
+use crate::permission::{self, Action, Confirm, Mode, Policy, Risk, Rules};
 use crate::tools::{self, default_tools, Env};
 use crate::verify::Contract;
 
@@ -42,22 +42,85 @@ pub fn without_thinking(s: &str) -> &str {
 /// A structured call, or a reply that is nothing but one JSON call of a known tool. JSON quoted inside an answer
 /// is part of the answer and runs nothing.
 pub fn action(reply: &Reply, specs: &[ToolSpec]) -> Option<(String, Value)> {
+    actions(reply, specs).into_iter().next()
+}
+
+/// The only tools that run when bare JSON calls follow prose: they look, or change project files that /undo restores.
+/// Anything that runs a command or reaches outside the project must be the whole reply.
+const AFTER_PROSE: [&str; 12] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit"];
+
+/// Every call in a reply. Without a structured one, the text must be calls alone, as JSON objects or `<tool_call>`
+/// blocks. After prose, calls must end the reply, outside any code fence: `<tool_call>` blocks are the model's own
+/// call format (a server with native tools parses them), while JSON objects run only for the tools in `AFTER_PROSE`.
+pub fn actions(reply: &Reply, specs: &[ToolSpec]) -> Vec<(String, Value)> {
     if let Some(call) = &reply.tool_call {
-        return Some((call.name.clone(), call.args.clone()));
+        return vec![(call.name.clone(), call.args.clone())];
     }
     let text = without_thinking(&reply.text);
-    let text = text.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let value: Value = serde_json::from_str(text).ok()?;
+    let bare = text.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    if let Some(calls) = calls(bare, specs) {
+        return calls;
+    }
+    // Prose first. An open code fence before the call means it is a quotation.
+    // `<tool_call>` is the model's own marker, so it may follow prose on the same line; a JSON object may not.
+    let json = text.find("\n{\"tool\"").map(|i| i + 1);
+    let Some(at) = [text.find("<tool_call>"), json].into_iter().flatten().min() else {
+        return Vec::new();
+    };
+    match calls(&text[at..], specs) {
+        Some(calls) if text[..at].matches("```").count() % 2 == 0 && (text[at..].starts_with('<') || calls.iter().all(|c| AFTER_PROSE.contains(&c.0.as_str()))) => calls,
+        _ => Vec::new(),
+    }
+}
+
+/// `text` as nothing but calls; None when anything else is in it.
+fn calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<(String, Value)>> {
     // Old and coding-only names are calls too: the harness refuses them and says why.
-    let name = value["tool"].as_str().filter(|n| specs.iter().any(|s| s.name == *n) || tools::known(n))?;
-    Some((name.to_string(), value.get("args").cloned().unwrap_or_else(|| json!({}))))
+    let known = |name: &str| specs.iter().any(|s| s.name == name) || tools::known(name);
+    let mut out = Vec::new();
+    loop {
+        text = text.trim_start();
+        if text.is_empty() {
+            return (!out.is_empty()).then_some(out);
+        }
+        if text.starts_with('{') {
+            let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+            let value = values.next()?.ok()?;
+            let name = value["tool"].as_str().filter(|n| known(n))?.to_string();
+            out.push((name, value.get("args").cloned().unwrap_or_else(|| json!({}))));
+            text = &text[values.byte_offset()..];
+        } else {
+            // The form Qwen models are trained on: <tool_call><function=NAME><parameter=KEY>\nVALUE\n</parameter>…
+            let rest = text.strip_prefix("<tool_call>")?.trim_start().strip_prefix("<function=")?;
+            let (name, mut rest) = rest.split_once('>')?;
+            let name = name.trim();
+            if !known(name) {
+                return None;
+            }
+            let schema = specs.iter().find(|s| s.name == name).map(|s| &s.schema);
+            let mut args = serde_json::Map::new();
+            while let Some(parameter) = rest.trim_start().strip_prefix("<parameter=") {
+                let (key, value) = parameter.split_once('>')?;
+                let (value, after) = value.split_once("</parameter>")?;
+                let value = value.strip_prefix('\n').unwrap_or(value);
+                let value = value.strip_suffix('\n').unwrap_or(value);
+                let string = schema.is_some_and(|s| s["properties"][key]["type"] == "string");
+                let parsed = if string { None } else { serde_json::from_str(value).ok() };
+                args.insert(key.to_string(), parsed.unwrap_or_else(|| value.into()));
+                rest = after;
+            }
+            text = rest.trim_start().strip_prefix("</function>")?.trim_start().strip_prefix("</tool_call>")?;
+            out.push((name.to_string(), Value::Object(args)));
+        }
+    }
 }
 
 /// How tools are described to a model without native tool calls.
 pub fn text_protocol(specs: &[ToolSpec]) -> String {
     let mut out = String::from(
         "\n\nTo use a tool, reply with only one JSON object {\"tool\": NAME, \"args\": {...}} and nothing else. You then \
-         get its result and may use another. To answer, reply in plain text.\nTools:",
+         get its result and may use another. Several calls that do not depend on each other may go in one reply, one object \
+         per line. To answer, reply in plain text.\nTools:",
     );
     out.push('\n');
     out.push_str(&bribey_core::protocol::signatures(specs));
@@ -213,7 +276,7 @@ fn run_one(model: &mut dyn Model, scope: &Scope, prompt: &str, cap: u32) -> Done
             }
             max_output = u32::try_from(all - size(&msgs)).unwrap_or(u32::MAX);
         }
-        let reply = match model.complete(&msgs, beside, max_output) {
+        let reply = match bribey_core::events::model_call(model, &msgs, beside, max_output) {
             Ok(r) => r,
             Err(e) => {
                 done.replies.push(usage_only(None));
@@ -244,8 +307,13 @@ fn run_one(model: &mut dyn Model, scope: &Scope, prompt: &str, cap: u32) -> Done
             return done.failed("cancelled", "cancelled".into());
         }
         done.steps += 1;
+        bribey_core::events::tool_call(&name, &args);
         let result = match tools.iter_mut().find(|t| t.name() == name) {
-            Some(tool) => tool.run(&args).unwrap_or_else(|e| format!("Tool error: {e}")),
+            Some(tool) => {
+                let ran = tool.run(&args);
+                bribey_core::events::tool_result(&name, &args, &ran);
+                ran.unwrap_or_else(|e| format!("Tool error: {e}"))
+            }
             None => {
                 // Only registry names are logged; anything else is the model's own text.
                 let target = if tools::known(&name) { name.as_str() } else { "" };
@@ -318,7 +386,8 @@ impl Tool for TaskTool {
             policy.record("task", "", "invalid", "bad arguments")?;
             return Err(format!("'jobs' must be an array of 1 to {MAX_PARALLEL} objects with a prompt"));
         };
-        policy.authorize(Action::Read, ".", "task", false, &mut || false)?;
+        let never = Default::default();
+        policy.permit(Action::Read, ".", "task", Risk::Routine, Some(Confirm { question: "", approve: &mut |_| false, cancel: &never }))?;
 
         let mut results: Vec<Result<String, String>> = Vec::new();
         // (position in `results`, id, prompt, step cap)
@@ -352,7 +421,12 @@ impl Tool for TaskTool {
                     .into_iter()
                     .map(|((at, id, prompt, cap), mut model)| {
                         let scope = scope.clone();
-                        (*at, id, threads.spawn(move || run_one(model.as_mut(), &scope, prompt, *cap)))
+                        let log = bribey_core::events::handle();
+                        let run = move || {
+                            let _log = bribey_core::events::adopt(log);
+                            run_one(model.as_mut(), &scope, prompt, *cap)
+                        };
+                        (*at, id, threads.spawn(run))
                     })
                     .collect();
                 running.into_iter().map(|(at, id, thread)| (at, id, thread.join())).collect()
@@ -384,6 +458,31 @@ impl Tool for TaskTool {
             return Err(text);
         }
         Ok(tools::result_text("task", &text))
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+
+    fn names(text: &str) -> Vec<String> {
+        let reply = Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None };
+        actions(&reply, &tools::registry()).into_iter().map(|c| format!("{} {}", c.0, c.1)).collect()
+    }
+
+    #[test]
+    fn calls_are_read_from_both_forms_and_quotations_run_nothing_that_changes() {
+        let xml = "<tool_call>\n<function=read>\n<parameter=path>\n12\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(names(xml), [r#"read {"limit":5,"path":"12"}"#]);
+        assert_eq!(names(&format!("Let me look.\n\n{xml}")).len(), 1);
+        assert_eq!(names(&format!("Let me look.{xml}")).len(), 1);
+        assert!(names(&format!("Like so:\n```\n{xml}")).is_empty() && names(&format!("{xml}\nis the form")).is_empty());
+        assert_eq!(names("{\"tool\": \"list\", \"args\": {}}\n{\"tool\": \"shell\", \"args\": {}}").len(), 2);
+        assert_eq!(names("Searching.\n{\"tool\": \"glob\", \"args\": {}}").len(), 1);
+        assert_eq!(names("Now the CSS.\n\n{\"tool\":\"write\",\"args\":{\"path\":\"a\",\"content\":\"x\"}}").len(), 1);
+        for quoted in ["Use this:\n{\"tool\": \"shell\", \"args\": {}}", "Like so:\n```\n{\"tool\": \"list\", \"args\": {}}", "{\"tool\": \"list\"} is how"] {
+            assert!(names(quoted).is_empty(), "{quoted}");
+        }
     }
 }
 

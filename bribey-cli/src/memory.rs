@@ -5,12 +5,13 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use bribey_core::events;
 use bribey_core::model::ToolSpec;
 use bribey_harness::permission;
-use bribey_providers::{Access, Profile, Wire};
+use bribey_providers::{Access, Profile, Wire, secret_scan};
 use serde_json::{Value, json};
 
 use crate::tui::sessions;
@@ -43,6 +44,14 @@ struct Note {
 
 pub(crate) fn home() -> Option<PathBuf> {
     permission::home()
+}
+
+/// Records this thread's steps on the project at `root` until the guard is dropped.
+pub(crate) fn open_events(home: Option<&Path>, root: &Path, p: &Profile) -> Option<events::Guard> {
+    let dir = events::project_dir(home?, root);
+    let loaded = secret_scan::loaded_secrets();
+    let redact = move |text: &str| secret_scan::scan(text, &loaded).or_else(|| secret(text).map(String::from));
+    Some(events::start(&dir, &p.name, on_this_machine(p), Arc::new(redact)))
 }
 
 /// Whether local-route memory may go to this route: the model runs on this machine.
@@ -229,21 +238,6 @@ pub(crate) fn block(home: Option<&Path>, cloud: bool, cap: usize) -> String {
         out.push_str(&line);
     }
     if out.is_empty() { out } else { format!("\n{HEADER}{out}\n") }
-}
-
-/// The read-only `/memory` view.
-pub(crate) fn describe(home: &Path) -> Result<Vec<String>, String> {
-    let lines = index(home, false)?;
-    if lines.is_empty() {
-        return Ok(vec!["no saved notes yet; the model saves them when something is worth keeping".into()]);
-    }
-    let local: BTreeSet<String> = list(home)?.into_iter().filter(|n| n.local).map(|n| n.name).collect();
-    let mut out = vec![format!("memory index ({}; edit or delete the files there):", home.join("memory").display())];
-    out.extend(lines.iter().map(|l| {
-        let note = if linked(l).is_some_and(|n| local.contains(n)) { " [local routes only]" } else { "" };
-        format!("{}{note}", clean(l))
-    }));
-    Ok(out)
 }
 
 pub(crate) fn spec() -> ToolSpec {
@@ -463,19 +457,19 @@ mod tests {
         note("gone", "title: forgotten fact\ntype: user\nretracted: true");
         note("before", "title: editor vim\ntype: user");
         note("after", "title: editor helix\ntype: user\nsupersedes: before");
-        let shown = describe(&h).unwrap().join("\n");
+        let shown = block(Some(&h), false, 4000);
         assert!(shown.contains("likes tabs") && shown.contains("editor helix"), "{shown}");
         assert!(!shown.contains("forgotten") && !shown.contains("editor vim"), "{shown}");
-        assert!(!dir.join("MEMORY.md").exists(), "/memory writes nothing");
+        assert!(!dir.join("MEMORY.md").exists(), "listing writes nothing");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
         // Changing or deleting the newer note must not bring the replaced one back.
         tool(&h, &json!({"action": "update", "name": "after", "description": "editor zed"}), false).unwrap();
-        assert!(!describe(&h).unwrap().join("\n").contains("editor vim"));
+        assert!(!block(Some(&h), false, 4000).contains("editor vim"));
         tool(&h, &json!({"action": "delete", "name": "after"}), false).unwrap();
-        let shown = describe(&h).unwrap().join("\n");
+        let shown = block(Some(&h), false, 4000);
         assert!(!shown.contains("editor") && !text(&h, "memory/after.md").contains("zed"), "{shown}");
         save(&h, "after", "editor nano", false).unwrap();
-        assert!(!describe(&h).unwrap().join("\n").contains("editor vim"));
+        assert!(!block(Some(&h), false, 4000).contains("editor vim"));
         // A line for a note that does not parse is the user's: kept through a save, never sent to a cloud route.
         fs::write(dir.join("scratch.md"), "no front-matter").unwrap();
         fs::write(dir.join("MEMORY.md"), "- [mine](scratch.md) - my scratch\n").unwrap();
@@ -500,7 +494,6 @@ mod tests {
         for action in ["read", "update", "delete"] {
             assert!(tool(&h, &json!({"action": action, "name": "home"}), false).unwrap_err().contains("no note"));
         }
-        assert!(describe(&h).unwrap()[1].ends_with("[local routes only]"));
         fs::remove_dir_all(h).unwrap();
     }
 

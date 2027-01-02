@@ -9,6 +9,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(bribey_asr)");
     println!("cargo:rerun-if-changed=native/bribey_llama.c");
     println!("cargo:rerun-if-changed=native/bribey_asr.c");
+    println!("cargo:rerun-if-changed=native/bribey_chat.cpp");
     println!("cargo:rerun-if-env-changed=BRIBEY_LLAMA_DIR");
 
     // The runtime is built with the host `cc` and links `.so` files: Linux, not cross-compiling.
@@ -44,8 +45,15 @@ fn main() {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    let chat_obj = out.join("bribey_chat.o");
+    let ok = ok && Command::new("c++")
+        .args(["-c", "-O2", "-fPIC", "-std=c++17"])
+        .arg("-I").arg(&include).arg("-I").arg(&ggml_include).arg("-I").arg(root.join("common")).arg("-I").arg(root.join("vendor"))
+        .arg("native/bribey_chat.cpp").arg("-o").arg(&chat_obj)
+        .status()
+        .is_ok_and(|s| s.success());
     if !ok {
-        println!("cargo:warning=could not compile native/bribey_llama.c; the direct local route is disabled");
+        println!("cargo:warning=could not compile the native runtime; the direct local route is disabled");
         return;
     }
     // Speech-to-text needs libmtmd as well; without it only `asr` is compiled out.
@@ -64,7 +72,7 @@ fn main() {
     }
 
     let _ = std::fs::remove_file(&lib); // `ar r` would keep a stale member
-    let ok = Command::new("ar").arg("rcs").arg(&lib).arg(&obj).args(asr.then_some(&asr_obj)).status().map(|s| s.success()).unwrap_or(false);
+    let ok = Command::new("ar").arg("rcs").arg(&lib).arg(&obj).arg(&chat_obj).args(asr.then_some(&asr_obj)).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         println!("cargo:warning=could not archive the local runtime; the direct local route is disabled");
         return;
@@ -76,7 +84,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=bribey_llama");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     // The build ships versioned libraries (libllama.so.1.x, libggml.so.1.x) with no unversioned names: link through symlinks.
-    for name in ["llama", "ggml"].into_iter().chain(asr.then_some("mtmd")) {
+    for name in ["llama", "llama-common", "ggml", "ggml-base"].into_iter().chain(asr.then_some("mtmd")) {
         let prefix = format!("lib{name}.so.1.");
         let Some(versioned) = std::fs::read_dir(&lib_dir).ok().and_then(|rd| {
             rd.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
@@ -98,11 +106,12 @@ fn main() {
         println!("cargo:rustc-cfg=bribey_asr");
         println!("cargo:rustc-link-lib=dylib=mtmd");
     }
-    println!("cargo:rustc-link-lib=dylib=ggml");
-    println!("cargo:rustc-link-lib=dylib=llama");
+    for name in ["llama-common", "llama", "ggml", "ggml-base", "stdc++", "dl"] {
+        println!("cargo:rustc-link-lib=dylib={name}");
+    }
     println!("cargo:lib_dir={}", lib_dir.display());
-    // The providers crate's own test binaries also need the runtime folder on their library path.
-    println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{}", lib_dir.display());
+    // The providers crate's own binaries (unit and integration tests) need the runtime folder on their library path.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     // The runtime finds libllama and its backends next to it, and the CUDA libraries from the optional extra folder.
     // The rpath is set by the binary crate (bribey-cli/build.rs) via DEP_BRIBEY_LLAMA_LIB_DIR; the optional CUDA folder too.
 }

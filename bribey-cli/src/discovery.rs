@@ -6,7 +6,12 @@ use std::collections::{BTreeSet, HashSet};
 
 /// Tools whose schema is sent only once a turn asks for them: name, the words that ask, what `tool_search` says of it.
 /// Every other tool is always sent.
-pub(super) const DEFERRED: [(&str, &str, &str); 18] = [
+pub(super) const DEFERRED: [(&str, &str, &str); 22] = [
+    (
+        "web_read",
+        "web internet online search url http https latest news docs website",
+        "search and read the web: relevant passages with address and date",
+    ),
     (
         "browser_open",
         "browser page webpage html game screenshot render",
@@ -42,6 +47,21 @@ pub(super) const DEFERRED: [(&str, &str, &str); 18] = [
         "task",
         "subagent delegate",
         "a read-only subagent for research",
+    ),
+    (
+        "open",
+        "open launch start app application browser program website file folder",
+        "open an app, web address, file or folder",
+    ),
+    (
+        "desktop",
+        "desktop window windows app application screen click press button open launch",
+        "read and operate the windows of any app",
+    ),
+    (
+        "browser_web",
+        "browser website site web online page internet url http https www com click login form",
+        "use any website in a visible browser",
     ),
     (
         "web_search",

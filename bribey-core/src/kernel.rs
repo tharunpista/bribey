@@ -314,6 +314,7 @@ pub fn run(
         Message { role: Role::User, content: goal.to_string() },
     ];
 
+    let _ = crate::events::emit("request", serde_json::json!({"text": task}));
     ACTIVE.store(true, Ordering::SeqCst);
     loop {
         if cancelled(&limits) {
@@ -358,7 +359,7 @@ pub fn run(
             }));
         }
 
-        let reply = match model.complete(&view, &specs, max_output) {
+        let reply = match crate::events::model_call(model, &view, &specs, max_output) {
             Ok(r) => r,
             Err(e) => {
                 trace_result(&mut report, "error", 0, trace_error(&format!("{:?}: {}", e.kind, e.message), &Value::Null));
@@ -464,7 +465,14 @@ pub fn run(
                     continue;
                 }
             }
-            match verify(&args) {
+            let verdict = verify(&args);
+            let _ = crate::events::emit("check", match &verdict {
+                Outcome::NotDone(why) | Outcome::Blocked(why) | Outcome::Conflict(why) | Outcome::Error(why) => {
+                    serde_json::json!({"ok": false, "detail": crate::events::first_line(why)})
+                }
+                other => serde_json::json!({"ok": other.is_success()}),
+            });
+            match verdict {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
                 Outcome::NotDone(why) if why != NO_REPAIR && why != STOP_REFUSED && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
@@ -502,11 +510,13 @@ pub fn run(
                 }
             }
         }
+        crate::events::tool_call(&name, &args);
         let reply = crate::runtime::Runtime::execute(&name, &args, |tool, input| {
             if cancelled(&limits) { return Err("cancelled".into()); }
             tools.iter_mut().find(|t| t.name() == tool)
                 .ok_or_else(|| format!("Unknown tool: {tool}"))?.run(input)
         });
+        crate::events::tool_result(&name, &args, &reply.result);
         let observation = match &reply.result {
             Ok(out) => {
                 trace_result(&mut report, "ok", out.len(), String::new());
@@ -529,6 +539,8 @@ pub fn run(
         messages.push(Message { role: Role::User, content: observation });
     }
     ACTIVE.store(false, Ordering::SeqCst);
+    let said = report.message.as_deref().map(crate::events::first_line);
+    let _ = crate::events::emit("answer", serde_json::json!({"outcome": format!("{:?}", report.outcome), "text": said}));
     report
 }
 

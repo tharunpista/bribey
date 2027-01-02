@@ -16,12 +16,18 @@ use crate::approval::Approver;
 use crate::changes::{self, Changes, Kind, Verified};
 use crate::hooks::{self, Event, Refused};
 use crate::ledger::Ledger;
-use crate::permission::{self, Action, Decision, Policy, Rules};
+use crate::permission::{self, Action, Confirm, Policy, Risk, Rules};
 use crate::skills::{self, Skill};
 use crate::subagents::{self, SubReport, Subagents, TaskTool};
 use crate::tools::{default_tools, Ask, AskUserTool, Env};
 use crate::verify::{self, CheckResult, Contract};
 use crate::workspace::{self, Snapshot};
+
+/// A yes from the user through the gate. A run has no cancel to race the answer.
+fn consent(policy: &Policy, approver: &mut dyn Approver, what: &str, logged: &str, question: &str) -> bool {
+    let ask = Confirm { question, approve: &mut |q| approver.approve(q), cancel: &Default::default() };
+    policy.permit(Action::Consent, what, logged, Risk::Always, Some(ask)).is_ok()
+}
 
 pub struct TaskSpec {
     pub goal: String,
@@ -309,7 +315,7 @@ pub fn run_task_limited(
         root: spec.scratch.clone(),
         contract: {
             // Files a rule keeps from being read are also kept out of search, listings and git.
-            let hidden = before.keys().filter(|p| !matches!(permission::decide(mode, &policy.rules, Action::Read, p), Decision::Allow(_)));
+            let hidden = before.keys().filter(|p| !policy.may_read(p));
             let mut seen = contract.clone();
             seen.protected.extend(hidden.cloned());
             seen
@@ -609,7 +615,7 @@ pub fn run_task_limited(
         } else if !deletions.is_empty() && !spec.allow_delete {
             final_outcome = Outcome::NotDone(format!("deleting {} needs --allow-delete", deletions.join(", ")));
         } else if deletions.iter().any(|p| {
-            let approved = approver.approve(&format!("Delete {p} in {}?", spec.source.display()));
+            let approved = consent(&policy, approver, "delete", p, &format!("Delete {p} in {}?", spec.source.display()));
             log("approval", json!({"action": "delete", "path": p, "approved": approved}));
             !approved
         }) {
@@ -619,7 +625,8 @@ pub fn run_task_limited(
             let mut approved = false;
             if !test_changes.is_empty() {
                 let names: Vec<&str> = test_changes.keys().map(String::as_str).collect();
-                approved = approver.approve(&format!("Apply the test changes too? {}", names.join(", ")));
+                let shown = names.join(", ");
+                approved = consent(&policy, approver, "apply_tests", &shown, &format!("Apply the test changes too? {shown}"));
                 log("approval", json!({"action": "tests", "paths": names, "approved": approved}));
                 if !approved {
                     set.retain(|path, _| !test_changes.contains_key(path));
