@@ -20,8 +20,8 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "path": {"type": "string", "description": "File or folder"},
-                "offset": {"type": "integer", "description": "First line to show, from 1"},
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
                 "limit": {"type": "integer", "description": "Most lines to show (default and cap 2000)"},
                 "depth": {"type": "integer", "description": "For a folder: levels to show, 1 to 6"},
             }),

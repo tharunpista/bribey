@@ -15,9 +15,9 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "path": {"type": "string", "description": "File to write"},
-                "content": {"type": "string", "description": "The complete file"},
-                "overwrite": {"type": "boolean", "description": "Needed to replace an existing file"},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "overwrite": {"type": "boolean"},
             }),
             &["path", "content"],
         )

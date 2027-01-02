@@ -21,12 +21,12 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "command": {"type": "string", "description": "The command line"},
+                "command": {"type": "string"},
                 "workdir": {"type": "string", "description": "Folder in the project to run in, for this call only"},
                 "timeout": {"type": "integer", "description": "Seconds (default 120, at most 600)"},
-                "background": {"type": "boolean", "description": "For servers and long builds: return a job number at once"},
-                "job": {"type": "integer", "description": "Without command: show this background job's output"},
-                "stop": {"type": "boolean", "description": "With job: end it"},
+                "background": {"type": "boolean"},
+                "job": {"type": "integer"},
+                "stop": {"type": "boolean"},
             }),
             &[],
         )

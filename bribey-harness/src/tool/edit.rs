@@ -17,11 +17,11 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "path": {"type": "string", "description": "File to change"},
-                "old": {"type": "string", "description": "Text now in the file"},
-                "new": {"type": "string", "description": "Text to put there instead"},
-                "replace_all": {"type": "boolean", "description": "Replace every occurrence of old"},
-                "edits": {"type": "array", "description": "Several replacements instead of old and new", "items": object(json!({"old": {"type": "string"}, "new": {"type": "string"}, "replace_all": {"type": "boolean"}}), &["old", "new"])},
+                "path": {"type": "string"},
+                "old": {"type": "string"},
+                "new": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+                "edits": {"type": "array", "items": object(json!({"old": {"type": "string"}, "new": {"type": "string"}, "replace_all": {"type": "boolean"}}), &["old", "new"])},
             }),
             &["path"],
         )
@@ -284,8 +284,9 @@ fn run(call: &mut Call, args: &Value) -> Result<String, String> {
     let path = arg(args, "path")?;
     let edits = edits(args)?;
     let asked: String = edits.iter().map(|e| format!("{}{}", preview('-', e.old), preview('+', e.new))).collect();
+    let all = if edits.iter().any(|e| e.all) { " (every occurrence)" } else { "" };
     // Outside the project the yes comes first, with the model's text: nothing of the file may be probed before it.
-    let place = call.place("edit", path, Action::Edit, |p| format!("edit {p}, outside the project? /undo does not cover it.{asked}"))?;
+    let place = call.place("edit", path, Action::Edit, |p| format!("edit {p}, outside the project? /undo does not cover it.{all}{asked}"))?;
     let rel = &place.rel;
     if place.inside && call.chat.policy.denies(Action::Edit, &place.name) {
         call.permit(Action::Edit, &place.name, Risk::Routine, "")?;
@@ -303,6 +304,10 @@ fn run(call: &mut Call, args: &Value) -> Result<String, String> {
     };
     let (_, source) = read()?;
     let planned = plan(&source, &edits, rel, call.may_show(&place))?;
+    // Outside, the yes was given to the model's text, so only exactly that may be applied.
+    if let (false, Some(how)) = (place.inside, planned.loose) {
+        return Err(format!("outside the project old must match exactly, and it differs ({how}); nothing was written. Next: read the file and copy the text"));
+    }
     if place.inside {
         let many = if edits.len() > 1 { format!(" ({} replacements)", edits.len()) } else { String::new() };
         let question = format!("edit {}{many}?{}", place.name, planned.shown);

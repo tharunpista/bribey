@@ -480,7 +480,7 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
 }
 
 /// An allowed folder as the model should write it: forward slashes, one at the end.
-fn shown_prefix(root: &Path) -> String {
+pub(crate) fn shown_prefix(root: &Path) -> String {
     let text = root.to_string_lossy();
     format!("{}/", text.trim_start_matches(r"\\?\").replace('\\', "/").trim_end_matches('/'))
 }

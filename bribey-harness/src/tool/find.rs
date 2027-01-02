@@ -20,7 +20,7 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "pattern": {"type": "string", "description": "Glob, or words"},
+                "pattern": {"type": "string"},
                 "path": {"type": "string", "description": "Folder to search (default: the project)"},
                 "focus": {"type": "string", "description": "Words to rank the glob's matches by"},
             }),

@@ -226,6 +226,18 @@ fn outside_paths_and_secret_files() {
 }
 
 #[test]
+fn outside_the_project_only_the_approved_text_is_replaced() {
+    let mut p = project("exact", "");
+    let other = p.base.join("other.txt");
+    fs::write(&other, "keep  \nme\n").unwrap();
+    let err = p.run("edit", json!({"path": other, "old": "keep\nme", "new": "gone"})).unwrap_err();
+    assert!(err.contains("must match exactly"), "{err}");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "keep  \nme\n");
+    p.run("edit", json!({"path": other, "old": "me", "new": "you", "replace_all": true})).unwrap();
+    assert!(p.asked.last().unwrap().contains("(every occurrence)"));
+}
+
+#[test]
 fn write_needs_overwrite_for_an_existing_file() {
     let mut p = project("write", "");
     assert_eq!(p.run("write", json!({"path": "d/a.txt", "content": "1"})).unwrap(), "created d/a.txt");

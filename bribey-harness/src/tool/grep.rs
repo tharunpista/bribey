@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{arg, flag, object, Call, Def};
 use crate::permission::{Action, Risk};
-use crate::tools::{checked, checked_file, glob_regex, walk_files};
+use crate::tools::{checked, checked_file, glob_regex, shown_prefix, walk_files};
 use crate::workspace::{external, safe_rel};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -24,11 +24,11 @@ pub(super) const DEF: Def = Def {
     schema: || {
         object(
             json!({
-                "pattern": {"type": "string", "description": "Regular expression, or exact text with literal"},
+                "pattern": {"type": "string"},
                 "path": {"type": "string", "description": "Folder or file (default: the project)"},
                 "include": {"type": "string", "description": "Only files whose name or path matches this glob"},
-                "literal": {"type": "boolean", "description": "Take pattern as exact text"},
-                "ignore_case": {"type": "boolean", "description": "Ignore upper and lower case"},
+                "literal": {"type": "boolean"},
+                "ignore_case": {"type": "boolean"},
                 "context": {"type": "integer", "description": "Lines around each match, 0 to 5"},
             }),
             &["pattern"],
@@ -47,8 +47,10 @@ pub(super) fn scope(root: &Path, path: Option<&str>, pattern: &str) -> Result<(P
         Some(p) => Some(p.to_string()),
         // An absolute glob names its folder before the first wildcard.
         None if Path::new(&pattern).is_absolute() => {
-            let wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
-            let cut = pattern[..wild].rfind('/').unwrap_or(0);
+            // Past a Windows verbatim prefix (`\\?\`), whose `?` is not a wildcard.
+            let skip = if pattern.starts_with(r"\\?\") { 4 } else { 0 };
+            let wild = pattern[skip..].find(['*', '?']).map_or(pattern.len(), |i| i + skip);
+            let cut = pattern[..wild].rfind(['/', std::path::MAIN_SEPARATOR]).unwrap_or(0);
             let folder = pattern[..cut.max(1)].to_string();
             pattern = pattern[cut + 1..].to_string();
             Some(folder)
@@ -63,7 +65,7 @@ pub(super) fn scope(root: &Path, path: Option<&str>, pattern: &str) -> Result<(P
         (Err(_), Some(found)) => found?,
         (Err(_), None) => (root.to_path_buf(), safe_rel(&folder)?),
     };
-    let prefix = if base == root { String::new() } else { format!("{}/", base.to_string_lossy().trim_end_matches('/')) };
+    let prefix = if base == root { String::new() } else { shown_prefix(&base) };
     let below = if start.is_empty() { prefix.clone() } else { format!("{prefix}{start}/") };
     // A glob that names folders is meant from the searched folder.
     if pattern.contains('/') {
