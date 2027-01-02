@@ -155,11 +155,10 @@ fn converse_within(
     task_steps: Option<u32>,
     ask_only: bool,
 ) -> Asked {
-    if matches!(profile.wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {
-        if let Some(home) = permission::home() {
+    if matches!(profile.wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli)
+        && let Some(home) = permission::home() {
             permission::route_audit(&home, &profile.name);
         }
-    }
     let max_steps = task_steps.unwrap_or(MAX_STEPS);
     let mut specs = tools.as_deref().map_or_else(Vec::new, ChatTools::all_specs);
     specs.extend(notebook.map(|_| memory::spec()));
@@ -493,11 +492,10 @@ fn converse_within(
     });
     summary.todo = plan;
     summary.work = work;
-    if let (Some(found), Some(home), Some(root), None) = (&tracker.found, notebook, &root, task_steps) {
-        if let Some(said) = learned::procedure(home, root, question, found, local, &mut *ui.approve) {
+    if let (Some(found), Some(home), Some(root), None) = (&tracker.found, notebook, &root, task_steps)
+        && let Some(said) = learned::procedure(home, root, question, found, local, &mut *ui.approve) {
             (ui.note)(&said);
         }
-    }
     asked
 }
 

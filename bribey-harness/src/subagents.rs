@@ -68,7 +68,7 @@ pub fn actions(reply: &Reply, specs: &[ToolSpec]) -> Vec<(String, Value)> {
         return Vec::new();
     };
     match calls(&text[at..], specs) {
-        Some(calls) if text[..at].matches("```").count() % 2 == 0 && (text[at..].starts_with('<') || calls.iter().all(|c| AFTER_PROSE.contains(&c.0.as_str()))) => calls,
+        Some(calls) if text[..at].matches("```").count().is_multiple_of(2) && (text[at..].starts_with('<') || calls.iter().all(|c| AFTER_PROSE.contains(&c.0.as_str()))) => calls,
         _ => Vec::new(),
     }
 }

@@ -10,7 +10,9 @@ use std::sync::atomic::AtomicBool;
 use bribey_core::ToolSpec;
 use serde_json::{json, Value};
 
-use crate::permission::{sensitive_label, Asker, Risk};
+use crate::permission::{sensitive_label, Asker};
+#[cfg(target_os = "linux")]
+use crate::permission::Risk;
 
 pub(crate) const MAX_CONTROLS: usize = 100;
 const MAX_LABEL: usize = 80;
@@ -193,6 +195,7 @@ mod linux {
     }
 
     /// The last window read: the numbers a later call uses. Static, since `ChatTools` lasts one turn.
+    #[allow(clippy::type_complexity)]
     static LAST: Mutex<Option<(Window, Vec<Node>, Vec<Control>)>> = Mutex::new(None);
 
     struct Bus(Connection);

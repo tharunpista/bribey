@@ -111,7 +111,7 @@ pub(crate) fn correction(home: &Path, root: &Path, history: &[Message], message:
         Some(p) => format!("{text} [said after: {}]", head(events::first_line(&p.content), 100)),
         None => text.to_string(),
     };
-    Some(add(home, Some(root).filter(|_| !everywhere), "user", local, &text).unwrap_or_else(|e| e))
+    Some(add(home, (!everywhere).then_some(root), "user", local, &text).unwrap_or_else(|e| e))
 }
 
 /// Two commands about the same thing share a word; `ls x` then `git status` do not.

@@ -33,20 +33,6 @@ pub fn signatures(specs: &[ToolSpec]) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn text_agents_can_distinguish_required_inputs() {
-        let text = signatures(&[ToolSpec {
-            name: "read".into(),
-            description: "View file".into(),
-            schema: serde_json::json!({"properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]}),
-        }]);
-        assert!(text.contains("path:string") && text.contains("offset?:integer"));
-    }
-}
-
 /// `text` as nothing but `<tool_call><function=NAME><parameter=KEY>` blocks, the form Qwen models are trained on;
 /// None when anything else is in it. A parameter the tool's schema calls a string stays as written.
 pub fn tagged_calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<crate::model::ToolCall>> {
@@ -73,5 +59,19 @@ pub fn tagged_calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<crate::mod
         }
         text = rest.trim_start().strip_prefix("</function>")?.trim_start().strip_prefix("</tool_call>")?;
         out.push(crate::model::ToolCall { name: name.to_string(), args: args.into() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn text_agents_can_distinguish_required_inputs() {
+        let text = signatures(&[ToolSpec {
+            name: "read".into(),
+            description: "View file".into(),
+            schema: serde_json::json!({"properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]}),
+        }]);
+        assert!(text.contains("path:string") && text.contains("offset?:integer"));
     }
 }
