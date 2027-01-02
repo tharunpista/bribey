@@ -337,8 +337,8 @@ mod linux {
         fn commands(&self, window: &Window) -> Vec<(Part, Control)> {
             let named = |label: &str, value: &str| {
                 let control = Control { role: "app command".into(), label: label.into(), value: value.into(), ..Control::default() }.tidy();
-                // It ends every window of the program, not only the one that was read.
-                Control { risky: control.risky || label == "quit", ..control }
+                // A command's name is the developer's, not a caption: what it does is not known. Media keys are.
+                Control { risky: !label.starts_with("media "), ..control }
             };
             let mut out = Vec::new();
             if let (Ok(x), Some(id)) = (&self.x, window.x) {
@@ -591,6 +591,13 @@ mod linux {
             if terminal(window.pid) {
                 return Err("terminal windows are off limits; use shell for commands".into());
             }
+            // On a button the same keys would press it.
+            if !on(self.states(node), STATE_EDITABLE) {
+                return Err("this control does not take text".into());
+            }
+            if text.contains('\t') {
+                return Err("this field takes text as keys, and a tab would leave it. Leave tabs out".into());
+            }
             if text.contains('\n') && !on(self.states(node), STATE_MULTI_LINE) {
                 return Err("this field takes one line: a line break would press Enter. Leave it out".into());
             }
@@ -770,6 +777,10 @@ mod linux {
                 if action == "screenshot" && !vision {
                     return Err("this model does not take pictures. Use read for the window's controls and commands, or key; if it has none, ask the user to do this step".into());
                 }
+                if action == "read" {
+                    // If this read shows no list, the old numbers must not be used for it.
+                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 let bus = Bus::connect()?;
                 let window = match (wanted, last) {
                     (Some(wanted), _) => match one(&bus, &mut ask, wanted) {
@@ -802,8 +813,9 @@ mod linux {
                 let bus = Bus::connect()?;
                 let (target, shown) = describe(action, control, args);
                 let target = format!("{target} in {}", window.name());
-                let risk = if control.confirm(action, key) { Risk::Always } else { Risk::Routine };
-                ask.permit(Action::App, &target, risk, &format!("{shown} in {} and send the new state to the model?", window.name()))?;
+                let enters = enters(action, args);
+                let risk = if control.confirm(action, key) || !enters.is_empty() { Risk::Always } else { Risk::Routine };
+                ask.permit(Action::App, &target, risk, &format!("{shown}{enters} in {} and send the new state to the model?", window.name()))?;
                 bus.use_part(&window, action, &parts[i], control, args)?;
                 Ok(format!("done: {target}\n{}", bus.after(&window, vision, cancel)?))
             }
@@ -827,7 +839,7 @@ mod linux {
                 // What lies there, or what the keys mean to this program, is not known here.
                 let harmless = action == "key" && matches!(args["key"].as_str(), Some("Tab" | "Escape" | "Home" | "End" | "PageUp" | "PageDown" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"));
                 let risk = if harmless { Risk::Routine } else { Risk::Always };
-                ask.permit(Action::App, &target, risk, &format!("bring {} to the front, {what}{text}, and send the new state to the model?", window.name()))?;
+                ask.permit(Action::App, &target, risk, &format!("bring {} to the front, {what}{text}{}, and send the new state to the model?", window.name(), enters(action, args)))?;
                 // The window can change while the question is open.
                 if !bus.windows()?.0.iter().any(|w| w.is(&window) && w.x == window.x && w.title == window.title) {
                     return Err("that window closed or changed since it was seen; read it again".into());
@@ -843,6 +855,13 @@ mod linux {
             }
             _ => Err("action must be windows, read, click, type, key or screenshot".into()),
         }
+    }
+
+    /// What a question adds when the text has line breaks: typed as keys, each one is an Enter, which can send a form
+    /// or a message.
+    fn enters(action: &str, args: &Value) -> &'static str {
+        let breaks = action == "type" && args["text"].as_str().is_some_and(|t| t.contains('\n'));
+        if breaks { " (its line breaks can act as Enter)" } else { "" }
     }
 
     /// The place in the window that x and y in the last picture mean: the middle of that pixel.
@@ -873,6 +892,7 @@ mod linux {
             for bad in [json!({"x": 100, "y": 0}), json!({"x": 0, "y": -1}), json!({"x": 1})] {
                 assert!(at(Some((1, 100, 50)), bad).is_err());
             }
+            assert!(!enters("type", &json!({"text": "hi\n"})).is_empty() && enters("type", &json!({"text": "hi"})).is_empty());
             assert!(at(None, json!({"x": 1, "y": 1})).unwrap_err().contains("screenshot first"));
         }
 

@@ -268,6 +268,8 @@ mod imp {
     /// Text shown with the controls, and room for the line that says where the next part starts.
     const FIRST_TEXT: usize = 3000;
     const NOTICE: usize = 200;
+    /// Room for the title, the address and the headings.
+    const HEADER: usize = 1000;
     const MAX_MESSAGE_BYTES: u64 = 32 * 1024 * 1024;
 
     /// One page, kept between turns. Never dropped at exit: the closed pipe ends the browser then.
@@ -342,6 +344,8 @@ mod imp {
         seen: Seen,
         /// The profile is kept: the visible browser's.
         keep: bool,
+        /// Most bytes of this call's result.
+        max: usize,
         /// The user approved a local address as the last one opened.
         local_ok: bool,
         /// The script world that holds the numbered elements, out of the page's reach, and the controls in it.
@@ -454,7 +458,7 @@ mod imp {
                     }
                 }
             });
-            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, tabs: Vec::new(), seen: Seen::default(), keep: profile.is_some(), local_ok: false, world: Value::Null, controls: Vec::new() };
+            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, tabs: Vec::new(), seen: Seen::default(), keep: profile.is_some(), max: 0, local_ok: false, world: Value::Null, controls: Vec::new() };
             // A tab of our own: the startup one may not be there yet.
             let page = s.request(None, "Target.createTarget", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
             s.request(None, "Browser.setDownloadBehavior", json!({"behavior": "deny"}), TIMEOUT, cancel)?;
@@ -701,11 +705,15 @@ mod imp {
                 c.secret |= c.role.ends_with("field") && password_label(&c.label);
                 c.tidy()
             }).collect();
-            let text = self.text(0, FIRST_TEXT, cancel)?;
+            let text = self.text(0, FIRST_TEXT.min(self.max / 2), cancel)?;
             let (url, _) = self.here(guard, cancel)?;
-            self.controls = controls;
-            let more = if page["more"] == true { "[more controls not shown: read again with find]\n" } else { "" };
-            // Long lists are cut by the tool's own limit, so the controls come first.
+            // The tool's limit cuts at the end, where the text and its next part are, so the list makes room for them.
+            let list = numbered(&controls);
+            let room = self.max.saturating_sub(text.len() + HEADER).max(self.max / 4);
+            let fits = list.match_indices('\n').take_while(|(at, _)| *at < room).count();
+            let all = fits == controls.len();
+            self.controls = controls.into_iter().take(fits).collect();
+            let more = if page["more"] == true || !all { "[more controls not shown: read again with find]\n" } else { "" };
             Ok(format!("{} ({})\ncontrols:\n{}{more}text:\n{text}", line(page["title"].as_str().unwrap_or_default(), 200), line(&url, 300), numbered(&self.controls)))
         }
 
@@ -887,10 +895,12 @@ mod imp {
                 *slot = Some(Session::start(&bin, root, None, cancel)?);
             }
             let session = slot.as_mut().ok_or(NO_PAGE)?;
+            session.max = max;
             let size = session.open(&url, cancel)?;
             return Ok(format!("{size}{}", session.read("", &guard, cancel)?));
         }
         let session = slot.as_mut().ok_or(NO_PAGE)?;
+        session.max = max;
         if matches!(action, "click" | "type") || (action == "key" && !args["control"].is_null()) {
             let (i, control) = aim(session, args)?;
             let (target, shown) = describe(action, control, args);
@@ -936,6 +946,7 @@ mod imp {
                 *slot = Some(session.map_err(|e| if gone(&e) { "the browser did not start; its profile is in use by another Bribey, or by one that is just closing. Close that one or try again".into() } else { e })?);
             }
             let session = slot.as_mut().ok_or(NO_PAGE)?;
+            session.max = max;
             session.local_ok = local(&url);
             session.follow(cancel)?;
             let went = session.send("Page.navigate", json!({"url": url.as_str()}), Duration::from_secs(30), cancel)?;
@@ -949,6 +960,7 @@ mod imp {
             return Err(format!("{action} works only on a page of the project or localhost; use read here"));
         }
         let session = slot.as_mut().ok_or(NO_PAGE)?;
+        session.max = max;
         session.follow(cancel)?;
         let (url, _) = session.here(&guard, cancel)?;
         let at = url.split(['?', '#']).next().unwrap_or_default().to_string();
@@ -1692,6 +1704,13 @@ mod tests {
         }
         all.push_str(&last);
         assert!(all.contains(words.trim_end()), "{} of {}", all.len(), words.len());
+
+        // Many long links leave room for the text and for where it goes on.
+        let links: String = (0..120).map(|i| format!("<a href=x>{i} {}</a> ", "long label ".repeat(7))).collect();
+        fs::write(base.join("ws/links.html"), format!("<p>{words}</p>{links}")).unwrap();
+        let out = ok(&mut t, "open", json!({"url": "links.html"}));
+        assert!(out.contains("more controls not shown") && out.ends_with(']') && out.contains("read with offset"), "{out}");
+        ok(&mut t, "open", json!({"url": "long.html"}));
 
         let typed = ok(&mut t, "type", json!({"control": 2, "text": "Ada"}));
         assert!(typed.contains(r#"field "Name" = "Ada""#), "{typed}");
