@@ -161,21 +161,15 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("edit", "Replace the one exact occurrence of old with new.", json!({"path": text, "old": text, "new": text}), &["path", "old", "new"]),
         spec("multi_edit", "Several exact replacements in one file, all or none. edits: [{old, new}], applied in order, at most 20; each old must occur exactly once.", json!({"path": text, "edits": {"type": "array", "items": {"type": "object", "properties": {"old": text, "new": text}, "required": ["old", "new"]}}}), &["path", "edits"]),
         spec("write", "Create a file (any path; ~/ works). Replacing an existing one needs overwrite true.", json!({"path": text, "content": text, "overwrite": flag}), &["path", "content"]),
-        spec("shell", shell_description(), json!({"command": text, "argv": {"type": "array", "items": {"type": "string"}}, "background": flag, "timeout": int}), &[]),
-        spec("shell_output", "A page of a background job's output, and whether it still runs.", json!({"job": int, "offset": int, "limit": int}), &["job"]),
-        spec("shell_stop", "Stop a background job.", json!({"job": int}), &["job"]),
         spec("git_status", "Changed and untracked files.", json!({}), &[]),
         spec("git_diff", "Unstaged changes to tracked files: a per-file summary, or the diff of the file at path.", json!({"path": text}), &[]),
         spec("run_check", "Run the project's checks on a copy of it: pass or fail with the output tail.", json!({}), &[]),
         spec("finish", bribey_core::kernel::FINISH_DESCRIPTION, bribey_core::kernel::finish_schema()["properties"].clone(), &[]),
-        spec("open", "Open something on the user's computer with its default program. target: words from an installed app's name, an https:// address (in the user's own browser; to use a website yourself take browser_web), or a file or folder path. If several apps match you get the list.", json!({"target": text}), &["target"]),
-        crate::desktop::spec(),
-        crate::browser::web_spec(),
-    ].into_iter().chain(crate::tool::specs().into_iter().filter(|s| ["todo", "ask", "web", "task"].contains(&s.name.as_str()))).collect()
+    ].into_iter().chain(crate::tool::specs().into_iter().filter(|s| ["shell", "web", "open", "desktop", "browser", "todo", "ask", "task"].contains(&s.name.as_str()))).collect()
 }
 
 /// Names that were replaced, each with the one to use now.
-pub const RENAMED: [(&str, &str); 8] = [
+pub const RENAMED: [(&str, &str); 15] = [
     ("search", "grep"),
     ("create_file", "write"),
     ("list_dir", "list"),
@@ -184,6 +178,13 @@ pub const RENAMED: [(&str, &str); 8] = [
     ("web_search", "web"),
     ("web_read", "web"),
     ("ask_user", "ask"),
+    ("browser_web", "browser"),
+    ("browser_open", "browser"),
+    ("browser_text", "browser"),
+    ("browser_screenshot", "browser"),
+    ("browser_key", "browser"),
+    ("browser_eval", "browser"),
+    ("browser_inspect", "browser"),
 ];
 /// Names that are gone. They still get an answer: an unknown name in a text reply would be shown to the user as the answer.
 const REMOVED: [&str; 3] = ["enter_plan_mode", "exit_plan_mode", "tool_search"];
@@ -198,7 +199,7 @@ pub fn refusal(name: &str, context: Context) -> Option<String> {
         (_, "tool_search") => Some("there is no tool_search: every tool you have is already listed".into()),
         (_, "enter_plan_mode" | "exit_plan_mode") => Some("only the user switches plan mode, with /mode; to propose a plan, reply with it".into()),
         // A command could read the task's protected files in the staged copy.
-        (Context::Task, "shell" | "shell_output" | "shell_stop" | "web" | "open" | "desktop" | "browser_web" | "task") => Some(format!("{name} is not available in a coding run")),
+        (Context::Task, "shell" | "shell_output" | "shell_stop" | "web" | "open" | "desktop" | "browser" | "task") => Some(format!("{name} is not available in a coding run")),
         _ => None,
     }
 }
@@ -321,12 +322,12 @@ impl Tool for GlobTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let env = self.0.borrow();
-        glob(&env.root, args, &|rel| !env.contract.is_protected(rel), &AtomicBool::new(false)).map(|(hits, _)| hits)
+        glob(&env.root, args, &|rel| !env.contract.is_protected(rel), &AtomicBool::new(false))
     }
 }
 
 /// `may` says which files can be shown: rules in the chat, the contract in a coding run.
-fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<(String, Option<String>), String> {
+fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
     let mut pattern = arg(args, "pattern")?.to_string();
     let (mut base, mut start, mut prefix) = (root.to_path_buf(), String::new(), String::new());
     if Path::new(&pattern).is_absolute() {
@@ -358,14 +359,12 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     };
     // Words, not a pattern that names files: rank by them.
     let words = if !query.is_empty() { query } else if hits.is_empty() && !pattern.contains(['*', '?']) { &pattern } else { "" };
-    let mut top = None;
     if !find::terms(words).is_empty() {
         let all = if query.is_empty() { files.iter().filter(|f| outside || may(f)).map(|f| format!("{prefix}{f}")).collect() } else { matches.collect() };
         let file = |p: &str| checked_file(&base, p.strip_prefix(&prefix).unwrap_or(p)).ok();
         let modified = |p: &str| file(p).and_then(|(_, m)| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
         let text = |p: &str| file(p).filter(|(_, m)| m.len() <= MAX_GREP_BYTES).and_then(|(f, _)| fs::read_to_string(f).ok());
         let ranked = find::rank(all, words, &modified, &text, cancel);
-        top = find::winner(&ranked, words).map(String::from);
         hits = ranked.into_iter().map(|h| h.path).collect();
     }
     if hits.len() > MAX_DIR_ENTRIES {
@@ -374,7 +373,7 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     if cut {
         hits.push("[too many files: not all were looked at]".into());
     }
-    Ok((if hits.is_empty() { "no matches".into() } else { hits.join("\n") }, top))
+    Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
 }
 
 /// An allowed folder as the model should write it: forward slashes, one at the end.
@@ -940,7 +939,7 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
         Box::new(TodoTool),
         Box::new(AskTool(None)),
     ];
-    let refused = registry().into_iter().map(|s| s.name).filter(|n| refusal(n, Context::Task).is_some());
+    let refused = registry().into_iter().map(|s| s.name).chain(["shell_output".into(), "shell_stop".into()]).filter(|n| refusal(n, Context::Task).is_some());
     for name in refused.chain(RENAMED.map(|(old, _)| old.to_string())).chain(REMOVED.map(String::from)) {
         tools.push(Box::new(Refused(name)));
     }
@@ -960,7 +959,7 @@ pub struct ChatTools {
     /// Most shell output returned whole.
     pub(crate) max_shell: usize,
     /// Where long shell output is saved.
-    outputs: Option<PathBuf>,
+    pub(crate) outputs: Option<PathBuf>,
     /// Why there is no check to run.
     no_check: String,
     /// A subagent's tools: read only, whatever the mode says.
@@ -1122,14 +1121,6 @@ pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| e.to_string())
 }
 
-fn shell_description() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "Run a bash script (pipes, &&, redirects, variables, globs; cd is kept) in a sandbox with no network. timeout: seconds, at most 600. background: return a job number at once."
-    } else {
-        crate::winshell::description(crate::winshell::unconfined())
-    }
-}
-
 /// The line that reports the folder a script ended in.
 pub(crate) const CWD_MARK: &str = "\n\u{1e}cwd:";
 
@@ -1194,7 +1185,7 @@ impl ChatTools {
 
     /// `specs` plus the tools of the trusted plugins.
     pub fn all_specs(&self) -> Vec<ToolSpec> {
-        Self::specs().into_iter().chain(crate::browser::specs()).chain(self.plugins.tools().map(|t| t.spec.clone())).collect()
+        Self::specs().into_iter().chain(self.plugins.tools().map(|t| t.spec.clone())).collect()
     }
 
     fn plugin(&self, name: &str) -> Option<PluginTool> {
@@ -1451,9 +1442,6 @@ impl ChatTools {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
-        if crate::browser::NAMES.contains(&name) {
-            crate::browser::log(&self.env.borrow().root, name, args, &out);
-        }
         if !self.logged {
             let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
@@ -1693,16 +1681,6 @@ impl ChatTools {
                     "find_symbol" => FindSymbolTool(env).run(args),
                     _ => FindReferencesTool(env).run(args),
                 }
-            }
-            "open" => self.open(arg(args, "target")?.trim(), approve, cancel),
-            "desktop" | "browser_web" => {
-                let home = self.outputs.as_ref().and_then(|o| o.parent());
-                let mut ask = Asker { policy: &self.policy, logged: &mut self.logged, approve, cancel };
-                if name == "desktop" { crate::desktop::call(&mut ask, args, cancel) } else { crate::browser::web(&mut ask, home, args) }
-            }
-            other if crate::browser::NAMES.contains(&other) => {
-                let vision = self.env.borrow().vision;
-                crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), vision, other, args, approve, cancel)
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -2959,6 +2937,3 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 }
-
-#[path = "navigation.rs"]
-mod navigation;

@@ -1,9 +1,12 @@
 //! The chat's tools, one file each. A `Def` is the contract; this file holds what they share: the registry, which path a call means, and the one output limit.
 
 mod ask;
+mod browser;
+mod desktop;
 mod edit;
 mod find;
 mod grep;
+mod open;
 mod read;
 mod shell;
 mod task;
@@ -12,6 +15,8 @@ mod tests;
 mod todo;
 mod web;
 mod write;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -36,7 +41,9 @@ pub(crate) struct Def {
     pub run: fn(&mut Call, &Value) -> Result<String, String>,
 }
 
-const REGISTRY: [&Def; 10] = [&read::DEF, &find::DEF, &grep::DEF, &edit::DEF, &write::DEF, &shell::DEF, &web::DEF, &todo::DEF, &ask::DEF, &task::DEF];
+const REGISTRY: [&Def; 13] = [
+    &read::DEF, &find::DEF, &grep::DEF, &edit::DEF, &write::DEF, &shell::DEF, &web::DEF, &open::DEF, &desktop::DEF, &browser::DEF, &todo::DEF, &ask::DEF, &task::DEF,
+];
 
 /// Former names that still run, each as the tool that took over its job. They are not offered.
 const ALIASES: [(&str, &str); 5] = [("list", "read"), ("glob", "find"), ("multi_edit", "edit"), ("shell_output", "shell"), ("shell_stop", "shell")];

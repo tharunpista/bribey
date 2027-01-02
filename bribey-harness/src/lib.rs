@@ -2,7 +2,6 @@
 //!
 //! workspace  staged copies, secret and path rules
 //! changes    manifest, conflict check, all-or-nothing apply with rollback, unified patch
-//! desktop    reads and operates other programs' windows through accessibility
 //! diff       line diff used for the patch file
 //! cost       what model calls cost, from reported token counts
 //! verify     the contract and the outcome decision, check runner with time limits
@@ -22,11 +21,9 @@ pub mod approval;
 // On platforms other than Linux, macOS and Windows, stubs with the same functions refuse.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "background_off.rs")]
 pub mod background;
-pub mod browser;
 pub mod changes;
 pub mod company;
 pub mod cost;
-pub mod desktop;
 pub mod diff;
 mod find;
 pub mod hooks;

@@ -6,8 +6,8 @@ Use the Rust workspace as the source of truth. Older gap lists under docs/design
 
 | Request | Start here | Boundary |
 |---|---|---|
-| Change how apps, files and addresses are opened | bribey-harness/src/navigation.rs | Plain sentences go to the model; `open` asks before launching. |
-| Change how windows or websites are operated | bribey-harness/src/desktop.rs, browser.rs (`browser_web`) | Confirm and password rules are in permission.rs. Never send global key or mouse events. |
+| Change how apps, files and addresses are opened | bribey-harness/src/tool/open.rs | Plain sentences go to the model; `open` asks before launching. |
+| Change how windows or websites are operated | bribey-harness/src/tool/desktop.rs, x11.rs, browser.rs | Confirm and password rules are in permission.rs. Keys and clicks go only through `X::guarded`, which checks that the window has the keyboard. |
 | Change which tools chat advertises | bribey-harness/src/tools.rs (`ChatTools::offers`) | Every tool the mode allows is sent with every request; there is no deferral. |
 | Define a built-in tool | bribey-harness/src/tool/ (one file and a `Def` each), tools.rs for coding runs | Register its schema, context restrictions and handler together. |
 | Change model-facing signatures | bribey-core/src/protocol.rs | Derive text from ToolSpec. Native models get schemas directly. |

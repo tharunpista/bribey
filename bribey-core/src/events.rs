@@ -165,7 +165,7 @@ pub fn tool_result(name: &str, args: &Value, result: &Result<String, String>) {
     let _ = match name {
         "read" | "write" | "edit" | "multi_edit" => emit("file", json!({"op": if name == "read" { "read" } else { "write" }, "path": args["path"]})),
         "open" => emit("opened", json!({"target": args["target"]})),
-        "browser_web" if args["url"].is_string() => emit("opened", json!({"target": args["url"]})),
+        "browser" if args["url"].is_string() => emit("opened", json!({"target": args["url"]})),
         _ => Ok(()),
     };
 }
@@ -262,7 +262,7 @@ mod tests {
         emit("request", json!({"text": format!("{} hunter2", "x".repeat(400))})).unwrap();
         tool_call("write", &json!({"path": "a", "content": "BODY", "text": "TYPED"}));
         tool_result("write", &json!({"path": "a", "content": "BODY"}), &Ok("OUTPUT".into()));
-        tool_result("browser_web", &json!({"url": "https://x.test/p?key=QUERY"}), &Ok(String::new()));
+        tool_result("browser", &json!({"url": "https://x.test/p?key=QUERY"}), &Ok(String::new()));
         let text = fs::read_to_string(dir.join("000000000000001-1.jsonl")).unwrap();
         for gone in ["hunter2", "BODY", "TYPED", "OUTPUT", "QUERY"] {
             assert!(!text.contains(gone), "{gone}: {text}");

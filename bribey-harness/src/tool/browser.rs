@@ -1,72 +1,61 @@
-//! `browser_*`: a headless browser the chat can open a local page in, driven over the Chrome DevTools protocol.
+//! `browser`: reads, and where needed operates, web pages over the Chrome DevTools protocol.
+//!
+//! Two browsers that are never mixed, chosen by the address. A project file or localhost opens headless, with no
+//! network but this machine, for checking a page that was built. Anything else opens in a visible window with
+//! Bribey's own profile, which is kept; it cannot open files, and no script of the model's runs there.
 //!
 //! The protocol runs over `--remote-debugging-pipe` (file descriptors 3 and 4), not a port: no other local process can
 //! attach, and the browser exits when this process does. On Windows the two descriptors are handed over the way the C
 //! runtime passes them to children, with only those two pipe ends inherited, and the browser runs in a job object that
-//! is killed when its last handle closes. The browser is NOT in the file sandbox. Its network is cut to localhost and
-//! 127.0.0.1 by pointing every other address at a proxy that does not exist.
-//!
-//! `browser_web` is a second browser next to it, never the same one: a visible window on the public internet with
-//! Bribey's own profile, which is kept. It has its own approval (`Action::Web` to open, `Action::App` to act) and cannot
-//! open files. Nothing above changes for `browser_*`.
+//! is killed when its last handle closes. Neither browser is in the file sandbox. The headless one is cut to localhost
+//! and 127.0.0.1 by pointing every other address at a proxy that does not exist.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::path::Path;
+#[cfg(any(target_os = "linux", windows))]
+use std::path::PathBuf;
 
-use bribey_core::ToolSpec;
 use serde_json::{json, Value};
 
+use super::desktop::no_secret;
 #[cfg(any(target_os = "linux", windows))]
-use crate::permission::{Action, Confirm, Risk};
-use crate::desktop::no_secret;
+use super::desktop::{describe, line, numbered, pick, typed, Control};
+use super::{arg, object, Call, Def};
 #[cfg(any(target_os = "linux", windows))]
-use crate::desktop::{describe, line, numbered, pick, typed, Control};
-#[cfg(any(target_os = "linux", windows))]
-use crate::permission::password_label;
-use crate::permission::{Asker, Policy};
+use crate::permission::{password_label, Action, Asker, Risk};
+use crate::permission::Policy;
 use crate::workspace::safe_rel;
 
-pub const NAMES: [&str; 6] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval", "browser_inspect"];
-
-// Used only by the Linux and Windows implementations below; other platforms get a stub.
-#[cfg(any(target_os = "linux", windows))]
-const MAX_TEXT_BYTES: usize = 8000;
-#[cfg(any(target_os = "linux", windows))]
-const MAX_EVAL_BYTES: usize = 2000;
 const MAX_JS_BYTES: usize = 4000;
 #[cfg(any(target_os = "linux", windows))]
-const MAX_HOLD_MS: u64 = 10_000;
+const MAX_EVAL_BYTES: usize = 2000;
 #[cfg(any(target_os = "linux", windows))]
-const NO_PAGE: &str = "no page is open; call browser_open first";
+const MAX_HOLD_MS: u64 = 10_000;
 
-pub fn specs() -> Vec<ToolSpec> {
-    let text = json!({"type": "string"});
-    let spec = |name: &str, description: &str, properties: Value, required: &[&str]| ToolSpec {
-        name: name.into(),
-        description: description.into(),
-        schema: json!({"type": "object", "properties": properties, "required": required}),
-    };
-    vec![
-        spec("browser_open", "Open a page in a headless browser: a file:// URL in the project, or http(s) on localhost/127.0.0.1. No public internet. The browser runs outside the file sandbox, with loopback network only.", json!({"url": text}), &["url"]),
-        spec("browser_text", "Visible text of the open page (at most 8000 bytes).", json!({}), &[]),
-        spec("browser_screenshot", "Save a PNG of the open page. Returns image_ref; call read with it to see the image.", json!({}), &[]),
-        spec("browser_key", "Press a key on the open page: ArrowLeft/Right/Up/Down, Space, Enter, Escape, Tab, Backspace, a letter or digit. hold_ms holds it, at most 10000.", json!({"key": text, "hold_ms": {"type": "integer"}}), &["key"]),
-        spec("browser_inspect", "Check the open page without pixels. JSON: title, url, text_length, console_errors [{level,text}], failed_requests [{url,status}] (status 0: no response), element_count, canvas {width,height,nonblank_pixels: alpha above 0} or null.", json!({}), &[]),
-        spec("browser_eval", "Read a value from the open page with JavaScript; returns JSON (at most 2000 bytes). No network, cookie or storage writes (a text check, not a sandbox).", json!({"js": text}), &["js"]),
-    ]
-}
+pub(super) const DEF: Def = Def {
+    name: "browser",
+    description: || "Read and learn from a web page that needs a real browser, or check a page you built. For other apps use desktop; to show a page to the user use open. action: open (url) shows a page's text and its controls by number; read shows it again (find: only controls whose label has this text; offset: the next part of a long text); click, type (replaces the field's text, or picks an option) and key act on control, a number from the last list, and return the new page: check it before you go on. Websites open in a visible window with Bribey's own profile, where the user can sign in. Only for a page of the project or localhost: screenshot, inspect (console errors, failed requests, canvas) and eval (js, returns JSON).",
+    schema: || {
+        object(
+            json!({
+                "action": {"type": "string", "enum": ["open", "read", "click", "type", "key", "screenshot", "inspect", "eval"]},
+                "url": {"type": "string", "description": "For open: https://..., http://localhost..., or the path of a file in the project"},
+                "find": {"type": "string", "description": "For read: words of a control's label"},
+                "offset": {"type": "integer", "description": "For read: where the next part of the text starts"},
+                "control": {"type": "integer", "description": "For click, type, key: number from the last list"},
+                "text": {"type": "string", "description": "For type"},
+                "key": {"type": "string", "description": "Arrow keys, Space, Enter, Escape, Tab, Backspace, a letter or digit"},
+                "hold_ms": {"type": "integer", "description": "For key on a local page without control: hold it, at most 10000"},
+                "js": {"type": "string", "description": "For eval: an expression that only reads"},
+            }),
+            &["action"],
+        )
+    },
+    read_only: false,
+    run,
+};
 
-pub fn web_spec() -> ToolSpec {
-    let text = json!({"type": "string"});
-    ToolSpec {
-        name: "browser_web".into(),
-        description: "Use any website in a visible browser window with Bribey's own profile (not the user's logins; the user can sign in there). action: open a url; read lists the page's text and controls by number (find: only controls whose label has this text); click, type (replaces the field's text; picks an option by its text) and key (Enter, Escape, Tab, arrows...) act on control, a number from the last list. Each returns the page as it is now: check it before you go on.".into(),
-        schema: json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "read", "click", "type", "key"]}, "url": text, "find": text, "control": {"type": "integer"}, "text": text, "key": text}, "required": ["action"]}),
-    }
-}
-
-/// A web address `browser_web` and `open` may be given.
-pub(crate) fn public_url(raw: &str) -> Result<url::Url, String> {
+/// A web address `browser` and `open` may be given.
+pub(super) fn public_url(raw: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(raw.trim()).map_err(|e| format!("bad url: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("only http:// and https:// addresses can be opened".into());
@@ -76,6 +65,50 @@ pub(crate) fn public_url(raw: &str) -> Result<url::Url, String> {
     }
     no_secret(raw)?;
     Ok(url)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+/// Whether this address belongs to the headless browser.
+fn headless(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).is_ok_and(|u| u.scheme() == "file" || matches!(u.host_str(), Some("localhost" | "127.0.0.1")))
+}
+
+/// The file a model means that does not know the project's full path: it gives the name as for `read`, or guesses the
+/// folder in front of it. None when the address is fine as it is. `allowed` still judges the result.
+#[cfg(any(target_os = "linux", windows))]
+fn project_file(raw: &str, root: &Path) -> Result<Option<String>, String> {
+    let path = match url::Url::parse(raw.trim()) {
+        Err(url::ParseError::RelativeUrlWithoutBase) => PathBuf::from(raw.trim()),
+        Ok(url) if url.scheme() == "file" => match url.to_file_path() {
+            Ok(path) if !path.exists() => path.file_name().map(PathBuf::from).unwrap_or_default(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let file = Some(root.join(&path)).filter(|f| f.is_file()).and_then(|f| url::Url::from_file_path(f).ok());
+    file.map(|f| Some(f.into())).ok_or_else(|| format!("there is no file {} in the project; a website needs https:// in front. Next: give the file's path in the project", path.display()))
+}
+
+fn run(call: &mut Call, args: &Value) -> Result<String, String> {
+    match arg(args, "action")? {
+        "open" => drop(arg(args, "url")?),
+        "eval" => check_js(arg(args, "js")?)?,
+        "read" | "click" | "type" | "key" | "screenshot" | "inspect" => {}
+        _ => return Err("action must be open, read, click, type, key, screenshot, inspect or eval".into()),
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let mut args = args.clone();
+        if let Some(url) = args["url"].as_str().and_then(|u| project_file(u, &call.chat.root()).transpose()) {
+            args["url"] = url?.into();
+        }
+        imp::run(call, &args)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = call;
+        Err("the browser is not supported yet on this system; check a local page with read or shell, and use web for websites".into())
+    }
 }
 
 /// An address on this computer or the local network, where a page can reach routers and development servers.
@@ -88,19 +121,9 @@ fn local(url: &url::Url) -> bool {
     }
 }
 
-/// One `browser_web` call. `home` is Bribey's own folder, which holds the profile.
-pub(crate) fn web(ask: &mut Asker, home: Option<&Path>, args: &Value) -> Result<String, String> {
-    #[cfg(any(target_os = "linux", windows))]
-    return imp::web(ask, &home.ok_or("no Bribey home folder for the browser profile")?.join("browser-profile"), args);
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = (ask, home, args);
-        Err("the web browser is not supported yet on this system".into())
-    }
-}
-
 /// The URL as the browser gets it, if it may be shown. Also run on the page's own address before it is read, since
 /// a page can navigate itself.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn allowed(raw: &str, root: &Path, policy: &Policy) -> Result<String, String> {
     let url = url::Url::parse(raw).map_err(|e| format!("bad url: {e}"))?;
     match url.scheme() {
@@ -144,10 +167,10 @@ fn check_js(js: &str) -> Result<(), String> {
     if packed.split("localStorage").skip(1).any(|after| ![".getItem(", ".length", ".key("].iter().any(|ok| after.starts_with(ok))) {
         banned = Some("localStorage writes");
     }
-    banned.map_or(Ok(()), |w| Err(format!("refused by policy: {w} is not allowed in browser_eval")))
+    banned.map_or(Ok(()), |w| Err(format!("refused by policy: {w} is not allowed in eval")))
 }
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg(any(target_os = "linux", windows))]
 struct Key {
     key: String,
     code: String,
@@ -189,55 +212,10 @@ fn cut(mut text: String, max: usize) -> String {
     text
 }
 
-/// One `browser_*` call from the chat. Arguments and URL are checked first, then the user is asked (as for shell),
-/// then the browser is touched.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn call(
-    policy: &Policy,
-    logged: &mut bool,
-    root: &Path,
-    outputs: Option<&Path>,
-    vision: bool,
-    name: &str,
-    args: &Value,
-    approve: &mut dyn FnMut(&str) -> bool,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
-    attempt(policy, logged, root, outputs, vision, name, args, approve, cancel).map_err(|message| {
-        let (code, next) = classify(&message);
-        json!({"error": code, "message": message, "next": next}).to_string()
-    })
-}
-
-/// The code and next step for a failure's message. Matched on how it starts: the rest can carry page or path text.
-fn classify(message: &str) -> (&'static str, &'static str) {
-    const REOPEN: &str = "call browser_open again";
-    const ARGS: &str = "fix the argument and call again";
-    const TABLE: [(&str, &str, &str); 17] = [
-        ("the script failed", "SCRIPT_ERROR", "fix the script"),
-        ("the page did not load", "LOAD_FAILED", "start the server or check the URL"),
-        ("/", "LOAD_FAILED", "check that the file exists"),
-        ("the page is now at", "REFUSED", REOPEN),
-        ("the page did not finish", "TIMEOUT", REOPEN),
-        ("the browser did not answer", "TIMEOUT", REOPEN),
-        ("no page is open", "NO_PAGE", "call browser_open"),
-        ("browser tools are not built", "UNSUPPORTED_PLATFORM", "check the page with read or shell instead"),
-        ("no browser found", "NO_BROWSER", "ask the user to install Brave, Chrome or Chromium"),
-        ("the user did not approve", "DENIED", "do not retry; ask the user"),
-        ("permission denied", "DENIED", "do not retry; ask the user"),
-        ("refused", "REFUSED", "use a project file:// URL, localhost, or a read-only script"),
-        ("cancelled", "CANCELLED", "stop"),
-        ("missing string argument", "BAD_ARGS", ARGS),
-        ("unknown key", "BAD_ARGS", ARGS),
-        ("js is too long", "BAD_ARGS", ARGS),
-        ("bad url", "BAD_ARGS", ARGS),
-    ];
-    TABLE.iter().find(|t| message.starts_with(t.0)).map_or(("BROWSER_ERROR", "read message, fix the cause, then call browser_open again"), |t| (t.1, t.2))
-}
-
 /// One line per call in `runs/<id>/browser.jsonl`, for review. Query strings and scripts can carry secrets, so a
 /// URL is cut before them and a script is only counted. A log that cannot be written does not fail the call.
-pub(crate) fn log(root: &Path, action: &str, args: &Value, out: &Result<String, String>) {
+#[cfg(any(target_os = "linux", windows))]
+fn log(root: &Path, args: &Value, ok: bool) {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let id = ID.get_or_init(|| format!("browser-{}-{}", now(), std::process::id()));
@@ -259,10 +237,6 @@ pub(crate) fn log(root: &Path, action: &str, args: &Value, out: &Result<String, 
             kept.insert(k.into(), args[k].clone());
         }
     }
-    let result = match out {
-        Ok(_) => "OK".to_string(),
-        Err(e) => serde_json::from_str::<Value>(e).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "DENIED".into()),
-    };
     let (runs, dir) = (root.join("runs"), root.join("runs").join(id));
     let file = dir.join("browser.jsonl");
     // The project is writable by commands: a link planted here must not send the line elsewhere.
@@ -271,98 +245,8 @@ pub(crate) fn log(root: &Path, action: &str, args: &Value, out: &Result<String, 
         return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file) {
-        let line = json!({"at": now(), "action": action, "args": kept, "result": result});
+        let line = json!({"at": now(), "action": args["action"], "args": kept, "result": if ok { "OK" } else { "ERROR" }});
         let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
-    }
-}
-
-/// No browser off Linux and Windows. The URL and script are still checked, so a refusal reads the same everywhere.
-#[cfg(not(any(target_os = "linux", windows)))]
-#[allow(clippy::too_many_arguments)]
-fn attempt(
-    policy: &Policy,
-    _: &mut bool,
-    root: &Path,
-    _: Option<&Path>,
-    _: bool,
-    name: &str,
-    args: &Value,
-    _: &mut dyn FnMut(&str) -> bool,
-    _: &AtomicBool,
-) -> Result<String, String> {
-    let arg = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing string argument '{k}'"));
-    match name {
-        "browser_open" => drop(allowed(arg("url")?, root, policy)?),
-        "browser_eval" => check_js(arg("js")?)?,
-        _ => {}
-    }
-    Err("browser tools are not built for this platform yet".into())
-}
-
-#[cfg(any(target_os = "linux", windows))]
-#[allow(clippy::too_many_arguments)]
-fn attempt(
-    policy: &Policy,
-    logged: &mut bool,
-    root: &Path,
-    outputs: Option<&Path>,
-    vision: bool,
-    name: &str,
-    args: &Value,
-    approve: &mut dyn FnMut(&str) -> bool,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
-    let arg = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing string argument '{k}'"));
-    let op = match name {
-        "browser_open" => Op::Open(allowed(arg("url")?, root, policy)?),
-        "browser_text" => Op::Text,
-        "browser_screenshot" => Op::Screenshot(outputs.map(Path::to_path_buf), vision),
-        "browser_inspect" => Op::Inspect,
-        "browser_key" => Op::Key(key(arg("key")?)?, args.get("hold_ms").and_then(Value::as_u64).unwrap_or(50).min(MAX_HOLD_MS)),
-        "browser_eval" => {
-            let js = arg("js")?;
-            check_js(js)?;
-            Op::Eval(js.into())
-        }
-        other => return Err(format!("unknown tool: {other}")),
-    };
-    let target = match &op {
-        Op::Open(url) => format!("{name} {url}"),
-        Op::Key(k, ms) => format!("{name} {} {ms}ms", k.code),
-        Op::Eval(js) => format!("{name} {js}"),
-        _ => name.to_string(),
-    };
-    // As for fetch: a query string can carry a token, so it is not logged.
-    let in_log = match &op {
-        Op::Open(_) => target.split(['?', '#']).next().unwrap_or_default().to_string(),
-        _ => target.clone(),
-    };
-    let mut permit = || {
-        *logged = true;
-        let question = format!("run a headless browser (not sandboxed): {target}?");
-        // It runs outside the sandbox, so no mode or allow rule starts it unasked.
-        policy.permit(Action::Shell, &target, &in_log, Risk::Always, Some(Confirm { question: &question, approve: &mut *approve, cancel }))
-    };
-    imp::run(op, root, &|url| allowed(url, root, policy), &mut permit, cancel)
-}
-
-// Platforms other than Linux and Windows parse no operation; the fields are read only by the implementations.
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-enum Op {
-    Open(String),
-    Text,
-    Screenshot(Option<PathBuf>, bool),
-    Inspect,
-    Key(Key, u64),
-    Eval(String),
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-mod imp {
-    use super::*;
-
-    pub(super) fn run(_: Op, _: &Path, _: &dyn Fn(&str) -> Result<String, String>, _: &mut dyn FnMut() -> Result<(), String>, _: &AtomicBool) -> Result<String, String> {
-        Err("browser tools are not built for this platform yet".into())
     }
 }
 
@@ -375,9 +259,17 @@ mod imp {
     use std::sync::Mutex;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
+    use crate::permission::Confirm;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+    /// Text shown with the controls, and room for the line that says where the next part starts.
+    const FIRST_TEXT: usize = 3000;
+    const NOTICE: usize = 200;
+    /// Room for the title, the address and the headings.
+    const HEADER: usize = 1000;
     const MAX_MESSAGE_BYTES: u64 = 32 * 1024 * 1024;
 
     /// One page, kept between turns. Never dropped at exit: the closed pipe ends the browser then.
@@ -447,10 +339,13 @@ mod imp {
         tx: fs::File,
         rx: Receiver<Value>,
         id: u64,
-        target: Option<String>,
+        /// (target, session) of our tab and of the popups it opened; the last one is the page in use.
+        tabs: Vec<(String, String)>,
         seen: Seen,
         /// The profile is kept: the visible browser's.
         keep: bool,
+        /// Most bytes of this call's result.
+        max: usize,
         /// The user approved a local address as the last one opened.
         local_ok: bool,
         /// The script world that holds the numbered elements, out of the page's reach, and the controls in it.
@@ -563,22 +458,44 @@ mod imp {
                     }
                 }
             });
-            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, target: None, seen: Seen::default(), keep: profile.is_some(), local_ok: false, world: Value::Null, controls: Vec::new() };
+            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, tabs: Vec::new(), seen: Seen::default(), keep: profile.is_some(), max: 0, local_ok: false, world: Value::Null, controls: Vec::new() };
             // A tab of our own: the startup one may not be there yet.
-            let page = s.send("Target.createTarget", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
-            let attached = s.send("Target.attachToTarget", json!({"targetId": page["targetId"], "flatten": true}), TIMEOUT, cancel)?;
-            s.send("Browser.setDownloadBehavior", json!({"behavior": "deny"}), TIMEOUT, cancel)?;
-            s.target = Some(attached["sessionId"].as_str().ok_or("cannot attach to the page")?.into());
+            let page = s.request(None, "Target.createTarget", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
+            s.request(None, "Browser.setDownloadBehavior", json!({"behavior": "deny"}), TIMEOUT, cancel)?;
+            s.enter(page["targetId"].as_str().ok_or("cannot open a tab")?, cancel)?;
             if cfg!(windows) {
                 // Windows would connect to a file:// share (SMB, outside the proxy). Every page and frame, popups
                 // included, is paused at its first file:// request and answered by `answer`.
                 s.request(None, "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), TIMEOUT, cancel)?;
                 s.send("Fetch.enable", json!({"patterns": [{"urlPattern": "file://*"}]}), TIMEOUT, cancel)?;
             }
-            for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
-                s.send(domain, json!({}), TIMEOUT, cancel)?;
-            }
             Ok(s)
+        }
+
+        /// Makes a tab the page in use.
+        fn enter(&mut self, target: &str, cancel: &AtomicBool) -> Result<(), String> {
+            let attached = self.request(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true}), TIMEOUT, cancel)?;
+            self.tabs.push((target.into(), attached["sessionId"].as_str().ok_or("cannot attach to the page")?.into()));
+            for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
+                self.send(domain, json!({}), TIMEOUT, cancel)?;
+            }
+            Ok(())
+        }
+
+        /// Follows a popup the page opened, and goes back when it has closed. True when the page in use changed.
+        fn follow(&mut self, cancel: &AtomicBool) -> Result<bool, String> {
+            let all = self.request(None, "Target.getTargets", json!({}), TIMEOUT, cancel)?;
+            let all: Vec<&Value> = all["targetInfos"].as_array().into_iter().flatten().filter(|t| t["type"] == "page").collect();
+            let before = self.tabs.len();
+            while self.tabs.len() > 1 && self.tabs.last().is_some_and(|tab| !all.iter().any(|t| t["targetId"] == tab.0.as_str())) {
+                self.tabs.pop();
+            }
+            let here = self.tabs.last().map(|t| t.0.clone()).unwrap_or_default();
+            let popup = all.iter().find(|t| t["openerId"] == here.as_str()).and_then(|t| t["targetId"].as_str());
+            if let Some(popup) = popup {
+                self.enter(popup, cancel)?;
+            }
+            Ok(popup.is_some() || self.tabs.len() != before)
         }
 
         fn write(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64, String> {
@@ -628,7 +545,7 @@ mod imp {
             self.seen.note(&message);
             // An open alert blocks the page.
             if message["method"] == "Page.javascriptDialogOpening" {
-                let page = self.target.clone();
+                let page = message["sessionId"].as_str().map(String::from);
                 self.write(page.as_deref(), "Page.handleJavaScriptDialog", json!({"accept": false}))?;
             }
             match message["method"].as_str() {
@@ -640,7 +557,7 @@ mod imp {
         }
 
         fn send(&mut self, method: &str, params: Value, wait: Duration, cancel: &AtomicBool) -> Result<Value, String> {
-            let session = self.target.clone();
+            let session = self.tabs.last().map(|t| t.1.clone());
             self.request(session.as_deref(), method, params, wait, cancel)
         }
 
@@ -669,13 +586,6 @@ mod imp {
             Ok(out["result"]["value"].take())
         }
 
-        /// Refuses to go on when the page has moved somewhere `browser_open` would not have opened.
-        fn here(&mut self, allowed: &dyn Fn(&str) -> Result<String, String>, cancel: &AtomicBool) -> Result<(), String> {
-            let tree = self.send("Page.getFrameTree", json!({}), TIMEOUT, cancel)?;
-            let url = tree["frameTree"]["frame"]["url"].as_str().unwrap_or_default();
-            allowed(url).map(drop).map_err(|why| format!("the page is now at an address that cannot be read ({why}); call browser_open again"))
-        }
-
         fn open(&mut self, url: &str, cancel: &AtomicBool) -> Result<String, String> {
             let until = Instant::now() + TIMEOUT;
             // Leave the old page first and read what it still had queued, so none of it is counted for the new one.
@@ -684,7 +594,7 @@ mod imp {
             self.seen = Seen::default();
             let went = self.send("Page.navigate", json!({"url": url}), TIMEOUT, cancel)?;
             if let Some(why) = went["errorText"].as_str() {
-                return Err(format!("the page did not load: {why}"));
+                return Err(format!("the page did not load: {why}. Start the server or check the address"));
             }
             // Polled, not the load event: one left over from the page before would end the wait early.
             while self.evaluate("document.readyState", cancel)? != "complete" {
@@ -693,10 +603,8 @@ mod imp {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let title = self.evaluate("document.title", cancel)?;
             let size = self.send("Page.getLayoutMetrics", json!({}), TIMEOUT, cancel)?;
-            let title = cut(title.as_str().unwrap_or_default().to_string(), 300);
-            Ok(json!({"title": title, "width": size["cssContentSize"]["width"], "height": size["cssContentSize"]["height"]}).to_string())
+            Ok(format!("{}x{} px: ", size["cssContentSize"]["width"], size["cssContentSize"]["height"]))
         }
 
         fn inspect(&mut self, cancel: &AtomicBool) -> Result<String, String> {
@@ -741,16 +649,22 @@ mod imp {
             Ok(page.to_string())
         }
 
-        /// The address of the page, if `browser_web` may show it.
-        fn web_here(&mut self, denied: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<(String, Value), String> {
+        /// The address and frame of the page, if it may be shown. Run before and after each read: a page can move itself.
+        fn here(&mut self, guard: &Guard, cancel: &AtomicBool) -> Result<(String, Value), String> {
             let tree = self.send("Page.getFrameTree", json!({}), TIMEOUT, cancel)?;
             let frame = &tree["frameTree"]["frame"];
             let url = frame["url"].as_str().unwrap_or_default().to_string();
-            if !(url.starts_with("https://") || url.starts_with("http://")) || denied(&url) {
-                return Err("refused: the page is now at an address that may not be read; open another url".into());
-            }
-            if !self.local_ok && url::Url::parse(&url).map_or(true, |u| local(&u)) {
-                return Err("refused: the page moved to an address on this computer or network; open that url if the user wants it".into());
+            match guard {
+                Guard::Local(root, policy) => drop(allowed(&url, root, policy).map_err(|why| format!("the page is now at an address that cannot be read ({why}); open the page again"))?),
+                Guard::Web(policy) => {
+                    // A page that a rule denies is not read, however the browser got there.
+                    if !(url.starts_with("https://") || url.starts_with("http://")) || policy.denies(Action::Web, &url) {
+                        return Err("refused: the page is now at an address that may not be read; open another url".into());
+                    }
+                    if !self.local_ok && url::Url::parse(&url).map_or(true, |u| local(&u)) {
+                        return Err("refused: the page moved to an address on this computer or network; open that url if the user wants it".into());
+                    }
+                }
             }
             Ok((url, frame["id"].clone()))
         }
@@ -779,27 +693,48 @@ mod imp {
             }
         }
 
-        fn web_read(&mut self, find: &str, denied: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+        fn read(&mut self, find: &str, guard: &Guard, cancel: &AtomicBool) -> Result<String, String> {
             self.controls.clear();
-            let (_, frame) = self.web_here(denied, cancel)?;
+            let (_, frame) = self.here(guard, cancel)?;
             let world = self.send("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "bribey"}), TIMEOUT, cancel)?;
             self.world = world["executionContextId"].clone();
             self.in_world(include_str!("browser_page.js"), cancel)?;
-            let page = self.in_world(&format!("bribey.read({}, {})", json!(find), crate::desktop::MAX_CONTROLS), cancel)?;
-            // Checked after the read too: the page can move in between.
-            let (url, _) = self.web_here(denied, cancel)?;
+            let page = self.in_world(&format!("bribey.read({}, {})", json!(find), crate::tool::desktop::MAX_CONTROLS), cancel)?;
             let controls: Vec<Control> = serde_json::from_value(page["controls"].clone()).map_err(|_| "the page could not be read; read it again")?;
-            self.controls = controls.into_iter().map(|mut c| {
+            let controls: Vec<Control> = controls.into_iter().map(|mut c| {
                 c.secret |= c.role.ends_with("field") && password_label(&c.label);
                 c.tidy()
             }).collect();
-            let text = cut(crate::tools::visible_text(page["text"].as_str().unwrap_or_default()), 3000);
-            let more = if page["more"] == true { "[more controls not shown: read again with find]\n" } else { "" };
-            // Long lists are cut by the tool's own limit, so the controls come first.
+            let text = self.text(0, FIRST_TEXT.min(self.max / 2), cancel)?;
+            let (url, _) = self.here(guard, cancel)?;
+            // The tool's limit cuts at the end, where the text and its next part are, so the list makes room for them.
+            let list = numbered(&controls);
+            let room = self.max.saturating_sub(text.len() + HEADER).max(self.max / 4);
+            let fits = list.match_indices('\n').take_while(|(at, _)| *at < room).count();
+            let all = fits == controls.len();
+            self.controls = controls.into_iter().take(fits).collect();
+            let more = if page["more"] == true || !all { "[more controls not shown: read again with find]\n" } else { "" };
             Ok(format!("{} ({})\ncontrols:\n{}{more}text:\n{text}", line(page["title"].as_str().unwrap_or_default(), 200), line(&url, 300), numbered(&self.controls)))
         }
 
-        fn web_act(&mut self, action: &str, i: usize, args: &Value, cancel: &AtomicBool) -> Result<(), String> {
+        /// The page's text from `offset` in at most `max` bytes, ending with where the next part starts. The control
+        /// numbers stay as they are.
+        fn text(&mut self, offset: u64, max: usize, cancel: &AtomicBool) -> Result<String, String> {
+            let part = self.in_world(&format!("bribey.text({offset}, {max})"), cancel)?;
+            let mut text = part["text"].as_str().unwrap_or_default();
+            let mut end = text.len().min(max);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text = &text[..end];
+            // The page counts in UTF-16 units.
+            let next = offset + text.encode_utf16().count() as u64;
+            let left = part["total"].as_u64().unwrap_or(0).saturating_sub(next);
+            let more = if left > 0 { format!("\n[{left} more characters: read with offset {next}]") } else { String::new() };
+            Ok(crate::tools::visible_text(text) + &more)
+        }
+
+        fn act(&mut self, action: &str, i: usize, args: &Value, cancel: &AtomicBool) -> Result<(), String> {
             let c = self.controls[i].clone();
             let text = args["text"].as_str().unwrap_or_default();
             let call = format!("bribey.act({i}, {}, {})", json!(action), json!(text));
@@ -827,54 +762,37 @@ mod imp {
             self.send("Input.dispatchKeyEvent", event("keyUp", ""), TIMEOUT, cancel).map(drop)
         }
 
-        fn act(&mut self, op: &Op, allowed: &dyn Fn(&str) -> Result<String, String>, cancel: &AtomicBool) -> Result<String, String> {
-            match op {
-                Op::Open(url) => {
-                    let out = self.open(url, cancel)?;
-                    self.here(allowed, cancel)?;
-                    Ok(out)
-                }
-                Op::Key(k, ms) => {
-                    self.press(k, *ms, cancel)?;
-                    Ok(format!("held {} for {ms} ms", k.code))
-                }
-                // The address is checked on both sides of the read: the page can move between them.
-                Op::Text => {
-                    self.here(allowed, cancel)?;
-                    let text = self.evaluate("document.body ? document.body.innerText : ''", cancel)?;
-                    self.here(allowed, cancel)?;
-                    Ok(cut(text.as_str().unwrap_or_default().to_string(), MAX_TEXT_BYTES))
-                }
-                Op::Eval(js) => {
-                    self.here(allowed, cancel)?;
-                    let value = self.evaluate(js, cancel)?;
-                    self.here(allowed, cancel)?;
-                    Ok(cut(value.to_string(), MAX_EVAL_BYTES))
-                }
-                Op::Inspect => {
-                    self.here(allowed, cancel)?;
-                    let out = self.inspect(cancel)?;
-                    self.here(allowed, cancel)?;
-                    Ok(out)
-                }
-                Op::Screenshot(folder, vision) => {
-                    self.here(allowed, cancel)?;
-                    let shot = self.send("Page.captureScreenshot", json!({"format": "png"}), TIMEOUT, cancel)?;
-                    self.here(allowed, cancel)?;
-                    let png = base64(shot["data"].as_str().ok_or("the browser sent no image")?).ok_or("the browser sent a bad image")?;
-                    let folder = folder.clone().unwrap_or_else(std::env::temp_dir);
-                    // Canonical, so the path is the one `read` recognises.
-                    let path = fs::create_dir_all(&folder)
-                        .and_then(|()| fs::canonicalize(&folder))
-                        .map_err(|e| format!("cannot save the screenshot: {e}"))?
-                        .join(format!("{}.png", unique("screenshot")));
-                    create_private(&path)
-                        .and_then(|mut f| f.write_all(&png))
-                        .map_err(|e| format!("cannot save the screenshot: {e}"))?;
-                    Ok(json!({"image_ref": path, "path": path, "bytes": png.len(), "image_for_user": true, "image_sent_to_model": vision}).to_string())
-                }
+        /// Lets an action take effect, follows a popup, and shows where that led.
+        fn after(&mut self, guard: &Guard, cancel: &AtomicBool) -> Result<String, String> {
+            match self.settle(cancel) {
+                // A popup that closed itself.
+                Err(e) if self.tabs.len() > 1 && e.contains("Session with given id not found") => {}
+                done => done?,
             }
+            if self.follow(cancel)? {
+                self.settle(cancel)?;
+            }
+            self.read("", guard, cancel)
         }
+
+        fn screenshot(&mut self, folder: Option<&Path>, vision: bool, cancel: &AtomicBool) -> Result<String, String> {
+            let shot = self.send("Page.captureScreenshot", json!({"format": "png"}), TIMEOUT, cancel)?;
+            let png = base64(shot["data"].as_str().ok_or("the browser sent no image")?).ok_or("the browser sent a bad image")?;
+            let folder = folder.map_or_else(std::env::temp_dir, Path::to_path_buf);
+            // Canonical, so the path is the one `read` recognises.
+            let path = fs::create_dir_all(&folder)
+                .and_then(|()| fs::canonicalize(&folder))
+                .map_err(|e| format!("cannot save the screenshot: {e}"))?
+                .join(format!("{}.png", unique("screenshot")));
+            create_private(&path).and_then(|mut f| f.write_all(&png)).map_err(|e| format!("cannot save the screenshot: {e}"))?;
+            Ok(json!({"image_ref": path, "path": path, "bytes": png.len(), "image_for_user": true, "image_sent_to_model": vision}).to_string())
+        }
+    }
+
+    enum Guard<'a> {
+        /// The project's folder: its files and localhost.
+        Local(&'a Path, &'a Policy),
+        Web(&'a Policy),
     }
 
     fn self_len(page: &Value, key: &str) -> usize {
@@ -902,36 +820,6 @@ mod imp {
         Some(out)
     }
 
-    pub(super) fn run(
-        op: Op,
-        root: &Path,
-        allowed: &dyn Fn(&str) -> Result<String, String>,
-        permit: &mut dyn FnMut() -> Result<(), String>,
-        cancel: &AtomicBool,
-    ) -> Result<String, String> {
-        let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        // Another project's page is not this project's to read.
-        if slot.as_ref().is_some_and(|s| s.root != root) {
-            *slot = None;
-        }
-        let bin = match (&op, slot.is_some()) {
-            (Op::Open(_), false) => Some(os::find()?),
-            (_, false) => return Err(NO_PAGE.into()),
-            _ => None,
-        };
-        permit()?;
-        if let Some(bin) = bin {
-            *slot = Some(Session::start(&bin, root, None, cancel)?);
-        }
-        let session = slot.as_mut().ok_or(NO_PAGE)?;
-        let out = session.act(&op, allowed, cancel);
-        // A hung or dead browser is not reused.
-        if out.as_ref().is_err_and(|e| gone(e)) {
-            *slot = None;
-        }
-        out
-    }
-
     /// The last: the user closed the tab.
     fn gone(e: &str) -> bool {
         ["did not answer", "browser closed", "is gone", "Session with given id not found"].iter().any(|why| e.contains(why))
@@ -939,15 +827,116 @@ mod imp {
 
     /// The visible browser, kept between turns next to the headless one.
     static WEB: Mutex<Option<Session>> = Mutex::new(None);
+    /// Whether the page opened last is in the visible one.
+    static ON_WEB: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn web(ask: &mut Asker, profile: &Path, args: &Value) -> Result<String, String> {
-        let action = args["action"].as_str().ok_or("missing string argument 'action'")?;
-        let (policy, cancel) = (ask.policy, ask.cancel);
-        // A page that a rule denies is not read, however the browser got there.
-        let denied = |url: &str| policy.denies(Action::Web, url);
-        let mut slot = WEB.lock().unwrap_or_else(|e| e.into_inner());
+    const NO_PAGE: &str = "no page is open; call browser with action open first";
+
+    pub(super) fn run(call: &mut Call, args: &Value) -> Result<String, String> {
+        let root = call.chat.root();
+        let (outputs, vision) = (call.chat.outputs.clone(), call.chat.vision());
+        let max = call.limit();
+        let opening = args["action"] == "open";
+        let web = if opening { !headless(args["url"].as_str().unwrap_or_default()) } else { ON_WEB.load(Ordering::SeqCst) };
+        let mut ask = Asker { policy: &call.chat.policy, logged: &mut call.chat.logged, approve: &mut *call.approve, cancel: call.cancel };
+        let mut slot = if web { &WEB } else { &SESSION }.lock().unwrap_or_else(|e| e.into_inner());
+        let out = if web {
+            let home = outputs.as_deref().and_then(Path::parent).ok_or("no Bribey home folder for the browser profile")?;
+            on_web(&mut ask, &mut slot, &home.join("browser-profile"), args, max)
+        } else {
+            let out = on_local(&mut ask, &mut slot, &root, outputs.as_deref(), vision, args, max);
+            log(&root, args, out.is_ok());
+            out
+        };
+        if opening && slot.is_some() {
+            ON_WEB.store(web, Ordering::SeqCst);
+        }
+        // A hung or dead browser is not reused.
+        match out {
+            Err(e) if gone(&e) => {
+                *slot = None;
+                Err(format!("{e}: the browser was closed; call browser with action open again"))
+            }
+            out => out,
+        }
+    }
+
+    /// The control and key a call names, checked before anything is asked.
+    fn aim<'a>(session: &'a Session, args: &Value) -> Result<(usize, &'a Control), String> {
+        let found = pick(&session.controls, args)?;
+        match args["action"].as_str() {
+            Some("type") => drop(typed(args)?),
+            Some("key") => drop(key(arg(args, "key")?)?),
+            _ => {}
+        }
+        Ok(found)
+    }
+
+    /// A page of the project or localhost, in the headless browser.
+    fn on_local(ask: &mut Asker, slot: &mut Option<Session>, root: &Path, outputs: Option<&Path>, vision: bool, args: &Value, max: usize) -> Result<String, String> {
+        let (action, policy, cancel) = (arg(args, "action")?, ask.policy, ask.cancel);
+        let guard = Guard::Local(root, policy);
+        // It runs outside the sandbox, so no mode or allow rule uses it unasked.
+        let mut permit = |target: &str, shown: &str| {
+            *ask.logged = true;
+            let question = format!("run a headless browser (not sandboxed): browser {shown}?");
+            policy.permit(Action::Shell, &format!("browser {shown}"), &format!("browser {target}"), Risk::Always, Some(Confirm { question: &question, approve: &mut *ask.approve, cancel }))
+        };
+        let url = if action == "open" { Some(allowed(arg(args, "url")?, root, policy)?) } else { None };
+        // Another project's page is not this project's to read.
+        if slot.as_ref().is_some_and(|s| s.root != root) {
+            *slot = None;
+        }
+        if let Some(url) = url {
+            let bin = if slot.is_none() { Some(os::find()?) } else { None };
+            // As for fetch: a query string can carry a token, so it is not logged.
+            permit(&format!("open {}", url.split(['?', '#']).next().unwrap_or_default()), &format!("open {url}"))?;
+            if let Some(bin) = bin {
+                *slot = Some(Session::start(&bin, root, None, cancel)?);
+            }
+            let session = slot.as_mut().ok_or(NO_PAGE)?;
+            session.max = max;
+            let size = session.open(&url, cancel)?;
+            return Ok(format!("{size}{}", session.read("", &guard, cancel)?));
+        }
+        let session = slot.as_mut().ok_or(NO_PAGE)?;
+        session.max = max;
+        if matches!(action, "click" | "type") || (action == "key" && !args["control"].is_null()) {
+            let (i, control) = aim(session, args)?;
+            let (target, shown) = describe(action, control, args);
+            permit(&target, &shown)?;
+            session.follow(cancel)?;
+            session.here(&guard, cancel)?;
+            session.act(action, i, args, cancel)?;
+            return Ok(format!("done: {target}\n{}", session.after(&guard, cancel)?));
+        }
+        if action == "key" {
+            let (key, ms) = (key(arg(args, "key")?)?, args["hold_ms"].as_u64().unwrap_or(50).min(MAX_HOLD_MS));
+            let target = format!("key {} {ms}ms", key.code);
+            permit(&target, &target)?;
+            session.press(&key, ms, cancel)?;
+            return Ok(format!("held {} for {ms} ms; eval, read or screenshot shows what it did", key.code));
+        }
+        permit(action, &if action == "eval" { format!("eval {}", arg(args, "js")?) } else { action.to_string() })?;
+        session.follow(cancel)?;
+        session.here(&guard, cancel)?;
+        let out = match (action, args["offset"].as_u64()) {
+            ("read", Some(offset)) => session.text(offset, max - NOTICE, cancel),
+            ("read", None) => session.read(args["find"].as_str().unwrap_or_default(), &guard, cancel),
+            ("inspect", _) => session.inspect(cancel),
+            ("screenshot", _) => session.screenshot(outputs, vision, cancel),
+            _ => session.evaluate(arg(args, "js")?, cancel).map(|value| cut(value.to_string(), MAX_EVAL_BYTES)),
+        }?;
+        session.here(&guard, cancel)?;
+        Ok(out)
+    }
+
+    /// A website, in the visible browser.
+    fn on_web(ask: &mut Asker, slot: &mut Option<Session>, profile: &Path, args: &Value, max: usize) -> Result<String, String> {
+        let (action, policy, cancel) = (arg(args, "action")?, ask.policy, ask.cancel);
+        let guard = Guard::Web(policy);
         if action == "open" {
-            let url = public_url(args["url"].as_str().ok_or("missing string argument 'url'")?)?;
+            let url = public_url(arg(args, "url")?)?;
             let bin = if slot.is_none() { Some(os::find()?) } else { None };
             // The first page also takes the browser off the local network guard, so that is always asked once.
             let start = if bin.is_some() { "start Bribey's own browser with internet access, " } else { "" };
@@ -956,56 +945,40 @@ mod imp {
                 let session = Session::start(&bin, Path::new(""), Some(profile), cancel);
                 *slot = Some(session.map_err(|e| if gone(&e) { "the browser did not start; its profile is in use by another Bribey, or by one that is just closing. Close that one or try again".into() } else { e })?);
             }
-            let session = slot.as_mut().ok_or(NO_WEB)?;
+            let session = slot.as_mut().ok_or(NO_PAGE)?;
+            session.max = max;
             session.local_ok = local(&url);
-            let out = (|| {
-                let went = session.send("Page.navigate", json!({"url": url.as_str()}), Duration::from_secs(30), cancel)?;
-                if let Some(why) = went["errorText"].as_str() {
-                    return Err(format!("the page did not load: {why}"));
-                }
-                session.settle(cancel)?;
-                session.web_read("", &denied, cancel)
-            })();
-            return finish(&mut slot, out);
-        }
-        if !matches!(action, "read" | "click" | "type" | "key") {
-            return Err("action must be open, read, click, type or key".into());
-        }
-        let session = slot.as_mut().ok_or(NO_WEB)?;
-        let out = (|| {
-            let (url, _) = session.web_here(&denied, cancel)?;
-            let at = url.split(['?', '#']).next().unwrap_or_default().to_string();
-            if action == "read" {
-                ask.permit(Action::App, &format!("read {at}"), Risk::Routine, &format!("read {at} and send its text to the model?"))?;
-                return session.web_read(args["find"].as_str().unwrap_or_default(), &denied, cancel);
+            session.follow(cancel)?;
+            let went = session.send("Page.navigate", json!({"url": url.as_str()}), Duration::from_secs(30), cancel)?;
+            if let Some(why) = went["errorText"].as_str() {
+                return Err(format!("the page did not load: {why}. Check the address"));
             }
-            let (i, control) = pick(&session.controls, args)?;
-            let name = args["key"].as_str().unwrap_or_default();
-            match action {
-                "type" => drop(typed(args)?),
-                "key" => drop(key(name)?),
-                _ => {}
-            }
-            let (target, shown) = describe(action, control, args);
-            let risk = if control.confirm(action, name) { Risk::Always } else { Risk::Routine };
-            ask.permit(Action::App, &format!("{target} on {at}"), risk, &format!("{shown} on {at} and send the new page to the model?"))?;
-            session.web_act(action, i, args, cancel)?;
             session.settle(cancel)?;
-            Ok(format!("done: {target}\n{}", session.web_read("", &denied, cancel)?))
-        })();
-        finish(&mut slot, out)
-    }
-
-    const NO_WEB: &str = "no page is open; call browser_web with action open first";
-
-    fn finish(slot: &mut Option<Session>, out: Result<String, String>) -> Result<String, String> {
-        match out {
-            Err(e) if gone(&e) => {
-                *slot = None;
-                Err("the browser window was closed; call browser_web with action open again".into())
-            }
-            out => out,
+            return session.read("", &guard, cancel);
         }
+        if matches!(action, "screenshot" | "inspect" | "eval") {
+            return Err(format!("{action} works only on a page of the project or localhost; use read here"));
+        }
+        let session = slot.as_mut().ok_or(NO_PAGE)?;
+        session.max = max;
+        session.follow(cancel)?;
+        let (url, _) = session.here(&guard, cancel)?;
+        let at = url.split(['?', '#']).next().unwrap_or_default().to_string();
+        if action == "read" {
+            ask.permit(Action::App, &format!("read {at}"), Risk::Routine, &format!("read {at} and send its text to the model?"))?;
+            if let Some(offset) = args["offset"].as_u64() {
+                let text = session.text(offset, max - NOTICE, cancel)?;
+                session.here(&guard, cancel)?;
+                return Ok(text);
+            }
+            return session.read(args["find"].as_str().unwrap_or_default(), &guard, cancel);
+        }
+        let (i, control) = aim(session, args)?;
+        let (target, shown) = describe(action, control, args);
+        let risk = if control.confirm(action, args["key"].as_str().unwrap_or_default()) { Risk::Always } else { Risk::Routine };
+        ask.permit(Action::App, &format!("{target} on {at}"), risk, &format!("{shown} on {at} and send the new page to the model?"))?;
+        session.act(action, i, args, cancel)?;
+        Ok(format!("done: {target}\n{}", session.after(&guard, cancel)?))
     }
 
     #[cfg(target_os = "linux")]
@@ -1017,14 +990,14 @@ mod imp {
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
 
-        pub(in crate::browser::imp) fn find() -> Result<PathBuf, String> {
+        pub(in crate::tool::browser::imp) fn find() -> Result<PathBuf, String> {
             const BRAVE: &str = "/opt/brave.com/brave/brave";
             const ON_PATH: [&str; 2] = ["google-chrome", "chromium"];
             let path = std::env::var_os("PATH").unwrap_or_default();
             std::iter::once(PathBuf::from(BRAVE))
                 .chain(ON_PATH.iter().flat_map(|bin| std::env::split_paths(&path).filter(|d| d.is_absolute()).map(move |d| d.join(bin))))
                 .find(|p| p.is_file())
-                .ok_or_else(|| format!("no browser found: looked at {BRAVE}, then {} on PATH", ON_PATH.join(" and ")))
+                .ok_or_else(|| format!("no browser found: looked at {BRAVE}, then {} on PATH; ask the user to install one", ON_PATH.join(" and ")))
         }
 
         fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -1045,10 +1018,10 @@ mod imp {
         }
 
         /// The browser process, in its own process group. It is killed with the group.
-        pub(in crate::browser::imp) struct Proc(Child);
+        pub(in crate::tool::browser::imp) struct Proc(Child);
 
         impl Proc {
-            pub(in crate::browser::imp) fn kill(&mut self) {
+            pub(in crate::tool::browser::imp) fn kill(&mut self) {
                 // SAFETY: the child leads its own process group and has not been waited for.
                 unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
                 let _ = self.0.wait();
@@ -1056,7 +1029,7 @@ mod imp {
         }
 
         /// Starts the browser with its pipe as descriptors 3 and 4. Returns the browser, the write end and the read end.
-        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
+        pub(in crate::tool::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
             let (child_in, tx) = pipe()?;
             let (rx, child_out) = pipe()?;
             let (a, b) = (child_in.as_raw_fd(), child_out.as_raw_fd());
@@ -1121,13 +1094,13 @@ mod imp {
         const ON_PATH: [&str; 3] = ["chrome.exe", "msedge.exe", "chromium.exe"];
 
         /// Chrome, then Edge, then Chromium: the install folders first, then absolute PATH folders.
-        pub(in crate::browser) fn find() -> Result<PathBuf, String> {
+        pub(in crate::tool::browser) fn find() -> Result<PathBuf, String> {
             let install: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
             let path = std::env::var_os("PATH").unwrap_or_default();
             search(&install, &path).ok_or_else(|| "no browser found: looked for Chrome, Edge or Chromium under Program Files, Program Files (x86), LOCALAPPDATA and PATH".into())
         }
 
-        pub(in crate::browser) fn search(install: &[PathBuf], path: &OsStr) -> Option<PathBuf> {
+        pub(in crate::tool::browser) fn search(install: &[PathBuf], path: &OsStr) -> Option<PathBuf> {
             let folders: Vec<PathBuf> = std::env::split_paths(path).filter(|d| d.is_absolute()).collect();
             install
                 .iter()
@@ -1184,13 +1157,13 @@ mod imp {
         }
 
         /// The browser and its job. Dropping the last handle to the job kills the browser, even if this process dies.
-        pub(in crate::browser::imp) struct Proc {
+        pub(in crate::tool::browser::imp) struct Proc {
             job: OwnedHandle,
             process: OwnedHandle,
         }
 
         impl Proc {
-            pub(in crate::browser::imp) fn kill(&mut self) {
+            pub(in crate::tool::browser::imp) fn kill(&mut self) {
                 // SAFETY: both handles are open and owned by this struct.
                 unsafe {
                     TerminateJobObject(self.job.as_raw_handle(), 1);
@@ -1331,7 +1304,7 @@ mod imp {
 
         /// Starts the browser in a new job with the pipe as its descriptors 3 and 4. Returns the browser, the write end
         /// and the read end. The job is assigned while the browser is still suspended, so it never runs outside it.
-        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
+        pub(in crate::tool::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
             let (child_in, tx) = pipe()?;
             let (rx, child_out) = pipe()?;
             not_inherited(&tx)?;
@@ -1354,10 +1327,12 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
     use crate::permission::Mode;
@@ -1379,8 +1354,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     static ONE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn run(t: &mut ChatTools, name: &str, args: Value, yes: bool) -> (Result<String, String>, usize) {
+    fn run(t: &mut ChatTools, action: &str, mut args: Value, yes: bool) -> (Result<String, String>, usize) {
         let mut asked = 0;
+        let name = if action == "look" { "read" } else { "browser" };
+        if name == "browser" {
+            args["action"] = json!(action);
+        }
         let out = t.run(name, &args, &mut |_| { asked += 1; yes }, &AtomicBool::new(false));
         (out, asked)
     }
@@ -1395,10 +1374,8 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("outside.html"), base.join("ws/link.html")).unwrap();
         let mut urls = vec![
-            "http://example.com".to_string(),
-            "https://127.0.0.1.example.com/".into(),
+            "data:text/html,hi".to_string(),
             "http://user@127.0.0.1/".into(),
-            "data:text/html,hi".into(),
             "file://server/share/x.html".into(),
             file(&base.join("outside.html")),
             file(&base.join("ws/private.html")),
@@ -1408,11 +1385,11 @@ mod tests {
             urls.push(file(&base.join("ws/link.html")));
         }
         for url in urls {
-            let (out, asked) = run(&mut t, "browser_open", json!({"url": url}), true);
+            let (out, asked) = run(&mut t, "open", json!({"url": url}), true);
             assert!(out.is_err() && asked == 0, "{url}: {out:?}");
         }
         for js in ["fetch ('http://x')", "new XMLHttpRequest()", "new WebSocket('ws://x')", "import ('x')", "document.cookie", "localStorage.setItem('a', 1)", "localStorage.a = 1"] {
-            let (out, asked) = run(&mut t, "browser_eval", json!({"js": js}), true);
+            let (out, asked) = run(&mut t, "eval", json!({"js": js}), true);
             assert!(out.unwrap_err().contains("refused by policy") && asked == 0, "{js}");
         }
         assert!(check_js("localStorage.getItem('a')").is_ok());
@@ -1478,36 +1455,36 @@ mod tests {
         let (base, mut t) = project("page-win");
         let ok = |t: &mut ChatTools, name: &str, args: Value| run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"));
         let game = base.join("ws/game.html");
-        fs::write(&game, include_str!("../tests/fixtures/stick.html")).unwrap();
+        fs::write(&game, include_str!("../../tests/fixtures/stick.html")).unwrap();
         fs::write(base.join("ws/words.html"), "<title>T1</title><p>visible words</p><p style=display:none>hidden</p>").unwrap();
 
         // Refused by the user: nothing runs, so there is still no page.
-        let (out, asked) = run(&mut t, "browser_open", json!({"url": file(&game)}), false);
+        let (out, asked) = run(&mut t, "open", json!({"url": file(&game)}), false);
         assert!(out.is_err() && asked == 1);
-        let (out, asked) = run(&mut t, "browser_text", json!({}), true);
-        assert!(out.unwrap_err().contains("browser_open first") && asked == 0);
+        let (out, asked) = run(&mut t, "read", json!({}), true);
+        assert!(out.unwrap_err().contains("action open first") && asked == 0);
 
-        let opened = ok(&mut t, "browser_open", json!({"url": file(&base.join("ws/words.html"))}));
-        assert!(opened.contains(r#""title":"T1""#) && opened.contains(r#""width":"#), "{opened}");
-        assert_eq!(ok(&mut t, "browser_text", json!({})), "visible words");
+        let opened = ok(&mut t, "open", json!({"url": file(&base.join("ws/words.html"))}));
+        assert!(opened.contains("px: T1 (file://"), "{opened}");
+        assert!(ok(&mut t, "read", json!({})).ends_with("text:\nvisible words"));
 
-        ok(&mut t, "browser_open", json!({"url": file(&game)}));
-        let x = |t: &mut ChatTools| ok(t, "browser_eval", json!({"js": "window.player.x"})).parse::<f64>().unwrap();
+        ok(&mut t, "open", json!({"url": file(&game)}));
+        let x = |t: &mut ChatTools| ok(t, "eval", json!({"js": "window.player.x"})).parse::<f64>().unwrap();
         let start = x(&mut t);
-        ok(&mut t, "browser_key", json!({"key": "ArrowRight", "hold_ms": 500}));
+        ok(&mut t, "key", json!({"key": "ArrowRight", "hold_ms": 500}));
         let right = x(&mut t);
-        ok(&mut t, "browser_key", json!({"key": "ArrowLeft", "hold_ms": 500}));
+        ok(&mut t, "key", json!({"key": "ArrowLeft", "hold_ms": 500}));
         assert!(right > start + 5.0 && x(&mut t) < right - 5.0, "{start} {right}");
 
-        let shot: Value = serde_json::from_str(&ok(&mut t, "browser_screenshot", json!({}))).unwrap();
+        let shot: Value = serde_json::from_str(&ok(&mut t, "screenshot", json!({}))).unwrap();
         let path = PathBuf::from(shot["path"].as_str().unwrap());
         assert!(path.starts_with(base.join("home/outputs")) && fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // A page that leaves for a file outside the project cannot be read.
         // The navigation can commit before the eval returns, so the refusal may come from this call already.
-        let _ = run(&mut t, "browser_eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}), true);
+        let _ = run(&mut t, "eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}), true);
         std::thread::sleep(std::time::Duration::from_millis(500));
-        for (name, args) in [("browser_text", json!({})), ("browser_eval", json!({"js": "document.body.innerText"})), ("browser_screenshot", json!({}))] {
+        for (name, args) in [("read", json!({})), ("eval", json!({"js": "document.body.innerText"})), ("screenshot", json!({}))] {
             let why = run(&mut t, name, args, true).0.unwrap_err();
             assert!(why.contains("cannot be read") && !why.contains("SECRET"), "{why}");
         }
@@ -1519,7 +1496,7 @@ mod tests {
         far.set_nonblocking(true).unwrap();
         let (a, b) = (near.local_addr().unwrap(), far.local_addr().unwrap());
         fs::write(base.join("ws/net.html"), format!("<img src='http://{b}/x'><img src='http://{a}/x'>")).unwrap();
-        let _ = run(&mut t, "browser_open", json!({"url": file(&base.join("ws/net.html"))}), true);
+        let _ = run(&mut t, "open", json!({"url": file(&base.join("ws/net.html"))}), true);
         assert!(near.accept().is_ok(), "loopback is reachable");
         assert!(far.accept().is_err(), "nothing else is");
         let _ = fs::remove_dir_all(base);
@@ -1537,40 +1514,40 @@ mod tests {
         let (base, mut t) = project("page");
         let ok = |t: &mut ChatTools, name: &str, args: Value| run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"));
         let game = base.join("ws/game.html");
-        fs::write(&game, include_str!("../tests/fixtures/stick.html")).unwrap();
+        fs::write(&game, include_str!("../../tests/fixtures/stick.html")).unwrap();
         fs::write(base.join("ws/words.html"), "<title>T1</title><p>visible words</p><p style=display:none>hidden</p>").unwrap();
 
         // Refused by the user: nothing runs, so there is still no page.
-        let (out, asked) = run(&mut t, "browser_open", json!({"url": file(&game)}), false);
+        let (out, asked) = run(&mut t, "open", json!({"url": file(&game)}), false);
         assert!(out.is_err() && asked == 1);
-        let (out, asked) = run(&mut t, "browser_text", json!({}), true);
-        assert!(out.unwrap_err().contains("browser_open first") && asked == 0);
+        let (out, asked) = run(&mut t, "read", json!({}), true);
+        assert!(out.unwrap_err().contains("action open first") && asked == 0);
 
-        let opened = ok(&mut t, "browser_open", json!({"url": file(&base.join("ws/words.html"))}));
-        assert!(opened.contains(r#""title":"T1""#) && opened.contains(r#""width":"#), "{opened}");
-        assert_eq!(ok(&mut t, "browser_text", json!({})), "visible words");
+        let opened = ok(&mut t, "open", json!({"url": file(&base.join("ws/words.html"))}));
+        assert!(opened.contains("px: T1 (file://"), "{opened}");
+        assert!(ok(&mut t, "read", json!({})).ends_with("text:\nvisible words"));
 
-        ok(&mut t, "browser_open", json!({"url": file(&game)}));
-        let x = |t: &mut ChatTools| ok(t, "browser_eval", json!({"js": "window.player.x"})).parse::<f64>().unwrap();
+        ok(&mut t, "open", json!({"url": file(&game)}));
+        let x = |t: &mut ChatTools| ok(t, "eval", json!({"js": "window.player.x"})).parse::<f64>().unwrap();
         let start = x(&mut t);
-        ok(&mut t, "browser_key", json!({"key": "ArrowRight", "hold_ms": 500}));
+        ok(&mut t, "key", json!({"key": "ArrowRight", "hold_ms": 500}));
         let right = x(&mut t);
-        ok(&mut t, "browser_key", json!({"key": "ArrowLeft", "hold_ms": 500}));
+        ok(&mut t, "key", json!({"key": "ArrowLeft", "hold_ms": 500}));
         assert!(right > start + 5.0 && x(&mut t) < right - 5.0, "{start} {right}");
 
-        let shot: Value = serde_json::from_str(&ok(&mut t, "browser_screenshot", json!({}))).unwrap();
+        let shot: Value = serde_json::from_str(&ok(&mut t, "screenshot", json!({}))).unwrap();
         let path = PathBuf::from(shot["path"].as_str().unwrap());
         assert!(path.starts_with(base.join("home/outputs")) && fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // A page that leaves for a file outside the project cannot be read.
         // The navigation can commit before eval's second address check, so its own result may be the refusal.
-        let _ = run(&mut t, "browser_eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}), true);
+        let _ = run(&mut t, "eval", json!({"js": format!("location.href = '{}'", file(&base.join("outside.html")))}), true);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !run(&mut t, "browser_text", json!({}), true).0.is_err_and(|e| e.contains("cannot be read")) {
+        while !run(&mut t, "read", json!({}), true).0.is_err_and(|e| e.contains("cannot be read")) {
             assert!(std::time::Instant::now() < until, "the page never left");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        for (name, args) in [("browser_text", json!({})), ("browser_eval", json!({"js": "document.body.innerText"})), ("browser_screenshot", json!({}))] {
+        for (name, args) in [("read", json!({})), ("eval", json!({"js": "document.body.innerText"})), ("screenshot", json!({}))] {
             let why = run(&mut t, name, args, true).0.unwrap_err();
             assert!(why.contains("cannot be read") && !why.contains("SECRET"), "{why}");
         }
@@ -1583,7 +1560,7 @@ mod tests {
         let (a, b) = (near.local_addr().unwrap(), far.local_addr().unwrap());
         fs::write(base.join("ws/net.html"), format!("<img src='http://{b}/x'><img src='http://{a}/x'>")).unwrap();
         // The images never answer, so the load times out; only who was called matters.
-        let _ = run(&mut t, "browser_open", json!({"url": file(&base.join("ws/net.html"))}), true);
+        let _ = run(&mut t, "open", json!({"url": file(&base.join("ws/net.html"))}), true);
         assert!(near.accept().is_ok(), "loopback is reachable");
         assert!(far.accept().is_err(), "nothing else is");
         let _ = fs::remove_dir_all(base);
@@ -1600,7 +1577,7 @@ mod tests {
     fn an_image_on_a_text_only_route_is_refused_with_size_and_colours() {
         let (base, mut t) = project("textonly");
         fs::write(base.join("ws/two.png"), PNG).unwrap();
-        let err: Value = serde_json::from_str(&run(&mut t, "read", json!({"path": "two.png"}), true).0.unwrap_err()).unwrap();
+        let err: Value = serde_json::from_str(&run(&mut t, "look", json!({"path": "two.png"}), true).0.unwrap_err()).unwrap();
         assert_eq!((err["error"].as_str(), err["bytes"].as_u64()), (Some("IMAGE_NOT_SUPPORTED"), Some(87)), "{err}");
         assert_eq!((err["width"].as_u64(), err["height"].as_u64()), (Some(8), Some(4)), "{err}");
         assert_eq!(err["dominant_colours"], json!([{"hex": "#ff0000", "share": 0.75}, {"hex": "#0000ff", "share": 0.25}]));
@@ -1642,10 +1619,11 @@ mod tests {
         }
         let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
         let (base, mut t) = project("inspect");
-        let ok = |t: &mut ChatTools, name: &str, args: Value| -> Value { serde_json::from_str(&run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"))).unwrap() };
+        let text = |t: &mut ChatTools, name: &str, args: Value| run(t, name, args, true).0.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ok = |t: &mut ChatTools, name: &str, args: Value| -> Value { serde_json::from_str(&text(t, name, args)).unwrap() };
         let url = serve("<title>Fix</title><p>hello</p><canvas width=20 height=10></canvas><script>document.querySelector('canvas').getContext('2d').fillRect(0,0,10,5);console.error('boom', 7);fetch('/missing?token=hunter2');setTimeout(()=>{throw new Error('late')},0)</script>");
-        ok(&mut t, "browser_open", json!({"url": format!("{url}?key=hunter2")}));
-        let page = ok(&mut t, "browser_inspect", json!({}));
+        text(&mut t, "open", json!({"url": format!("{url}?key=hunter2")}));
+        let page = ok(&mut t, "inspect", json!({}));
         let keys: Vec<&str> = page.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["canvas", "console_errors", "element_count", "failed_requests", "text_length", "title", "url"]);
         assert_eq!((page["title"].as_str(), page["text_length"].as_u64()), (Some("Fix"), Some(5)), "{page}");
@@ -1659,19 +1637,19 @@ mod tests {
 
         // A new page starts with empty lists.
         fs::write(base.join("ws/calm.html"), "<title>Calm</title>").unwrap();
-        ok(&mut t, "browser_open", json!({"url": file(&base.join("ws/calm.html"))}));
-        let calm = ok(&mut t, "browser_inspect", json!({}));
+        text(&mut t, "open", json!({"url": file(&base.join("ws/calm.html"))}));
+        let calm = ok(&mut t, "inspect", json!({}));
         assert_eq!((&calm["console_errors"], &calm["failed_requests"], &calm["canvas"]), (&json!([]), &json!([]), &Value::Null), "{calm}");
 
-        let shot = ok(&mut t, "browser_screenshot", json!({}));
+        let shot = ok(&mut t, "screenshot", json!({}));
         assert_eq!(shot["image_sent_to_model"], false);
         let image_ref = shot["image_ref"].as_str().unwrap().to_string();
-        let err: Value = serde_json::from_str(&run(&mut t, "read", json!({"path": image_ref}), false).0.unwrap_err()).unwrap();
+        let err: Value = serde_json::from_str(&run(&mut t, "look", json!({"path": image_ref}), false).0.unwrap_err()).unwrap();
         assert_eq!((err["error"].as_str(), err["width"].as_u64().is_some_and(|w| w > 0)), (Some("IMAGE_NOT_SUPPORTED"), true), "{err}");
 
         t.set_vision(true);
-        assert_eq!(ok(&mut t, "browser_screenshot", json!({}))["image_sent_to_model"], true);
-        let seen = ok(&mut t, "read", json!({"path": image_ref}));
+        assert_eq!(ok(&mut t, "screenshot", json!({}))["image_sent_to_model"], true);
+        let seen = ok(&mut t, "look", json!({"path": image_ref}));
         assert_eq!(bribey_providers::image::attached(seen["image_id"].as_str().unwrap()).len(), 1, "{seen}");
 
         // Every call left a line, without query strings.
@@ -1679,26 +1657,11 @@ mod tests {
         let log = fs::read_to_string(runs[0].path().join("browser.jsonl")).unwrap();
         let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 6, "{log}");
-        assert_eq!((lines[0]["action"].as_str(), lines[0]["result"].as_str()), (Some("browser_open"), Some("OK")));
+        assert_eq!((lines[0]["action"].as_str(), lines[0]["result"].as_str()), (Some("open"), Some("OK")));
         assert!(!log.contains("hunter2"), "{log}");
         let _ = fs::remove_dir_all(base);
     }
 
-    #[test]
-    fn each_failure_gets_the_code_for_its_cause() {
-        for (message, code) in [
-            ("the page did not load: net::ERR_CONNECTION_REFUSED", "LOAD_FAILED"),
-            ("the script failed: Error: permission denied, did not", "SCRIPT_ERROR"),
-            ("the browser did not answer in time", "TIMEOUT"),
-            ("the user did not approve this (ask mode); not run", "DENIED"),
-            ("refused by policy: fetch is not allowed in browser_eval", "REFUSED"),
-            ("unknown key: use an arrow key", "BAD_ARGS"),
-        ] {
-            assert_eq!(classify(message).0, code, "{message}");
-        }
-    }
-
-    /// The same two causes from real calls, so a reworded message cannot slip past the table.
     #[test]
     #[cfg(target_os = "linux")]
     fn a_closed_port_and_a_refusal_are_not_timeouts() {
@@ -1709,21 +1672,55 @@ mod tests {
         let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
         let (base, mut t) = project("codes");
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        for (yes, code) in [(false, "DENIED"), (true, "LOAD_FAILED")] {
-            let out = run(&mut t, "browser_open", json!({"url": format!("http://{closed}/")}), yes).0.unwrap_err();
-            assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error"], code, "{out}");
+        for (yes, code) in [(false, "did not approve"), (true, "the page did not load")] {
+            let out = run(&mut t, "open", json!({"url": format!("http://{closed}/")}), yes).0.unwrap_err();
+            assert!(out.contains(code), "{out}");
         }
         let _ = fs::remove_dir_all(base);
     }
 
+    /// A long text comes in parts that join up, a popup is followed and left again, and a field can be filled.
     #[test]
-    fn a_browser_error_has_a_code_and_a_next_step_and_is_logged() {
-        let (base, mut t) = project("errors");
-        let err: Value = serde_json::from_str(&run(&mut t, "browser_inspect", json!({}), true).0.unwrap_err()).unwrap();
-        if cfg!(target_os = "linux") {
-            assert_eq!(err["error"], "NO_PAGE", "{err}");
+    #[cfg(target_os = "linux")]
+    fn a_page_is_read_in_parts_and_its_popup_is_followed() {
+        if !has_browser() {
+            eprintln!("SKIPPED: no browser installed");
+            return;
         }
-        assert!(err["next"].is_string() && err["message"].is_string());
-        fs::remove_dir_all(base).unwrap();
+        let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, mut t) = project("parts");
+        let ok = |t: &mut ChatTools, action: &str, args: Value| run(t, action, args, true).0.unwrap_or_else(|e| panic!("{action}: {e}"));
+        let words: String = (0..4000).map(|i| format!("w\u{e9}{i} ")).collect();
+        fs::write(base.join("ws/pop.html"), "<title>Popup</title><p>popup text</p><button onclick='window.close()'>Close it</button>").unwrap();
+        fs::write(base.join("ws/long.html"), format!("<title>Long</title><button onclick=\"window.open('pop.html')\">More</button><input aria-label=Name><input type=password value=hunter2><p>{words}</p>")).unwrap();
+        let first = ok(&mut t, "open", json!({"url": "file:///guessed/folder/long.html"}));
+        assert!(run(&mut t, "open", json!({"url": "example.com"}), true).0.unwrap_err().contains("needs https://"));
+        assert!(!first.contains("hunter2") && run(&mut t, "type", json!({"control": 3, "text": "x"}), true).0.unwrap_err().contains("password"), "{first}");
+        let (mut all, mut last) = (String::new(), first.split_once("text:\n").unwrap().1.to_string());
+        while let Some((part, rest)) = last.rsplit_once("\n[") {
+            all.push_str(part);
+            let offset: u64 = rest.trim_end_matches(']').rsplit(' ').next().unwrap().parse().unwrap();
+            last = ok(&mut t, "read", json!({"offset": offset}));
+        }
+        all.push_str(&last);
+        assert!(all.contains(words.trim_end()), "{} of {}", all.len(), words.len());
+
+        // Many long links leave room for the text and for where it goes on.
+        let links: String = (0..120).map(|i| format!("<a href=x>{i} {}</a> ", "long label ".repeat(7))).collect();
+        fs::write(base.join("ws/links.html"), format!("<p>{words}</p>{links}")).unwrap();
+        let out = ok(&mut t, "open", json!({"url": "links.html"}));
+        assert!(out.contains("more controls not shown") && out.ends_with(']') && out.contains("read with offset"), "{out}");
+        ok(&mut t, "open", json!({"url": "long.html"}));
+
+        let typed = ok(&mut t, "type", json!({"control": 2, "text": "Ada"}));
+        assert!(typed.contains(r#"field "Name" = "Ada""#), "{typed}");
+        let popup = ok(&mut t, "click", json!({"control": 1}));
+        assert!(popup.contains("Popup (file://") && popup.contains("popup text"), "{popup}");
+        assert!(ok(&mut t, "open", json!({"url": "pop.html"})).contains("Popup (file://"));
+        ok(&mut t, "open", json!({"url": "long.html"}));
+        ok(&mut t, "click", json!({"control": 1}));
+        let back = ok(&mut t, "click", json!({"control": 1}));
+        assert!(back.contains("Long (file://"), "{back}");
+        let _ = fs::remove_dir_all(base);
     }
 }

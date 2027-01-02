@@ -66,14 +66,14 @@ fn saved(out: &str) -> &Path {
 #[test]
 fn the_chat_offers_the_tools_and_not_the_names_they_replaced() {
     let names: Vec<String> = ChatTools::specs().into_iter().map(|s| s.name).collect();
-    assert_eq!(names[..10], ["read", "find", "grep", "edit", "write", "shell", "web", "todo", "ask", "task"]);
-    for gone in ["list", "glob", "multi_edit", "shell_output", "shell_stop", "fetch", "web_search", "web_read", "ask_user", "finish", "enter_plan_mode", "exit_plan_mode", "tool_search"] {
+    assert_eq!(names[..13], ["read", "find", "grep", "edit", "write", "shell", "web", "open", "desktop", "browser", "todo", "ask", "task"]);
+    for gone in ["list", "glob", "multi_edit", "shell_output", "shell_stop", "fetch", "web_search", "web_read", "ask_user", "finish", "enter_plan_mode", "exit_plan_mode", "tool_search", "browser_web", "browser_open"] {
         assert!(!names.iter().any(|n| n == gone), "{gone}");
     }
     assert!((1..names.len()).all(|i| !names[i..].contains(&names[i - 1])), "{names:?}");
     let mut p = project("plan", "");
     p.tools.set_mode(Mode::Plan);
-    for (name, may) in [("read", true), ("find", true), ("grep", true), ("glob", true), ("list", true), ("edit", false), ("write", false), ("shell", false), ("todo", true), ("web", false), ("ask", false), ("task", false)] {
+    for (name, may) in [("read", true), ("find", true), ("grep", true), ("glob", true), ("list", true), ("edit", false), ("write", false), ("shell", false), ("todo", true), ("web", false), ("open", false), ("desktop", false), ("browser", false), ("ask", false), ("task", false)] {
         assert_eq!(p.tools.allows(name), may, "{name}");
     }
     // The shell does these; without one they are offered by name.

@@ -141,11 +141,11 @@ Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matchi
 
 Esc cancels the current answer or a running check.
 
-The model opens apps, web addresses, files and folders with `open`, reads and operates app windows with `desktop` (Linux, through accessibility), and uses websites with `browser_web`, a visible browser with its own profile in Bribey's settings folder. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, and for controls such as Send, Pay or Delete.
+The model opens apps, settings panels, web addresses, files and folders with `open` (an app that is already open is brought to the front), operates the windows of any program with `desktop` (Linux), and reads websites or checks a page it built with `browser`, which has its own profile in Bribey's settings folder. `desktop` uses a program's accessibility controls and its own D-Bus commands. Key combinations, and clicks at a place in a screenshot for programs without controls, need an X11 session (or Xwayland) and are sent only while that window has the keyboard; the screenshot needs a model that takes images. Password dialogs, administrator programs and terminals are never operated. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, for controls such as Send, Pay or Delete, and for keys and clicks whose meaning is not known.
 
 ## Tools the model can call
 
-Chat: `read`, `find`, `grep`, `edit`, `write`, `shell`, `web`, `todo`, `ask`, `task`, `open`, `desktop`, `browser_web`, the `browser_*` page tools and `memory`. All of them are sent with every message. `find_symbol`, `find_references`, `git_status` and `git_diff` are offered where there is no shell: in plan mode, in `bribey ask` and to a `task` helper.
+Chat: `read`, `find`, `grep`, `edit`, `write`, `shell`, `web`, `todo`, `ask`, `task`, `open`, `desktop`, `browser` and `memory`. All of them are sent with every message. `find_symbol`, `find_references`, `git_status` and `git_diff` are offered where there is no shell: in plan mode, in `bribey ask` and to a `task` helper.
 
 Coding runs: `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `git_status`, `git_diff`, `run_check`, `todo`, `ask`, `finish`. They have no `shell` or `web`, so a command cannot read the task's protected files.
 

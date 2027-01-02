@@ -112,7 +112,7 @@ fn parse(bytes: &[u8]) -> Result<Plugin, String> {
         if !plain_name(&name) {
             return Err(format!("tool name {name:?} must be 1 to {MAX_NAME} of a-z, 0-9, _"));
         }
-        if tools::known(&name) || name == "memory" || crate::browser::NAMES.contains(&name.as_str()) {
+        if tools::known(&name) || name == "memory" {
             return Err(format!("tool {name} collides with a built-in tool"));
         }
         // A read or write call is decided on the name as a path, which would always deny these.

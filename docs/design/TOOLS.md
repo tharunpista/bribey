@@ -94,7 +94,17 @@ it returns passages and dates, so no page is fetched. A `[search]` table that is
 a reason to send the query to the public service.
 
 Sending every tool costs more than deferral did: a plain message went from about 6.0 to 10.0 KB of schemas, 3.1 KB
-of it `open`, `desktop` and `browser_*`, which their own rebuild should shrink.
+of it `open`, `desktop` and `browser_*`, before those three were rebuilt.
+
+## open, desktop, browser as built
+
+- **open**: address, path, then apps by exact name or id, by kind (the user's default browser, editor...), by words;
+  settings panels; then files by name in the home folder. A running app is raised instead of started again.
+  Chromium and Electron apps are started with `--force-renderer-accessibility`.
+- **desktop**: (a) AT-SPI controls, (b) the program's GTK actions and media player methods, numbered in the same list,
+  (c) a picture of the one window and clicks or keys at a place in it. The X server is held from the focus check to the
+  last key, so they cannot land elsewhere. Needs X11 or Xwayland for (c) and for key combinations.
+- **browser**: one tool, two browsers that are never mixed: headless for the project and localhost, visible for the web.
 
 Output limit as built: 2,000 lines or 50 KB is the ceiling; the chat loop still lowers it to 8,000 bytes a
 result (16 KB for shell). The "tokens no higher" criterion is NOT met as measured: on qwen4-local, the same
