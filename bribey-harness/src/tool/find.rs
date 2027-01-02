@@ -76,6 +76,11 @@ fn run(call: &mut Call, args: &Value) -> Result<String, String> {
             }
         }
     }
+    // A glob, or a lookup for a missing file (`here`), is about the project; words may mean a file elsewhere.
+    let narrow = args["here"] == true || pattern.contains(['*', '?']) && focus.is_empty();
+    if out.is_empty() && narrow {
+        out = "no matches".into();
+    }
     if out.is_empty() {
         out = home(call, arg(args, "pattern")?, focus).unwrap_or_else(|| "no matches".into());
     }

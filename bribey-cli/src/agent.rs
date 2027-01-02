@@ -243,6 +243,7 @@ fn converse_within(
         let mut fixes = 0;
         // Set by a `todo` call of this turn with items left; one reminder per tool call if the model stops there.
         let (mut unfinished, mut reminded) = (false, false);
+        let (mut ran, mut unbacked) = (false, false);
         let mut nameless = false;
         // Calls of one reply that have not run yet.
         let mut queued: VecDeque<(String, Value)> = VecDeque::new();
@@ -333,8 +334,21 @@ fn converse_within(
                             added.push(msgs.len());
                             msgs.push(Message { role: Role::Assistant, content: "(an unusable tool call)".into() });
                             added.push(msgs.len());
-                            msgs.push(Message { role: Role::User, content: "Nothing ran: the call was cut off or had no tool name. Call the tool through the tool interface, including its name. If a file was too long for one reply, write it as several smaller files.".into() });
+                            msgs.push(Message { role: Role::User, content: "Nothing ran: the call was cut off or had no tool name. Call the tool through the tool interface, including its name. Reply with only the call. If a file was too long for one reply, write it as several smaller files.".into() });
                             continue;
+                        }
+                        // "It has been created", with nothing run: sent back once, and never shown as done.
+                        if tools.is_some() && !ran && claims_work(&reply.text) {
+                            if !unbacked && step < max_steps && !over {
+                                unbacked = true;
+                                spent.push(reply.clone());
+                                added.push(msgs.len());
+                                msgs.push(Message { role: Role::Assistant, content: context::head(&reply.text, cap / 2).to_string() });
+                                added.push(msgs.len());
+                                msgs.push(Message { role: Role::User, content: "No tool ran in this turn, so nothing was done. Do it now with the tool: reply with the call.".into() });
+                                continue;
+                            }
+                            return Ok(Reply { text: format!("{}\n[not done: no tool ran in this turn, so nothing was changed]", reply.text), ..reply });
                         }
                         // Small models often announce the next step and stop there.
                         if unfinished && !reminded && step < max_steps && !over {
@@ -391,6 +405,7 @@ fn converse_within(
                 current = mode;
             }
             reminded = false;
+            ran = true;
             events::tool_call(&name, &args);
             let seen_output = !work.is_empty();
             let observation = bribey_core::runtime::Runtime::execute(&name, &args, |name, args| {
@@ -516,7 +531,9 @@ fn past(name: &str, args: &Value, max: usize) -> String {
         }
     }
     // Room for the other arguments; halved while several long strings still do not fit.
-    let (mut args, mut shown) = (args.clone(), max.saturating_sub(300).max(100));
+    // Arguments that could not be read are a string; a past call must still be a call.
+    let args = if args.is_object() { args.clone() } else { json!({}) };
+    let (mut args, mut shown) = (args, max.saturating_sub(300).max(100));
     while args.to_string().len() > max && shown >= 100 {
         shorten(&mut args, shown);
         shown /= 2;
@@ -528,13 +545,32 @@ fn past(name: &str, args: &Value, max: usize) -> String {
     json!({"tool": name, "args": args}).to_string()
 }
 
+/// Whether a reply says a file or command was dealt with. A wrong yes costs one more model call.
+fn claims_work(text: &str) -> bool {
+    const VERBS: [&str; 14] = ["created", "written", "wrote", "updated", "saved", "added", "deleted", "removed", "edited", "fixed", "ran", "executed", "installed", "modified"];
+    const BEFORE: [&str; 6] = ["has been ", "have been ", "i ", "i've ", "i have ", "successfully "];
+    let text = without_thinking(text).to_lowercase().replace('\u{2019}', "'");
+    BEFORE.iter().any(|b| {
+        text.match_indices(b).any(|(at, _)| {
+            let rest = &text[at + b.len()..];
+            !text[..at].ends_with(char::is_alphanumeric) && VERBS.iter().any(|v| rest.strip_prefix(v).is_some_and(|r| !r.starts_with(char::is_alphanumeric)))
+        })
+    })
+}
+
 /// Whether a reply is a call that cannot run: `<tool_call>` never closed (cut at the length limit), or
 /// `{"args": {...}}` with the tool's name left out.
 fn broken_call(text: &str) -> bool {
     if text.rfind("<tool_call>").is_some_and(|at| !text[at..].contains("</tool_call>")) {
         return true;
     }
-    let text = without_thinking(text).trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let text = without_thinking(text);
+    // A JSON call that ends a reply after other text did not run (it needs the whole reply): not an answer either.
+    let trailing = text.rfind("\n{\"tool\"").map(|at| text[at..].trim_end().trim_end_matches("```"));
+    if trailing.is_some_and(|t| serde_json::from_str::<Value>(t).is_ok_and(|v| v["args"].is_object())) {
+        return true;
+    }
+    let text = text.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
     serde_json::from_str::<Value>(text).is_ok_and(|v| v["args"].is_object() && v.as_object().is_some_and(|o| o.len() == 1))
 }
 
@@ -961,6 +997,20 @@ mod tests {
         assert!(std::fs::read_to_string(r.root.join("src/a.rs")).unwrap().contains("alpha"));
         let r = run("http", true, "", Say::Yes, &[("fetch", json!({"url": "http://example.com/"})), done()]);
         assert!(r.questions.is_empty() && r.last_result().contains("only https"));
+    }
+
+    #[test]
+    fn a_claim_with_no_tool_behind_it_is_sent_back_and_never_shown_as_done() {
+        let claim = ("answer", json!("The file `a.txt` has been created."));
+        for native in [true, false] {
+            let r = run(if native { "claim" } else { "claim-text" }, native, "", Say::No, &[claim.clone()]);
+            assert_eq!(r.model.seen.len(), 2);
+            assert!(r.answer().ends_with("[not done: no tool ran in this turn, so nothing was changed]"), "{}", r.answer());
+        }
+        // Backed by a call, it stands.
+        let r = run("backed", true, "", Say::Yes, &[("write", json!({"path": "a.txt", "content": "x"})), claim]);
+        assert!(r.model.seen.len() == 2 && !r.answer().contains("not done"), "{}", r.answer());
+        assert!(!claims_work("I can create it if you like.") && !claims_work("She ran home.") && claims_work("I\u{2019}ve saved it."));
     }
 
     #[test]

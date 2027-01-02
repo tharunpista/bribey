@@ -615,6 +615,28 @@ pub fn parse_claude_cli(d: &Value) -> Reply {
     }
 }
 
+/// The closing object of `claude`'s output (one JSON line per event) and the calls of the first message that
+/// made any. Its own advisor is a `server_tool_use`, so every `tool_use` is meant for the program.
+fn claude_stream(out: &str) -> (Option<Value>, Vec<ToolCall>) {
+    let (mut result, mut calls, mut first) = (None, Vec::new(), None);
+    for v in out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        if v["type"] == "assistant" {
+            for block in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                // One message can arrive as several events; a later message is the CLI's model trying again.
+                let id = v["message"]["id"].to_string();
+                if *first.get_or_insert_with(|| id.clone()) == id {
+                    if let Some(name) = block["name"].as_str() {
+                        calls.push(ToolCall { name: name.to_string(), args: block["input"].clone() });
+                    }
+                }
+            }
+        } else if v["type"] == "result" || v["result"].is_string() {
+            result = Some(v);
+        }
+    }
+    (result, calls)
+}
+
 /// The CLI can list a small helper model next to the answering one: take the one that wrote the most.
 fn main_model(v: &Value) -> Option<String> {
     let used = v["modelUsage"].as_object()?;
@@ -990,7 +1012,7 @@ impl ProviderModel {
 
 const AGY_PREFACE: &str = "You are only a text model behind another program. You have no tools of your own in this session: never run commands, read or write files, or call any built-in tool, because they are disabled and the reply would be lost. The program runs tools for you.\n\n";
 
-const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message. The tools listed in the message are real: the program runs them for you when you reply with their JSON, and gives you the result. Use them that way. Any tool list of your own, such as an advisor, is unrelated: ignore it, and never say you cannot read, write or run something a listed tool can do.";
+const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message. You cannot invoke any tool or function yourself, and any tool list of your own (an advisor, for example) is unrelated: ignore it. The tools listed in the message are real and are run by the program: to use one, write its JSON object as your plain text reply, and the program sends you the result. Never say a listed tool is unavailable, or that you cannot read, write or run something it can do.";
 
 fn check_cli_messages(wire: Wire, messages: &[Message]) -> Result<(), ModelError> {
     if matches!(wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {
@@ -1004,7 +1026,8 @@ fn check_cli_messages(wire: Wire, messages: &[Message]) -> Result<(), ModelError
 
 impl Model for ProviderModel {
     fn supports_tools(&self) -> bool {
-        matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic)
+        // In-process models: the Qwen family's own tool format is written and read here; others get the text protocol.
+        matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic) || (self.profile.wire == Wire::Gguf && self.profile.model.to_lowercase().contains("qwen"))
     }
 
     fn accepts_images(&self) -> bool {
@@ -1066,32 +1089,50 @@ impl Model for ProviderModel {
             }
             Wire::ClaudeCli => {
                 // A bare model: without these the CLI adds the user's CLAUDE.md, plugins, hooks and MCP tools to every call.
-                let mut args = vec!["-p", "--tools", "", "--output-format", "json", "--safe-mode", "--system-prompt", BARE_SYSTEM];
+                // `stream-json` shows a call made through the CLI's own tool interface, which it cannot run; one turn
+                // stops it there and the call is run here.
+                let mut args = vec!["-p", "--tools", "", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--safe-mode", "--system-prompt", BARE_SYSTEM];
                 if let Some(m) = p.chosen_model() {
                     args.extend(["--model", m]);
                 }
-                let (out, _) = self.run_cli(&p.cli(), &args, &flatten(messages))?;
-                let v: Value = serde_json::from_str(&out).map_err(|_| ModelError::other("claude output was not JSON"))?;
-                if v["is_error"].as_bool() == Some(true) {
-                    return Err(ModelError::other(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
+                let out = run_bounded(&p.cli(), &args, &flatten(messages), self.timeout, self.cancel.as_deref())?;
+                let (v, mut calls) = claude_stream(&out.stdout);
+                if calls.is_empty() {
+                    if !out.ok {
+                        let why = v.as_ref().and_then(|v| v["result"].as_str()).unwrap_or(if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
+                        return Err(Failure::other(format!("{} exited {}: {}", p.cli(), out.status, tail(why))).into());
+                    }
+                    let v = v.as_ref().ok_or_else(|| ModelError::other("claude output was not JSON"))?;
+                    if v["is_error"].as_bool() == Some(true) {
+                        return Err(ModelError::other(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
+                    }
                 }
+                let v = v.unwrap_or_default();
                 // modelUsage names the model that really ran; record it so the interface can show it.
                 self.served_by = main_model(&v);
-                let reply = parse_claude_cli(&v);
-                if reply.text.is_empty() {
+                let mut reply = parse_claude_cli(&v);
+                if !calls.is_empty() {
+                    reply.text = String::new();
+                    reply.tool_call = Some(calls.remove(0));
+                    self.more = calls;
+                } else if reply.text.is_empty() {
                     return Err(ModelError::other("claude returned no answer"));
                 }
                 Ok(reply)
             }
             Wire::Gguf => {
                 let path = catalog::expand_home(&p.model_path).display().to_string();
-                let msgs: Vec<(&str, &str)> = messages.iter().map(|m| (role_name(m.role), m.content.as_str())).collect();
+                let turns = qwen_messages(messages, tools);
+                let msgs: Vec<(&str, &str)> = turns.iter().map(|(role, text)| (role_name(*role), text.as_str())).collect();
                 let thinking = p.reasoning_effort.as_deref().is_some_and(|e| e != "none");
                 let a = direct::chat(&path, p.n_gpu_layers, p.n_ctx, &msgs, max_tokens as i32, thinking, self.timeout, self.cancel.as_deref())?;
                 self.served_by = Some(format!("{} on {}", p.model, a.device));
+                let (text, mut calls) = tagged_reply(a.text, tools);
+                let tool_call = (!calls.is_empty()).then(|| calls.remove(0));
+                self.more = calls;
                 Ok(Reply {
-                    text: a.text,
-                    tool_call: None,
+                    text,
+                    tool_call,
                     cached_prompt_tokens: (a.reused_tokens > 0).then_some(a.reused_tokens),
                     prompt_tokens: Some(a.prompt_tokens),
                     completion_tokens: Some(a.completion_tokens),
@@ -1158,13 +1199,18 @@ fn wire_messages(p: &Profile, messages: &[Message], tools: bool) -> Vec<Value> {
     let mut i = 0;
     while let Some(m) = messages.get(i) {
         let call = (tools && m.role == Role::Assistant).then(|| past_call(&m.content)).flatten();
-        let result = messages.get(i + 1).filter(|r| r.role == Role::User).map(|r| content(p, r)).filter(Value::is_string);
+        let result = messages.get(i + 1).filter(|r| r.role == Role::User);
         let (Some((name, args)), Some(result)) = (call, result) else {
             out.push(json!({"role": role_name(m.role), "content": content(p, m)}));
             i += 1;
             continue;
         };
-        let id = format!("call_{i}");
+        // Nine letters and digits: the strictest server (Mistral) takes only that.
+        let id = format!("call{i:05}");
+        // A result that names pictures goes as the text, with the pictures in a message after it.
+        let shown = content(p, result);
+        let pictures = (!shown.is_string()).then_some(shown);
+        let result = json!(result.content);
         if p.wire == Wire::Anthropic {
             out.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": args}]}));
             // The chat loop starts a failed call's result this way.
@@ -1174,9 +1220,49 @@ fn wire_messages(p: &Profile, messages: &[Message], tools: bool) -> Vec<Value> {
             out.push(json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}));
             out.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
         }
+        out.extend(pictures.map(|c| json!({"role": "user", "content": c})));
         i += 2;
     }
     out
+}
+
+/// The history as a Qwen chat template lays out tool use: the schemas after the system text, past calls as
+/// `<tool_call>` blocks and their results in `<tool_response>`.
+fn qwen_messages(messages: &[Message], tools: &[ToolSpec]) -> Vec<(Role, String)> {
+    let mut out: Vec<(Role, String)> = messages.iter().map(|m| (m.role, m.content.clone())).collect();
+    if tools.is_empty() {
+        return out;
+    }
+    for i in 0..out.len() {
+        let Some((name, args)) = (out[i].0 == Role::Assistant).then(|| past_call(&out[i].1)).flatten() else { continue };
+        let parameters: String = args.as_object().into_iter().flatten()
+            .map(|(k, v)| format!("<parameter={k}>\n{}\n</parameter>\n", v.as_str().map_or_else(|| v.to_string(), String::from)))
+            .collect();
+        out[i].1 = format!("<tool_call>\n<function={name}>\n{parameters}</function>\n</tool_call>");
+        if let Some(result) = out.get_mut(i + 1).filter(|r| r.0 == Role::User) {
+            result.1 = format!("<tool_response>\n{}\n</tool_response>", result.1);
+        }
+    }
+    let schemas: String = tools.iter().map(|t| format!("\n{}", json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))).collect();
+    let help = format!("\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>{schemas}\n</tools>\n\nTo call a function reply in this format, one block per call, with nothing after the last block:\n<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>");
+    match out.first_mut().filter(|m| m.0 == Role::System) {
+        Some(system) => system.1.push_str(&help),
+        None => out.insert(0, (Role::System, help)),
+    }
+    out
+}
+
+/// Splits an in-process reply into its prose and its calls. Calls must end the reply, outside any code fence.
+fn tagged_reply(text: String, tools: &[ToolSpec]) -> (String, Vec<ToolCall>) {
+    if tools.is_empty() {
+        return (text, Vec::new());
+    }
+    let answer = text.rsplit_once("</think>").map_or(text.as_str(), |t| t.1);
+    let found = answer.find("<tool_call>").filter(|&at| answer[..at].matches("```").count() % 2 == 0);
+    match found.and_then(|at| Some((answer[..at].trim().to_string(), bribey_core::protocol::tagged_calls(&answer[at..], tools)?))) {
+        Some(split) => split,
+        None => (text, Vec::new()),
+    }
 }
 
 fn past_call(text: &str) -> Option<(String, Value)> {
@@ -1339,13 +1425,42 @@ mod tests {
         let history = [say(Role::User, "go"), say(Role::Assistant, r#"{"args":{"path":"a"},"tool":"read"}"#), say(Role::User, "text")];
         let p = profile(Access::Api, Wire::OpenAi);
         let sent = wire_messages(&p, &history, true);
-        assert_eq!((sent[1]["tool_calls"][0]["id"].as_str(), sent[2]["role"].as_str(), sent[2]["tool_call_id"].as_str()), (Some("call_1"), Some("tool"), Some("call_1")));
+        assert_eq!((sent[1]["tool_calls"][0]["id"].as_str(), sent[2]["role"].as_str(), sent[2]["tool_call_id"].as_str()), (Some("call00001"), Some("tool"), Some("call00001")));
         assert_eq!(wire_messages(&p, &history, false)[1]["role"], "assistant");
         assert!(wire_messages(&p, &history, false)[1]["tool_calls"].is_null());
         let sent = wire_messages(&profile(Access::Api, Wire::Anthropic), &history, true);
-        assert_eq!((sent[1]["content"][0]["type"].as_str(), sent[2]["content"][0]["tool_use_id"].as_str()), (Some("tool_use"), Some("call_1")));
+        assert_eq!((sent[1]["content"][0]["type"].as_str(), sent[2]["content"][0]["tool_use_id"].as_str()), (Some("tool_use"), Some("call00001")));
         let two = json!({"content": [{"type": "tool_use", "name": "read", "input": {}}, {"type": "tool_use", "name": "list", "input": {}}]});
         assert_eq!(anthropic_calls(&two).count(), 2);
+    }
+
+    #[test]
+    fn an_in_process_qwen_gets_its_own_tool_format_both_ways() {
+        let say = |role, content: &str| Message { role, content: content.into() };
+        let tools = [ToolSpec { name: "read".into(), description: "d".into(), schema: json!({"properties": {"path": {"type": "string"}}}) }];
+        let history = [say(Role::System, "s"), say(Role::Assistant, r#"{"tool":"read","args":{"path":"a"}}"#), say(Role::User, "body")];
+        let sent = qwen_messages(&history, &tools);
+        assert!(sent[0].1.contains("<tools>") && sent[1].1.contains("<function=read>\n<parameter=path>\na\n") && sent[2].1 == "<tool_response>\nbody\n</tool_response>", "{sent:?}");
+        let (text, calls) = tagged_reply(format!("<think>x</think>Look.{}", sent[1].1), &tools);
+        assert_eq!((text.as_str(), calls.len(), calls[0].args["path"].as_str()), ("Look.", 1, Some("a")));
+    }
+
+    #[test]
+    fn a_native_tool_use_from_claude_is_the_call() {
+        let out = [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"server_tool_use","name":"advisor","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","name":"write","input":{"path":"a","content":"b"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"No such tool available: write"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","name":"write","input":{"path":"again"}}]}}"#,
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"usage":{"input_tokens":3,"output_tokens":4}}"#,
+        ]
+        .join("\n");
+        let (result, calls) = claude_stream(&out);
+        assert_eq!((calls.len(), calls[0].name.as_str(), calls[0].args["path"].as_str()), (1, "write", Some("a")));
+        assert_eq!(parse_claude_cli(&result.unwrap()).completion_tokens, Some(4));
+        // A plain answer, and the single object the older format prints.
+        assert_eq!(claude_stream(r#"{"result":"hi"}"#).0.unwrap()["result"], "hi");
     }
 
     #[test]

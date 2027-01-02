@@ -91,27 +91,12 @@ fn calls(mut text: &str, specs: &[ToolSpec]) -> Option<Vec<(String, Value)>> {
             out.push((name, value.get("args").cloned().unwrap_or_else(|| json!({}))));
             text = &text[values.byte_offset()..];
         } else {
-            // The form Qwen models are trained on: <tool_call><function=NAME><parameter=KEY>\nVALUE\n</parameter>…
-            let rest = text.strip_prefix("<tool_call>")?.trim_start().strip_prefix("<function=")?;
-            let (name, mut rest) = rest.split_once('>')?;
-            let name = name.trim();
-            if !known(name) {
+            let tagged = bribey_core::protocol::tagged_calls(text, specs)?;
+            if !tagged.iter().all(|c| known(&c.name)) {
                 return None;
             }
-            let schema = specs.iter().find(|s| s.name == name).map(|s| &s.schema);
-            let mut args = serde_json::Map::new();
-            while let Some(parameter) = rest.trim_start().strip_prefix("<parameter=") {
-                let (key, value) = parameter.split_once('>')?;
-                let (value, after) = value.split_once("</parameter>")?;
-                let value = value.strip_prefix('\n').unwrap_or(value);
-                let value = value.strip_suffix('\n').unwrap_or(value);
-                let string = schema.is_some_and(|s| s["properties"][key]["type"] == "string");
-                let parsed = if string { None } else { serde_json::from_str(value).ok() };
-                args.insert(key.to_string(), parsed.unwrap_or_else(|| value.into()));
-                rest = after;
-            }
-            text = rest.trim_start().strip_prefix("</function>")?.trim_start().strip_prefix("</tool_call>")?;
-            out.push((name.to_string(), Value::Object(args)));
+            out.extend(tagged.into_iter().map(|c| (c.name, c.args)));
+            return Some(out);
         }
     }
 }

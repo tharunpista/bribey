@@ -91,8 +91,8 @@ def run(name, binary, provider, timeout):
             question = tty[seen_tty:].strip().splitlines()[-1]
             seen_tty = len(tty)
             send("n" if REFUSE.search(question) else "y")
-        # A stray empty line can print a second prompt before /mode is answered, which would end the task early.
-        elif out[seen_out:].endswith("bribey> ") and (len(queue) > len(turns) or "mode: accept-edits" in out):
+        # An empty input line reprints the prompt alone; that is not the end of a turn.
+        elif out[seen_out:].endswith("bribey> ") and (not seen_out or out[seen_out:].replace("bribey> ", "").strip()):
             seen_out = len(out)
             if queue:
                 send(queue.pop(0))
@@ -130,10 +130,14 @@ def main():
     unknown = [n for n in o.tasks if n not in TASKS]
     if unknown:
         a.error(f"unknown task {unknown}; choose from {', '.join(TASKS)}")
+    binary = shutil.which(o.bin)
+    if not binary:
+        a.error(f"{o.bin} not found")
+    binary = os.path.abspath(binary)  # each task runs in its own folder
     names = o.tasks or list(TASKS)
     jobs = o.jobs or (1 if re.search("local|gguf", o.provider) else 3)
     with ThreadPoolExecutor(jobs) as pool:
-        passed = sum(pool.map(lambda n: run(n, o.bin, o.provider, o.timeout), names))
+        passed = sum(pool.map(lambda n: run(n, binary, o.provider, o.timeout), names))
     print(f"{passed}/{len(names)} passed with {o.provider}")
     raise SystemExit(0 if passed == len(names) else 1)
 

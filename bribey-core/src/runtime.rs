@@ -77,7 +77,8 @@ impl Runtime {
                     if file.contains(['*', '?', '\\']) {
                         return None;
                     }
-                    dispatch("glob", &json!({"pattern":file})).ok()
+                    // `here`: a wrong path is no reason to search outside the project.
+                    dispatch("glob", &json!({"pattern":file, "here":true})).ok()
                 })
             } else {
                 None
