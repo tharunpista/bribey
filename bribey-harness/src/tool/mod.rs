@@ -1,13 +1,16 @@
-//! The chat's core tools, one file each. A `Def` is the contract; this file holds what all six share: the
-//! registry, which path a call means, and the one output limit.
+//! The chat's tools, one file each. A `Def` is the contract; this file holds what they share: the registry, which path a call means, and the one output limit.
 
+mod ask;
 mod edit;
 mod find;
 mod grep;
 mod read;
 mod shell;
+mod task;
 #[cfg(test)]
 mod tests;
+mod todo;
+mod web;
 mod write;
 
 use std::path::{Path, PathBuf};
@@ -20,6 +23,9 @@ use crate::permission::{Action, Asker, Risk};
 use crate::tools::ChatTools;
 use crate::workspace::{external, safe_rel};
 
+pub use ask::{Ask, AskTool};
+pub use todo::{todo, TodoTool};
+
 pub(crate) struct Def {
     pub name: &'static str,
     /// Text routes send only this and the argument names, so it says the shapes and the usual mistake.
@@ -30,7 +36,7 @@ pub(crate) struct Def {
     pub run: fn(&mut Call, &Value) -> Result<String, String>,
 }
 
-const REGISTRY: [&Def; 6] = [&read::DEF, &find::DEF, &grep::DEF, &edit::DEF, &write::DEF, &shell::DEF];
+const REGISTRY: [&Def; 10] = [&read::DEF, &find::DEF, &grep::DEF, &edit::DEF, &write::DEF, &shell::DEF, &web::DEF, &todo::DEF, &ask::DEF, &task::DEF];
 
 /// Former names that still run, each as the tool that took over its job. They are not offered.
 const ALIASES: [(&str, &str); 5] = [("list", "read"), ("glob", "find"), ("multi_edit", "edit"), ("shell_output", "shell"), ("shell_stop", "shell")];

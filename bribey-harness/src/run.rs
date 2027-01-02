@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::permission::{self, Action, Confirm, Policy, Risk, Rules};
 use crate::skills::{self, Skill};
 use crate::subagents::{self, SubReport, Subagents, TaskTool};
-use crate::tools::{default_tools, Ask, AskUserTool, Env};
+use crate::tools::{default_tools, Ask, AskTool, Env};
 use crate::verify::{self, CheckResult, Contract};
 use crate::workspace::{self, Snapshot};
 
@@ -188,7 +188,7 @@ pub fn run_task(
 }
 
 /// `run_task`, where the lead model may also delegate research to read-only subagents, and `ask` (when the run has
-/// a user to reach) answers `ask_user`.
+/// a user to reach) answers `ask`.
 pub fn run_task_with(
     spec: &TaskSpec,
     model: &mut dyn Model,
@@ -331,8 +331,8 @@ pub fn run_task_limited(
     let plugin_names: Vec<String> = added.iter().map(|t| t.name().to_string()).collect();
     tools.extend(added);
     if ask.is_some() {
-        tools.retain(|t| t.name() != "ask_user");
-        tools.extend(permission::gate(vec![Box::new(AskUserTool(ask))], &env, policy.clone()));
+        tools.retain(|t| t.name() != "ask");
+        tools.extend(permission::gate(vec![Box::new(AskTool(ask))], &env, policy.clone()));
     }
     if let Some((only, _)) = only {
         tools.retain(|t| only.iter().any(|n| n == t.name()));
@@ -931,7 +931,7 @@ mod tests {
         assert!(model.0.last().unwrap().content.contains("search was renamed: use grep"));
         let offered: Vec<&str> = model.1.iter().map(|t| t.name.as_str()).collect();
         assert!(offered.contains(&"grep"), "{offered:?}");
-        for gone in ["search", "create_file", "list_dir", "shell", "shell_output", "shell_stop", "fetch"] {
+        for gone in ["search", "create_file", "list_dir", "shell", "shell_output", "shell_stop", "fetch", "web"] {
             assert!(!offered.contains(&gone), "{gone}");
         }
         let system = &model.0[0].content;

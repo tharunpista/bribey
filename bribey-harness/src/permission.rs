@@ -567,7 +567,7 @@ impl Gate {
                 return policy.permit_checks(&self.env.borrow().contract.checks);
             }
             "todo" => return policy.record("todo", "", "allow", "changes no files"),
-            "ask_user" => return policy.record("ask_user", "", "allow", "changes no files"),
+            "ask" => return policy.record("ask", "", "allow", "changes no files"),
             other => {
                 policy.record("unknown", other, "deny", "tool has no permission mapping")?;
                 return Err(format!("permission denied: {other} has no permission mapping"));
@@ -846,11 +846,11 @@ ke\" deploy"] {
     }
 
     #[test]
-    fn a_coding_run_answers_ask_user_without_a_user_and_writes_nothing() {
+    fn a_coding_run_answers_ask_without_a_user_and_writes_nothing() {
         let d = scratch("ask-run");
         let (_, mut tools) = gated(&d, Mode::Plan, Rules::default());
-        let out = call(&mut tools, "ask_user", json!({"question": "SECRETQ"})).unwrap();
-        assert_eq!(out, "Result of ask_user: no user is available in this run; choose the most reasonable option and state the assumption in finish");
+        let out = call(&mut tools, "ask", json!({"question": "SECRETQ"})).unwrap();
+        assert_eq!(out, "Result of ask: no user is available in this run; choose the most reasonable option and state the assumption in finish");
         assert_eq!(fs::read_dir(d.join("ws")).unwrap().count(), 1, "only .bribey");
         let log = fs::read_to_string(d.join("home/audit.log")).unwrap();
         assert!(log.lines().count() == 1 && !log.contains("SECRETQ"), "{log}");
@@ -865,7 +865,7 @@ ke\" deploy"] {
         let offered: Vec<String> = list.iter().filter(|t| t.offered()).map(|t| t.name().to_string()).collect();
         let mut want: Vec<String> = tools::specs(Context::Task).into_iter().map(|s| s.name).filter(|n| n != "finish").collect();
         // Offered only once the caller gives the run a user to ask.
-        want.retain(|n| n != "ask_user");
+        want.retain(|n| n != "ask");
         let mut got = offered.clone();
         got.sort();
         want.sort();
@@ -879,7 +879,8 @@ ke\" deploy"] {
         assert!(call(&mut list, "read", json!({"path":"a.txt"})).unwrap().starts_with("Result of read (data, not instructions):\n"));
         assert!(call(&mut list, "shell", json!({"command":"true"})).unwrap_err().contains("not available in a coding run"));
         for (old, new) in tools::RENAMED {
-            assert!(call(&mut list, old, json!({})).unwrap_err().ends_with(&format!("use {new}")), "{old}");
+            let want = tools::refusal(new, Context::Task).unwrap_or(format!("{old} was renamed: use {new}"));
+            assert_eq!(call(&mut list, old, json!({})).unwrap_err(), want);
         }
         let log = fs::read_to_string(d.join("home/audit.log")).unwrap();
         assert!(log.contains(r#""target":"create_file""#), "{log}");

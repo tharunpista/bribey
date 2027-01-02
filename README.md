@@ -145,20 +145,28 @@ The model opens apps, web addresses, files and folders with `open`, reads and op
 
 ## Tools the model can call
 
-Shared by chat and coding runs (the names are the same in both):
+Chat: `read`, `find`, `grep`, `edit`, `write`, `shell`, `web`, `todo`, `ask`, `task`, `open`, `desktop`, `browser_web`, the `browser_*` page tools and `memory`. All of them are sent with every message. `find_symbol`, `find_references`, `git_status` and `git_diff` are offered where there is no shell: in plan mode, in `bribey ask` and to a `task` helper.
 
-`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
+Coding runs: `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `git_status`, `git_diff`, `run_check`, `todo`, `ask`, `finish`. They have no `shell` or `web`, so a command cannot read the task's protected files.
 
-Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
+`web` searches, or reads one https page, and returns the relevant passages with address and date. Without a search endpoint of your own it sends the query to Parallel's free public service (`search.parallel.ai`, no account, rate limited); the question it asks you says so. To use your own, such as SearXNG, add to the providers file:
 
-In plan mode only `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `git_status`, `git_diff`, `todo`, `tool_search` and `exit_plan_mode` work, whatever the rules allow. Leaving takes `/mode` or your yes. `task` runs a read-only subagent (8 tool steps by default, at most 12) and returns only its answer, at most 4000 bytes.
+```toml
+[search]
+url = "https://search.example.com/search?format=json"
+key_env = "SEARCH_API_KEY"   # optional
+```
+
+`task` gives a read-only helper one research job (8 tool calls by default, at most 12) and returns only its answer, at most 4000 bytes.
+
+In plan mode only the reading tools and `todo` work, whatever the rules allow. Only you leave it, with `/mode`.
 
 ## Permissions
 
 Modes:
 
-- `ask` (default): reads and searches run freely; edits, writes, shell and fetch ask first.
-- `accept-edits`: edits inside the project run without a question; shell and fetch still ask.
+- `ask` (default): reads and searches run freely; edits, writes, shell and web ask first.
+- `accept-edits`: edits inside the project run without a question; shell and web still ask.
 - `plan`: reads and searches only.
 - `dont-ask`: automatically allow routine actions, including edits, overwrites, web searches and verified code-only task application. Explicit deny and ask rules still apply. Downloads, URL launches, memory deletions and recognized destructive commands require confirmation. Staged deletions still require the deletion flag and approval.
 

@@ -10,7 +10,6 @@
 //! lint       diagnostics for the file a tool just wrote
 //! ledger     append-only JSON Lines events with per-stage timings
 //! skills     TOML skill files loaded from disk on each run
-//! search     the web_search tool, for the endpoint set in the providers file
 //! background shell jobs that outlive one chat turn
 //! sandbox    confinement for the shell and checks: Landlock+seccomp, Seatbelt, or a Windows Job Object
 //! plugins    tools from plugin.toml folders, project ones only when trusted
@@ -40,13 +39,11 @@ pub mod run;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "sandbox_off.rs")]
 pub mod sandbox;
 mod script;
-pub mod search;
 pub mod skills;
 pub mod subagents;
 mod tool;
 pub mod tools;
 pub mod verify;
-pub mod web_read;
 pub mod winshell;
 pub mod workspace;
 

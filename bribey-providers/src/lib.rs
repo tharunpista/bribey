@@ -990,7 +990,7 @@ impl ProviderModel {
 
 const AGY_PREFACE: &str = "You are only a text model behind another program. You have no tools of your own in this session: never run commands, read or write files, or call any built-in tool, because they are disabled and the reply would be lost. The program runs tools for you.\n\n";
 
-const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message. The tools listed in the message are real: the program runs them for you when you reply with their JSON, and gives you the result. Use them that way. Any tool list of your own, such as an advisor, is unrelated: ignore it, and never say you cannot read, write or run something a listed tool can do.";
+const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message. The tools listed in the message are real: the program runs them for you when you reply with their JSON, and gives you the result. Write that JSON as the plain text of your reply, never as a function call of your own: those are off here and only answer that no such tool is available, whatever the name (task, grep, shell). Any tool list of your own, such as an advisor, is unrelated: ignore it, and never say you cannot read, write or run something a listed tool can do.";
 
 fn check_cli_messages(wire: Wire, messages: &[Message]) -> Result<(), ModelError> {
     if matches!(wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {

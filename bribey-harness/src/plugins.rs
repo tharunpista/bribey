@@ -28,8 +28,6 @@ const DEFAULT_TIMEOUT_SECS: u64 = 20;
 const MAX_TIMEOUT_SECS: u64 = 120;
 const MAX_STDOUT_BYTES: usize = 8000;
 const CAPPED: &str = "\n[output capped]";
-/// Names the chat adds outside the registry, or that the registry has only when configured.
-const RESERVED: [&str; 4] = ["memory", "tool_search", "web_read", "web_search"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,7 +112,7 @@ fn parse(bytes: &[u8]) -> Result<Plugin, String> {
         if !plain_name(&name) {
             return Err(format!("tool name {name:?} must be 1 to {MAX_NAME} of a-z, 0-9, _"));
         }
-        if tools::known(&name) || RESERVED.contains(&name.as_str()) || crate::browser::NAMES.contains(&name.as_str()) {
+        if tools::known(&name) || name == "memory" || crate::browser::NAMES.contains(&name.as_str()) {
             return Err(format!("tool {name} collides with a built-in tool"));
         }
         // A read or write call is decided on the name as a path, which would always deny these.

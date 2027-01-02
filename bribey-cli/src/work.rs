@@ -18,7 +18,7 @@ const RESULT_BYTES: usize = 12_000;
 const NOTE_BYTES: usize = 160;
 /// The most the block may take of a request.
 pub(crate) const BLOCK_BYTES: usize = 24_000;
-const SKIP: [&str; 5] = ["todo", "tool_search", "memory", "enter_plan_mode", "exit_plan_mode"];
+const SKIP: [&str; 2] = ["todo", "memory"];
 /// Length and modification time, to tell whether a file changed since it was seen.
 type Stamp = (u64, u64);
 

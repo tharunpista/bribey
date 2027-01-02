@@ -1,4 +1,4 @@
-//! What a run tells the model: failed-check detail, the repair signal, answers, and `ask_user`.
+//! What a run tells the model: failed-check detail, the repair signal, answers, and `ask`.
 #![cfg(unix)]
 
 use std::cell::RefCell;
@@ -172,13 +172,13 @@ fn the_no_change_refusal_says_what_to_edit_and_how_to_retry() {
 }
 
 #[test]
-fn ask_user_is_offered_only_with_someone_to_ask() {
-    const ASK: &str = r#"{"tool":"ask_user","args":{"question":"which?","choices":["red","blue"]}}"#;
+fn ask_is_offered_only_with_someone_to_ask() {
+    const ASK: &str = r#"{"tool":"ask","args":{"question":"which?","choices":["red","blue"]}}"#;
     let (mut spec, root) = spec("ask", "true");
     spec.limits.max_steps = 2;
     let mut alone = Script::new(&[ASK, r#"{"tool":"list","args":{}}"#]);
     let report = run_task(&spec, &mut alone, &[], &mut DenyAll).unwrap();
-    assert!(!alone.offered.borrow().contains(&"ask_user".to_string()), "{:?}", alone.offered);
+    assert!(!alone.offered.borrow().contains(&"ask".to_string()), "{:?}", alone.offered);
     let told: String = alone.seen.borrow().iter().map(|m| m.content.clone()).collect();
     assert!(told.contains("no user is available in this run; choose the most reasonable option and state the assumption in finish"), "{told}");
     assert_eq!(report.kernel.tool_errors, 0);
@@ -191,11 +191,11 @@ fn ask_user_is_offered_only_with_someone_to_ask() {
         Some("2\n".to_string())
     });
     run_task_with(&spec, &mut asked, &[], &mut DenyAll, None, Some(ask)).unwrap();
-    assert!(asked.offered.borrow().contains(&"ask_user".to_string()));
+    assert!(asked.offered.borrow().contains(&"ask".to_string()));
     assert_eq!(*questions.borrow(), ["which?\n  1. red\n  2. blue"]);
     let told: String = asked.seen.borrow().iter().map(|m| m.content.clone()).collect();
-    assert!(told.contains("Result of ask_user: blue"), "{told}");
-    assert_eq!(json!(asked.offered.borrow().iter().filter(|n| *n == "ask_user").count()), json!(1));
+    assert!(told.contains("Result of ask: blue"), "{told}");
+    assert_eq!(json!(asked.offered.borrow().iter().filter(|n| *n == "ask").count()), json!(1));
     let _ = fs::remove_dir_all(root);
 }
 

@@ -25,8 +25,8 @@ pub const MAX_ANSWER_BYTES: usize = 4000;
 pub const SUBAGENT: &str = "You are a subagent with read-only tools. Do the one job in the message, then reply with your \
 findings in plain text, briefly. Only that reply is passed on.";
 pub const MAX_PARALLEL: usize = 3;
-const DEFAULT_STEPS: u64 = 8;
-const MAX_STEPS: u64 = 12;
+pub(crate) const DEFAULT_STEPS: u64 = 8;
+pub(crate) const MAX_STEPS: u64 = 12;
 const READ_ONLY: [&str; 8] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff"];
 const DROPPED: &str = "[earlier tool message dropped to fit]";
 
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn a_subagent_has_only_the_read_tools() {
-        const BANNED: [&str; 7] = ["edit", "multi_edit", "write", "shell", "fetch", "run_check", "task"];
+        const BANNED: [&str; 7] = ["edit", "multi_edit", "write", "shell", "web", "run_check", "task"];
         let seen = Arc::new(Mutex::new((Vec::<String>::new(), Vec::<String>::new())));
         let log = seen.clone();
         let mut s = setup("readonly", 1, Arc::new(move |msgs, specs| {

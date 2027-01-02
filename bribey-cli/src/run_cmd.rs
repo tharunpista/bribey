@@ -44,7 +44,7 @@ pub struct RunArgs {
     pub trace: bool,
     /// The goal is a question: no change is needed.
     pub answer: bool,
-    /// `ask_user` reads stdin even when it is not a terminal.
+    /// `ask` reads stdin even when it is not a terminal.
     pub interactive: bool,
 }
 
