@@ -33,12 +33,12 @@ const MAX_HOLD_MS: u64 = 10_000;
 
 pub(super) const DEF: Def = Def {
     name: "browser",
-    description: || "Read and learn from a web page that needs a real browser, or check a page you built. For other apps use desktop; to show a page to the user use open. action: open (url) shows a page's text and its controls by number; read shows it again (find: only controls whose label has this text; offset: the next part of a long text); click, type (replaces the field's text, or picks an option) and key act on control, a number from the last list, and return the new page: check it before you go on. Websites open in a visible window with Bribey's own profile, where the user can sign in. Only for a file:// page of the project or localhost: screenshot, inspect (console errors, failed requests, canvas) and eval (js, returns JSON).",
+    description: || "Read and learn from a web page that needs a real browser, or check a page you built. For other apps use desktop; to show a page to the user use open. action: open (url) shows a page's text and its controls by number; read shows it again (find: only controls whose label has this text; offset: the next part of a long text); click, type (replaces the field's text, or picks an option) and key act on control, a number from the last list, and return the new page: check it before you go on. Websites open in a visible window with Bribey's own profile, where the user can sign in. Only for a page of the project or localhost: screenshot, inspect (console errors, failed requests, canvas) and eval (js, returns JSON).",
     schema: || {
         object(
             json!({
                 "action": {"type": "string", "enum": ["open", "read", "click", "type", "key", "screenshot", "inspect", "eval"]},
-                "url": {"type": "string", "description": "For open: https://, http://localhost or file:// in the project"},
+                "url": {"type": "string", "description": "For open: https://..., http://localhost..., or the path of a file in the project"},
                 "find": {"type": "string", "description": "For read: words of a control's label"},
                 "offset": {"type": "integer", "description": "For read: where the next part of the text starts"},
                 "control": {"type": "integer", "description": "For click, type, key: number from the last list"},
@@ -73,6 +73,22 @@ fn headless(raw: &str) -> bool {
     url::Url::parse(raw.trim()).is_ok_and(|u| u.scheme() == "file" || matches!(u.host_str(), Some("localhost" | "127.0.0.1")))
 }
 
+/// The file a model means that does not know the project's full path: it gives the name as for `read`, or guesses the
+/// folder in front of it. None when the address is fine as it is. `allowed` still judges the result.
+#[cfg(any(target_os = "linux", windows))]
+fn project_file(raw: &str, root: &Path) -> Result<Option<String>, String> {
+    let path = match url::Url::parse(raw.trim()) {
+        Err(url::ParseError::RelativeUrlWithoutBase) => PathBuf::from(raw.trim()),
+        Ok(url) if url.scheme() == "file" => match url.to_file_path() {
+            Ok(path) if !path.exists() => path.file_name().map(PathBuf::from).unwrap_or_default(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let file = Some(root.join(&path)).filter(|f| f.is_file()).and_then(|f| url::Url::from_file_path(f).ok());
+    file.map(|f| Some(f.into())).ok_or_else(|| format!("there is no file {} in the project; a website needs https:// in front. Next: give the file's path in the project", path.display()))
+}
+
 fn run(call: &mut Call, args: &Value) -> Result<String, String> {
     match arg(args, "action")? {
         "open" => drop(arg(args, "url")?),
@@ -81,7 +97,13 @@ fn run(call: &mut Call, args: &Value) -> Result<String, String> {
         _ => return Err("action must be open, read, click, type, key, screenshot, inspect or eval".into()),
     }
     #[cfg(any(target_os = "linux", windows))]
-    return imp::run(call, args);
+    {
+        let mut args = args.clone();
+        if let Some(url) = args["url"].as_str().and_then(|u| project_file(u, &call.chat.root()).transpose()) {
+            args["url"] = url?.into();
+        }
+        imp::run(call, &args)
+    }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = call;
@@ -1659,7 +1681,8 @@ mod tests {
         let words: String = (0..4000).map(|i| format!("w\u{e9}{i} ")).collect();
         fs::write(base.join("ws/pop.html"), "<title>Popup</title><p>popup text</p><button onclick='window.close()'>Close it</button>").unwrap();
         fs::write(base.join("ws/long.html"), format!("<title>Long</title><button onclick=\"window.open('pop.html')\">More</button><input aria-label=Name><input type=password value=hunter2><p>{words}</p>")).unwrap();
-        let first = ok(&mut t, "open", json!({"url": file(&base.join("ws/long.html"))}));
+        let first = ok(&mut t, "open", json!({"url": "file:///guessed/folder/long.html"}));
+        assert!(run(&mut t, "open", json!({"url": "example.com"}), true).0.unwrap_err().contains("needs https://"));
         assert!(!first.contains("hunter2") && run(&mut t, "type", json!({"control": 3, "text": "x"}), true).0.unwrap_err().contains("password"), "{first}");
         let (mut all, mut last) = (String::new(), first.split_once("text:\n").unwrap().1.to_string());
         while let Some((part, rest)) = last.rsplit_once("\n[") {
@@ -1674,6 +1697,9 @@ mod tests {
         assert!(typed.contains(r#"field "Name" = "Ada""#), "{typed}");
         let popup = ok(&mut t, "click", json!({"control": 1}));
         assert!(popup.contains("Popup (file://") && popup.contains("popup text"), "{popup}");
+        assert!(ok(&mut t, "open", json!({"url": "pop.html"})).contains("Popup (file://"));
+        ok(&mut t, "open", json!({"url": "long.html"}));
+        ok(&mut t, "click", json!({"control": 1}));
         let back = ok(&mut t, "click", json!({"control": 1}));
         assert!(back.contains("Long (file://"), "{back}");
         let _ = fs::remove_dir_all(base);

@@ -138,7 +138,8 @@ fn launch(call: &mut Call, action: Action, verb: &str, target: &str, shown: &str
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    let until = Instant::now() + OPEN_TIME;
+    // A file often opens in a window that is already there.
+    let until = Instant::now() + if verb == "launch" { OPEN_TIME } else { OPEN_TIME / 2 };
     while !before.is_empty() && Instant::now() < until && !call.cancel.load(Ordering::SeqCst) {
         // The name only: the title can hold what the user is working on.
         if let Some(new) = windows().into_iter().find(|w| !before.iter().any(|b| b.0 == w.0)) {
@@ -268,9 +269,9 @@ fn parsed(text: &str, desktop: &str) -> Option<App> {
     let name = program.file_name()?.to_string_lossy().into_owned();
     // Flatpak's own arguments name the app.
     let has_args = name != "flatpak" && command.iter().skip(1).any(|w| !w.starts_with(['%', '-', '@']));
-    let panel = matches!(name.as_str(), "gnome-control-center" | "systemsettings") && has_args;
+    let panel = has_args && (name == "gnome-control-center" || (name == "systemsettings" && desktop.contains("KDE")));
     // A settings panel is hidden from menus and found only by a search like this one.
-    if (field("NoDisplay") == "true" && !panel) || field("Name").is_empty() {
+    if (field("NoDisplay") == "true" && !panel) || (name == "systemsettings" && has_args && !panel) || field("Name").is_empty() {
         return None;
     }
     Some(App {
