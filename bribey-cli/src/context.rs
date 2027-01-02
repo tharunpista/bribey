@@ -2,17 +2,17 @@
 //! request, summary), the newest whole exchanges, then the question. Past a fraction of the route's room, old tool
 //! output is stubbed and then older turns are summarized. The caller's history is never edited.
 
-use bribey_core::{Message, Model, ModelError, Reply, Role};
-use bribey_harness::permission;
+use bribey_core::{events, Message, Model, ModelError, Reply, Role};
 use bribey_harness::run::{project_notes, NOTES_CAP};
 use bribey_providers::{Access, Profile, Wire};
 use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::memory;
-use crate::tui::sessions;
+use crate::work::Work;
 
-pub(crate) const REPLY_TOKENS: u32 = 1_200;
+/// Room for a whole file in one `write` call.
+pub(crate) const REPLY_TOKENS: u32 = 8_192;
 const SUMMARY_TOKENS: usize = 800;
 const GOAL_TOKENS: usize = 200;
 /// Messages that stay verbatim through a compaction.
@@ -27,9 +27,12 @@ Files touched, Open tasks, Errors. Write \"none\" under an empty one. Keep exact
 constraints. Under 300 words. Reply with the notes only.";
 
 fn commands() -> String {
-    crate::tui::COMMANDS.iter().chain(bribey_harness::tools::navigation::COMMANDS)
+    crate::tui::COMMANDS.iter()
         .map(|(name, help)| format!("\n{name} - {help}")).collect()
 }
+
+/// Bytes of the summary of earlier sessions.
+pub(crate) const PAST_CAP: usize = 1500;
 
 /// The start of every chat system message, read from disk each time: instructions, commands, the file rule, the
 /// user's and the project's instruction files, and the memory index.
@@ -40,7 +43,9 @@ pub(crate) fn intro(p: &Profile, dir: &Path, user_home: Option<&Path>, bribey_ho
     let cap = NOTES_CAP.min(shared.saturating_sub(memory.len()));
     let user = bribey_home.map_or_else(String::new, |h| project_notes(h, None, cap));
     let project = project_notes(dir, user_home, cap.saturating_sub(user.len()));
-    format!("{INSTRUCTIONS}\n\nSlash commands:{}\n{RULES}\n{user}{project}{memory}", commands())
+    let cloud = !memory::on_this_machine(p);
+    let past = bribey_home.map_or_else(String::new, |h| events::summary(&events::project_dir(h, dir), cloud, PAST_CAP.min(shared / 8)));
+    format!("{INSTRUCTIONS}\n\nSlash commands:{}\n{RULES}\n{user}{project}{memory}{past}", commands())
 }
 
 /// Stands in for `history[..covered]`. Saved with the session.
@@ -50,19 +55,22 @@ pub(crate) struct Summary {
     pub covered: usize,
     /// The `todo` tool's list as rendered; empty when there is none. It lasts as long as the conversation.
     pub todo: String,
+    /// Tool results and files of this conversation, so they are not read again.
+    pub work: Work,
 }
 
 impl Summary {
     pub(crate) fn to_json(&self) -> Value {
-        json!({"text": self.text, "covered": self.covered, "todo": self.todo})
+        json!({"text": self.text, "covered": self.covered, "todo": self.todo, "work": self.work.to_json()})
     }
 
     /// Anything missing or not matching the history length is dropped; it is rebuilt when needed.
     pub(crate) fn from_json(v: &Value, history_len: usize) -> Self {
         let todo = v["todo"].as_str().unwrap_or("").to_string();
+        let work = Work::from_json(&v["work"]);
         match (v["text"].as_str(), v["covered"].as_u64()) {
-            (Some(t), Some(n)) if n as usize <= history_len => Self { text: t.into(), covered: n as usize, todo },
-            _ => Self { todo, ..Self::default() },
+            (Some(t), Some(n)) if n as usize <= history_len => Self { text: t.into(), covered: n as usize, todo, work },
+            _ => Self { todo, work, ..Self::default() },
         }
     }
 }
@@ -76,7 +84,12 @@ pub(crate) struct Asked {
 }
 
 pub(crate) fn reply_tokens(p: &Profile) -> u32 {
-    p.max_output_tokens.map_or(REPLY_TOKENS, |cap| cap.min(REPLY_TOKENS))
+    // A local model's window also holds the prompt: a reply takes at most a quarter of it.
+    let most = match p.wire {
+        Wire::Gguf => (p.n_ctx.max(0) as u32 / 4).clamp(1_200, REPLY_TOKENS),
+        _ => REPLY_TOKENS,
+    };
+    p.max_output_tokens.map_or(most, |cap| cap.min(most))
 }
 
 /// Estimated prompt tokens the route may receive.
@@ -150,18 +163,6 @@ pub(crate) fn stub_outputs(msgs: &mut [Message], outputs: &[usize]) -> usize {
     stubbed
 }
 
-#[cfg(test)]
-thread_local!(pub(crate) static EVENT_LOG: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) });
-
-/// `<bribey home>/sessions/events.jsonl`; `/resume` lists only `.json`, so it is not taken for a conversation.
-fn event_log() -> Option<std::path::PathBuf> {
-    #[cfg(test)]
-    if let Some(path) = EVENT_LOG.with(|p| p.borrow().clone()) {
-        return Some(path);
-    }
-    permission::home().map(|h| h.join("sessions/events.jsonl"))
-}
-
 /// The fields of one compaction: counts only, never message text. `model` is set for summaries.
 pub(crate) fn compaction(stage: &str, messages: (usize, usize), bytes: (usize, usize), model: Option<&str>) -> Value {
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -173,12 +174,9 @@ pub(crate) fn compaction(stage: &str, messages: (usize, usize), bytes: (usize, u
     event
 }
 
-/// The durable record of one compaction.
+/// The durable record of one compaction, in the event log.
 pub(crate) fn log_compaction(event: &Value) -> Result<(), String> {
-    match event_log() {
-        Some(path) => sessions::append(&path, event).map_err(|e| format!("cannot write the compaction log: {e}")),
-        None => Ok(()),
-    }
+    events::emit("compaction", event.clone()).map_err(|e| format!("cannot write the event log: {e}"))
 }
 
 /// Logs the event and returns the transcript line, which says so if the log failed.
@@ -216,7 +214,7 @@ pub(crate) type Intro<'a> = &'a dyn Fn() -> String;
 
 /// Asks `model` the question with as much of the history as the route can take.
 pub(crate) fn ask(model: &mut dyn Model, profile: &Profile, intro: Intro, history: &[Message], summary: &mut Summary, question: &str) -> Asked {
-    ask_with(model, profile, intro, history, summary, question, 0, &mut |model, msgs, _| model.complete(&msgs, &[], reply_tokens(profile)))
+    ask_with(model, profile, intro, history, summary, question, 0, &mut |model, msgs, _| events::model_call(model, &msgs, &[], reply_tokens(profile)))
 }
 
 /// As `ask`, with `reserve` tokens of the budget left free for what `call` adds.
@@ -328,7 +326,7 @@ fn compact(
         material.push_str(&format!("{who}: {}\n", head(text, share.saturating_sub(12))));
     }
     let request = [Message { role: Role::System, content: SUMMARIZE.into() }, Message { role: Role::User, content: material }];
-    let written = match model.complete(&request, &[], reply_tokens(profile)) {
+    let written = match events::model_call(model, &request, &[], reply_tokens(profile)) {
         Ok(reply) => {
             let text = head(without_thinking(&reply.text), sum_cap * 3).to_string();
             spent.push(reply);
@@ -442,7 +440,7 @@ mod tests {
         let big = gguf(100_000);
         let text = intro(&big, &dir, None, Some(&home));
         assert!(text.find("user-rule").unwrap() < text.find("project-rule").unwrap(), "{text}");
-        for part in ["\n/models - every model", "\n/exit - quit", RULES] {
+        for part in ["\n/model - pick", "\n/help - this list", RULES] {
             assert!(text.contains(part), "{part}");
         }
         std::fs::write(home.join("BRIBEY.md"), "u".repeat(20_000)).unwrap();
@@ -485,7 +483,8 @@ mod tests {
 
     #[test]
     fn budgets_per_route() {
-        assert_eq!(budget(&gguf(8192)), 8192 - 1200 - 200);
+        assert_eq!((reply_tokens(&gguf(8192)), budget(&gguf(8192))), (2048, 8192 - 2048 - 200));
+        assert_eq!((reply_tokens(&gguf(4096)), reply_tokens(&gguf(131_072))), (1200, REPLY_TOKENS));
         let mut capped = gguf(8192);
         capped.max_output_tokens = Some(500);
         assert_eq!((reply_tokens(&capped), budget(&capped)), (500, 8192 - 500 - 200));
@@ -581,8 +580,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn events(path: &Path) -> Vec<Value> {
-        std::fs::read_to_string(path).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    fn compactions(dir: &Path) -> (std::path::PathBuf, Vec<Value>) {
+        let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        let found = events::read(&file).into_iter().filter(|e| e["event"] == "compaction").collect();
+        (file, found)
     }
 
     #[cfg(unix)]
@@ -591,14 +592,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         for (reply, stage) in [(Ok("SECRET-notes"), "summary"), (Err("boom"), "fallback")] {
             let base = temp(&format!("event-{stage}"));
-            let log = base.join("sessions/events.jsonl");
-            EVENT_LOG.with(|p| *p.borrow_mut() = Some(log.clone()));
+            let dir = base.join("events");
+            let _log = events::start(&dir, "test", false, std::sync::Arc::new(|_: &str| None));
             let mut h = long_history();
             h[2].content.push_str("SECRET-history");
             let (mut m, mut s) = (fake(&[reply]), Summary::default());
             let p = gguf(3400);
             assert!(ask(&mut m, &p, &h, &mut s, "next").reply.is_ok());
-            let found = events(&log);
+            let (log, found) = compactions(&dir);
             assert_eq!(found.len(), 1, "{found:?}");
             let e = &found[0];
             let bytes = |from: usize| h[from..].iter().map(|m| m.content.len()).sum::<usize>();

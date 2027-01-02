@@ -123,6 +123,10 @@ pub trait Model {
     fn served_by(&self) -> Option<String> {
         None
     }
+    /// The calls of the last reply after the first (`Reply::tool_call`), when a server sent several. Taken once.
+    fn more_calls(&mut self) -> Vec<ToolCall> {
+        Vec::new()
+    }
     /// `tools` is empty when the caller wants plain text (for example `ask`).
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError>;
 }

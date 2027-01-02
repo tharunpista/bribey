@@ -1,6 +1,7 @@
 //! bribey-core: the kernel. It owns state, limits and outcomes. Models only propose actions.
 //! No network or process code lives here; I/O is behind the `Model` and `Tool` traits.
 
+pub mod events;
 pub mod kernel;
 pub mod limits;
 pub mod model;

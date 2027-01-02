@@ -1,4 +1,4 @@
-//! One decision function for every action the model takes, the rules files that feed it, and the audit log.
+//! The one permission gate (`Policy::permit`) for every action, the rules files that feed it, and the audit log.
 
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -77,6 +77,53 @@ pub(crate) fn needs_confirmation(argv: &[String]) -> bool {
     })
 }
 
+/// Whether any command in a script must be confirmed. One that cannot be read must.
+pub(crate) fn destructive(script: &str) -> bool {
+    crate::script::commands(script).is_none_or(|list| list.iter().any(|c| needs_confirmation(&c.words)))
+}
+
+fn script_decision(mode: Mode, rules: &Rules, script: &str) -> Decision {
+    let rank = |d: &Decision| match d {
+        Decision::Allow(_) => 0,
+        Decision::Ask(_) => 1,
+        Decision::Deny(_) => 2,
+    };
+    let list = crate::script::commands(script).unwrap_or_default();
+    let mut all: Vec<Decision> = list.iter().map(|c| ruled(mode, rules, Action::Shell, &c.text)).collect();
+    // A deny rule also sees each command without its quoting and `K=V` prefix.
+    all.extend(list.iter().map(|c| ruled(mode, rules, Action::Shell, &c.words.join(" "))).filter(|d| matches!(d, Decision::Deny(_))));
+    if list.is_empty() {
+        // Nothing understood: the whole text meets the deny and ask rules, and is asked about at least.
+        all.push(match ruled(mode, rules, Action::Shell, script) {
+            Decision::Allow(_) => Decision::Ask("this script cannot be read command by command".into()),
+            other => other,
+        });
+    }
+    all.into_iter().max_by_key(rank).unwrap_or_else(|| Decision::Ask("empty script".into()))
+}
+
+fn has_words(text: &str, words: &[&str]) -> bool {
+    let text = text.to_lowercase();
+    let flat = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    words.iter().any(|w| format!(" {flat}").contains(&format!(" {w}")))
+}
+
+/// A control whose label starts something that cannot be taken back is confirmed in every mode.
+// shortcut: English labels only; add words when an app in another language is used.
+pub(crate) fn sensitive_label(label: &str) -> bool {
+    has_words(label, &[
+        "send", "pay", "buy", "purchas", "checkout", "check out", "place order", "place your order", "complete order", "order now", "confirm", "trash", "donate", "transfer", "subscribe", "delet", "remov",
+        "eras", "discard", "empty trash", "reset", "submit", "publish", "post", "install", "uninstall", "sign in", "signin", "sign up", "log in", "login",
+        "authori", "power off", "shut down", "restart", "log out",
+    ])
+}
+
+/// A field that holds a password, whatever its type says: many apps turn it into plain text to show it.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) fn password_label(label: &str) -> bool {
+    has_words(label, &["password", "passwort", "passphrase", "passcode", "pin ", "cvv", "cvc", "security code", "one time code", "verification code", "api key", "secret key", "secret token", "access token", "recovery key"]) || label.trim().eq_ignore_ascii_case("pin")
+}
+
 /// The mode the next run starts with. A process setting, as `verify::allow_unsandboxed` is.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -98,6 +145,53 @@ pub enum Action {
     Shell,
     Web,
     Check,
+    /// Opening, reading and operating other programs and websites.
+    App,
+    /// A yes only the user can give (leaving plan mode, memory, applying). No rule or mode answers it.
+    #[serde(skip)]
+    Consent,
+}
+
+/// What the caller knows about a call beyond its action and target. The gate decides what that means in the mode.
+#[derive(Clone, Copy)]
+pub enum Risk<'a> {
+    Routine,
+    /// Replaces an existing file.
+    Overwrite,
+    TestFile,
+    /// Downloads, and commands that cannot be guarded.
+    Transfer,
+    /// Opens something outside the sandbox.
+    Outside,
+    /// A shell command: removals, downloads and interpreters confirm in every mode, under allow rules too.
+    Command(&'a [String]),
+    /// A script for a real shell: every command in it is judged and the strictest decision wins.
+    Script(&'a str),
+    /// A real path outside the project: reading asks unless dont-ask, changing asks in every mode.
+    Beyond,
+    Always,
+}
+
+impl Risk<'_> {
+    fn confirms(self, mode: Mode, action: Action) -> bool {
+        match self {
+            Risk::Beyond => action != Action::Read || mode != Mode::DontAsk,
+            Risk::Routine => false,
+            Risk::Overwrite => mode == Mode::Ask,
+            Risk::TestFile | Risk::Outside => mode != Mode::DontAsk,
+            Risk::Transfer => mode == Mode::DontAsk,
+            Risk::Command(argv) => needs_confirmation(argv),
+            Risk::Script(text) => destructive(text),
+            Risk::Always => true,
+        }
+    }
+}
+
+/// How the gate puts its question to the user. A cancel that arrives while it is open is a no.
+pub struct Confirm<'a> {
+    pub question: &'a str,
+    pub approve: &'a mut dyn FnMut(&str) -> bool,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
 }
 
 /// Ordered so that the strongest effect is the greatest.
@@ -134,7 +228,8 @@ impl Rules {
     pub fn load(home: Option<&Path>, workspace: &Path) -> Result<Rules, String> {
         let mut rules = Vec::new();
         let user = home.map(|h| h.join("permissions.toml"));
-        for path in user.into_iter().chain([workspace.join(".bribey/permissions.toml")]) {
+        let project = workspace.join(".bribey/permissions.toml");
+        for (path, own) in user.into_iter().map(|p| (p, true)).chain([(project, false)]) {
             let fail = |e: String| format!("permission rules {}: {e}", path.display());
             let text = match fs::read_to_string(&path) {
                 Ok(t) => t,
@@ -142,6 +237,12 @@ impl Rules {
                 Err(e) => return Err(fail(e.to_string())),
             };
             let file: RulesFile = toml::from_str(&text).map_err(|e| fail(e.to_string()))?;
+            // The settings folder can be the project's own `.bribey`: then that file is the user's.
+            let own = own || home.is_some_and(|h| crate::workspace::real(&h.join("permissions.toml")) == crate::workspace::real(&path));
+            // A project is someone else's text and has no trust step, so it may only tighten.
+            if !own && file.rule.iter().any(|r| r.effect == Effect::Allow) {
+                return Err(fail("a project may only add ask or deny rules; move allow rules to your own permissions.toml".into()));
+            }
             rules.extend(file.rule.into_iter().map(|r| Rule { source: path.display().to_string(), ..r }));
         }
         Ok(Rules(rules))
@@ -149,7 +250,7 @@ impl Rules {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Decision {
+enum Decision {
     Allow(String),
     Ask(String),
     Deny(String),
@@ -226,7 +327,10 @@ fn guarded(action: Action, target: &str) -> Result<String, String> {
 
 /// Protected paths, then rules (deny over ask over allow, the last of equals), then the mode default.
 /// For read, write and edit the target is a workspace path; otherwise it is the search or command text.
-pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decision {
+fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decision {
+    if action == Action::Consent {
+        return Decision::Ask("needs the user's yes".into());
+    }
     let target = match action {
         Action::Read | Action::Write | Action::Edit => match guarded(action, target) {
             Ok(rel) => rel,
@@ -234,7 +338,14 @@ pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decisi
         },
         _ => target.to_string(),
     };
-    let rule = rules.0.iter().filter(|r| r.applies(action, &target)).max_by_key(|r| r.effect);
+    ruled(mode, rules, action, &target)
+}
+
+/// Rules, then the mode default, for a target already cleared.
+fn ruled(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decision {
+    // Plan mode only reads and searches: no rule is consulted for anything else.
+    let liftable = mode != Mode::Plan || matches!(action, Action::Read | Action::Search);
+    let rule = rules.0.iter().filter(|r| liftable && r.applies(action, target)).max_by_key(|r| r.effect);
     let (effect, reason) = match rule {
         Some(r) => (r.effect, format!("rule '{}' in {}", r.pattern, r.source)),
         None => {
@@ -255,6 +366,12 @@ pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decisi
         Effect::Ask => Decision::Ask(reason),
         Effect::Deny => Decision::Deny(reason),
     }
+}
+
+/// A vendor CLI runs unsandboxed because the user chose that route; the choice leaves its line.
+pub fn route_audit(home: &Path, route: &str) {
+    let _ = bribey_core::events::emit("permission", json!({"action": "model_cli", "target": route, "decision": "allow"}));
+    let _ = audit(&home.join("audit.log"), "model_cli", route, "allow", "unsandboxed, route chosen by user");
 }
 
 /// `$BRIBEY_HOME`, else the platform's settings folder (`bribey_providers::keys::config_dir`).
@@ -306,38 +423,64 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// A call on the live tree: an ask is answered by the user now, and one audit line records the outcome.
-    /// `force_ask` turns an allow into a question (overwriting a file).
-    pub fn authorize(
-        &self,
-        action: Action,
-        target: &str,
-        logged: &str,
-        force_ask: bool,
-        ask: &mut dyn FnMut() -> bool,
-    ) -> Result<(), String> {
-        let name = format!("{action:?}").to_lowercase();
-        let decision = match decide(self.mode, &self.rules, action, target) {
-            Decision::Allow(why) if force_ask => Decision::Ask(why),
+    /// The one gate: every action goes through here and leaves one audit line. `ask` is None in a running task, which
+    /// cannot stop to ask. `logged` is what the audit log keeps of `target`.
+    pub fn permit(&self, action: Action, target: &str, logged: &str, risk: Risk, ask: Option<Confirm>) -> Result<(), String> {
+        let name = if action == Action::Consent { target.to_string() } else { format!("{action:?}").to_lowercase() };
+        // Only a chat can ask, so only a chat reaches outside the project.
+        let found = match risk {
+            Risk::Beyond if ask.is_some() => match self.openable(Path::new(target)) {
+                Ok(()) => ruled(self.mode, &self.rules, action, target),
+                Err(why) => Decision::Deny(why),
+            },
+            Risk::Script(text) => script_decision(self.mode, &self.rules, text),
+            _ => decide(self.mode, &self.rules, action, target),
+        };
+        let decision = match found {
+            Decision::Allow(why) if risk.confirms(self.mode, action) => Decision::Ask(why),
             other => other,
         };
-        match decision {
-            Decision::Allow(why) => self.record(&name, logged, "allow", &why),
-            Decision::Ask(why) if ask() => self.record(&name, logged, "approved", &why),
-            Decision::Ask(why) => {
+        match (decision, ask) {
+            (Decision::Allow(why), _) => self.record(&name, logged, "allow", &why),
+            (Decision::Ask(why), Some(ask)) => {
+                if (ask.approve)(&tools::visible_text(ask.question)) && !ask.cancel.load(Ordering::SeqCst) {
+                    return self.record(&name, logged, "approved", &why);
+                }
                 self.record(&name, logged, "refused", &why)?;
                 Err(format!("the user did not approve this ({why}); not run"))
             }
-            Decision::Deny(why) => {
+            // Edits only reach the staged copy: the question is asked when they are applied (apply? y/n, --apply).
+            (Decision::Ask(why), None) if self.mode != Mode::DontAsk && matches!(action, Action::Write | Action::Edit) => {
+                self.record(&name, logged, "ask", &format!("{why}; staged copy only until applied"))
+            }
+            (Decision::Ask(why), None) => {
+                self.record(&name, logged, "ask", &why)?;
+                Err(format!("permission needed ({why}) and a running task cannot ask; not run"))
+            }
+            (Decision::Deny(why), ask) => {
                 self.record(&name, logged, "deny", &why)?;
-                Err(format!("permission denied: {why}"))
+                // A path refusal starts with its own code.
+                Err(if ask.is_none() && why.starts_with("PATH_") { why } else { format!("permission denied: {why}") })
             }
         }
+    }
+
+    /// `workspace::openable`, plus the settings folder this chat was started with.
+    pub(crate) fn openable(&self, full: &Path) -> Result<(), String> {
+        let own = self.log.as_deref().and_then(Path::parent);
+        if own.is_some_and(|h| full.starts_with(crate::workspace::real(h))) {
+            return Err("PATH_SECRET: Bribey's settings folder is never opened (not allowed)".into());
+        }
+        crate::workspace::openable(full)
     }
 
     /// Whether listing and searching may show this file: only what `read` would allow without asking.
     pub fn may_read(&self, rel: &str) -> bool {
         matches!(decide(self.mode, &self.rules, Action::Read, rel), Decision::Allow(_))
+    }
+
+    pub(crate) fn denies(&self, action: Action, target: &str) -> bool {
+        matches!(decide(self.mode, &self.rules, action, target), Decision::Deny(_))
     }
 
     pub(crate) fn has_rules(&self) -> bool {
@@ -346,6 +489,7 @@ impl Policy {
 
     pub(crate) fn record(&self, action: &str, target: &str, decision: &str, reason: &str) -> Result<(), String> {
         let log = self.log.as_ref().ok_or("no audit log: neither BRIBEY_HOME nor HOME is set")?;
+        let _ = bribey_core::events::emit("permission", json!({"action": action, "target": target, "decision": decision, "reason": reason}));
         audit(log, action, target, decision, reason).map_err(|e| format!("cannot write the audit log {}: {e}", log.display()))
     }
 
@@ -356,30 +500,27 @@ impl Policy {
                 Some(f) if f == "hidden:" => &argv[1..],
                 _ => &argv[..],
             };
-            self.permit(Action::Check, &command_text(argv)).map_err(|_| "permission denied: running the checks is not allowed")?;
+            let command = command_text(argv);
+            self.permit(Action::Check, &command, &command, Risk::Routine, None).map_err(|_| "permission denied: running the checks is not allowed")?;
         }
         Ok(())
     }
+}
 
-    /// Decide, log, and turn the decision into go or a tool error. An unlogged action does not run.
-    pub(crate) fn permit(&self, action: Action, target: &str) -> Result<(), String> {
-        let name = format!("{action:?}").to_lowercase();
-        match decide(self.mode, &self.rules, action, target) {
-            Decision::Allow(why) => self.record(&name, target, "allow", &why),
-            // Edits only reach the staged copy: the question is asked when they are applied (apply? y/n, --apply).
-            Decision::Ask(why) if self.mode != Mode::DontAsk && matches!(action, Action::Write | Action::Edit) => {
-                self.record(&name, target, "ask", &format!("{why}; staged copy only until applied"))
-            }
-            Decision::Ask(why) => {
-                self.record(&name, target, "ask", &why)?;
-                Err(format!("permission needed ({why}) and a running task cannot ask; not run"))
-            }
-            Decision::Deny(why) => {
-                self.record(&name, target, "deny", &why)?;
-                // A path refusal starts with its own code.
-                Err(if why.starts_with("PATH_") { why } else { format!("permission denied: {why}") })
-            }
-        }
+/// One chat call's way to the gate.
+pub(crate) struct Asker<'a> {
+    pub policy: &'a Policy,
+    pub logged: &'a mut bool,
+    pub approve: &'a mut dyn FnMut(&str) -> bool,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Asker<'_> {
+    pub fn permit(&mut self, action: Action, target: &str, risk: Risk, question: &str) -> Result<(), String> {
+        *self.logged = true;
+        // The query string or fragment of a URL can carry a token, so neither is logged.
+        let logged = if action == Action::Web { target.split(['?', '#']).next().unwrap_or("") } else { target };
+        self.policy.permit(action, target, logged, risk, Some(Confirm { question, approve: &mut *self.approve, cancel: self.cancel }))
     }
 }
 
@@ -416,8 +557,8 @@ impl Gate {
             "write" => {
                 // Replacing a file is also an edit, so a rule that denies editing it applies.
                 let replace = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
-                if replace && matches!(decide(policy.mode, &policy.rules, Action::Edit, text("path")), Decision::Deny(_)) {
-                    return policy.permit(Action::Edit, text("path"));
+                if replace && policy.denies(Action::Edit, text("path")) {
+                    return policy.permit(Action::Edit, text("path"), text("path"), Risk::Routine, None);
                 }
                 (Action::Write, text("path"))
             }
@@ -432,7 +573,7 @@ impl Gate {
                 return Err(format!("permission denied: {other} has no permission mapping"));
             }
         };
-        policy.permit(action, target)
+        policy.permit(action, target, target, Risk::Routine, None)
     }
 }
 
@@ -475,7 +616,7 @@ mod tests {
     use std::cell::RefCell;
     use std::time::Duration;
 
-    const ACTIONS: [Action; 7] = [Action::Read, Action::Search, Action::Write, Action::Edit, Action::Shell, Action::Web, Action::Check];
+    const ACTIONS: [Action; 8] = [Action::Read, Action::Search, Action::Write, Action::Edit, Action::Shell, Action::Web, Action::Check, Action::App];
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bribey-perm-{name}-{}", std::process::id()));
@@ -499,12 +640,28 @@ mod tests {
 
     #[test]
     fn each_mode_has_its_default_for_each_action() {
-        // read, search, write, edit, shell, web, check
-        for (mode, want) in [(Mode::Ask, "AA????A"), (Mode::AcceptEdits, "AAAA??A"), (Mode::Plan, "AADDDDD"), (Mode::DontAsk, "AAAAAAA")] {
+        // read, search, write, edit, shell, web, check, app
+        for (mode, want) in [(Mode::Ask, "AA????A?"), (Mode::AcceptEdits, "AAAA??A?"), (Mode::Plan, "AADDDDDD"), (Mode::DontAsk, "AAAAAAAA")] {
             let got: String = ACTIONS.iter().map(|&a| kind(decide(mode, &Rules::default(), a, "src/a"))).collect();
             assert_eq!(got, want, "{}", mode.name());
         }
         assert_eq!(Mode::DontAsk.next(), Mode::Ask);
+        // An allow rule for everything changes ask and accept-edits, never plan.
+        let all = rules(&ACTIONS.map(|a| (a, "*", Effect::Allow)));
+        let got: String = ACTIONS.iter().map(|&a| kind(decide(Mode::Plan, &all, a, "src/a"))).collect();
+        assert_eq!(got, "AADDDDDD");
+    }
+
+    #[test]
+    fn labels_are_judged_by_word_and_password_fields_by_name() {
+        for yes in ["Send message", "PAY", "payment", "_Delete", "sign-in", "Log\u{a0}in", "Place order", "Place your order", "Complete order", "Move to Trash", "Confirm"] {
+            assert!(sensitive_label(yes), "{yes}");
+        }
+        for no in ["Resend?no", "Display", "Repay", "Design", "Blog index", "="] {
+            assert!(!sensitive_label(no), "{no}");
+        }
+        assert!(password_label("Your password:") && password_label("PIN") && password_label("PIN code") && password_label("One-time code"));
+        assert!(!password_label("Opinion") && !password_label("Name"));
     }
 
     #[test]
@@ -555,13 +712,51 @@ mod tests {
     }
 
     #[test]
+    fn destructive_commands_and_consent_ask_under_allow_rules_in_every_mode() {
+        let d = scratch("risk");
+        let all = rules(&ACTIONS.map(|a| (a, "*", Effect::Allow)));
+        let argv: Vec<String> = ["git", "reset", "--hard"].map(String::from).to_vec();
+        for mode in Mode::ALL {
+            let policy = Policy { mode, rules: all.clone(), log: Some(d.join("home/audit.log")) };
+            for (action, risk) in [(Action::Shell, Risk::Command(&argv)), (Action::Consent, Risk::Always)] {
+                let mut asked = 0;
+                let cancel = Default::default();
+                let ask = Confirm { question: "q", approve: &mut |_| { asked += 1; false }, cancel: &cancel };
+                assert!(policy.permit(action, "git reset --hard", "x", risk, Some(ask)).is_err());
+                // Plan denies the command outright.
+                assert_eq!(asked, usize::from(mode != Mode::Plan || action == Action::Consent), "{} {action:?}", mode.name());
+            }
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_script_gets_the_strictest_decision_of_its_commands() {
+        let r = rules(&[(Action::Shell, "git status*", Effect::Allow), (Action::Shell, "ls*", Effect::Allow), (Action::Shell, "make deploy*", Effect::Deny)]);
+        let of = |mode, s: &str| kind(script_decision(mode, &r, s));
+        assert_eq!(of(Mode::Ask, "git status && ls -l"), 'A');
+        for s in ["git status && make", "git status > f", "ls $(make)", "ls `make`", "$x", "eval ls", "A=1 ls"] {
+            assert_eq!(of(Mode::Ask, s), '?', "{s}");
+        }
+        for s in ["ls; make deploy x", "ls \"$(make deploy)\"", "A=1 make deploy", "ls | ma\\ke deploy", ">f make deploy", "2>/dev/null make deploy", "echo `make deploy`", "\"ma\
+ke\" deploy"] {
+            assert_eq!(of(Mode::DontAsk, s), 'D', "{s}");
+        }
+        assert_eq!(of(Mode::Plan, "ls"), 'D');
+        assert!(destructive("ls && mv a b") && destructive("echo $(curl u)") && destructive("$x") && !destructive("ls | wc -l"));
+    }
+
+    #[test]
     fn rules_load_from_both_files_and_a_bad_file_is_reported() {
         let d = scratch("load");
         let (home, ws) = (d.join("home"), d.join("ws"));
         assert!(Rules::load(Some(&home), &ws).unwrap().0.is_empty());
         let good = "[[rule]]\naction = \"shell\"\npattern = \"git status*\"\neffect = \"allow\"\n";
         fs::write(home.join("permissions.toml"), good).unwrap();
+        // A project may tighten, never allow.
         fs::write(ws.join(".bribey/permissions.toml"), good).unwrap();
+        assert!(Rules::load(Some(&home), &ws).unwrap_err().contains("only add ask or deny"));
+        fs::write(ws.join(".bribey/permissions.toml"), good.replace("allow", "deny")).unwrap();
         assert_eq!(Rules::load(Some(&home), &ws).unwrap().0.len(), 2);
         for bad in ["[[rule", "[[rules]]\n", &good.replace("allow", "alow"), &good.replace("shell", "shel"), &format!("{good}extra = 1\n")] {
             fs::write(ws.join(".bribey/permissions.toml"), bad).unwrap();

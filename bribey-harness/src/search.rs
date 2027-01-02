@@ -17,7 +17,7 @@ use std::time::Duration;
 use bribey_core::ToolSpec;
 use serde_json::{json, Value};
 
-use crate::permission::{Action, Policy};
+use crate::permission::{Action, Confirm, Policy, Risk};
 
 const NOT_SET: &str = "no search endpoint configured";
 const MAX_OUTPUT_BYTES: usize = 8000;
@@ -109,8 +109,7 @@ fn run_at(
     target.set_query(None);
     let logged = format!("query {chars} chars");
     let question = format!("search the web at {} for: {query}?", target.host_str().unwrap_or("?"));
-    let mut ask = || approve(&question) && !cancel.load(Ordering::SeqCst);
-    policy.authorize(Action::Web, target.as_str(), &logged, false, &mut ask)?;
+    policy.permit(Action::Web, target.as_str(), &logged, Risk::Routine, Some(Confirm { question: &question, approve, cancel }))?;
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }

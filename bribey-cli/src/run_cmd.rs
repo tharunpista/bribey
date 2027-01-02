@@ -239,7 +239,7 @@ impl Model for Watched<'_> {
     }
 }
 
-/// One run through the harness, for `bribey run` and the terminal's `/task`. Prints nothing itself; the second
+/// One run through the harness, for `bribey run`. Prints nothing itself; the second
 /// value is a non-fatal ledger warning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute(
@@ -253,6 +253,11 @@ pub(crate) fn execute(
     ask: Option<Ask>,
     checkpoint: Option<String>,
 ) -> Result<(TaskReport, Option<String>), String> {
+    if matches!(profile.wire, bribey_providers::Wire::ClaudeCli | bribey_providers::Wire::CodexCli | bribey_providers::Wire::GenericCli) {
+        if let Some(home) = bribey_harness::permission::home() {
+            bribey_harness::permission::route_audit(&home, &profile.name);
+        }
+    }
     if args.require_sandbox && bribey_harness::verify::sandbox_mode() == "none" {
         return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp, or macOS with sandbox-exec), and --require-sandbox was given", std::env::consts::OS));
     }
@@ -281,6 +286,8 @@ pub(crate) fn execute(
             }),
         }
     });
+    let home = bribey_harness::permission::home();
+    let _events = crate::memory::open_events(home.as_deref(), &args.workspace, &profile);
     let mut model = ProviderModel::for_actions(profile, Duration::from_secs(600));
     model.cancel = Some(cancel.clone());
     let available = skills::load_dir(&args.skills_dir).unwrap_or_default();
@@ -323,6 +330,9 @@ pub(crate) fn execute(
     let mut watched = Watched { model, started: false, progress, plan: String::new(), log, sent: Vec::new() };
     let store = checkpoint.map(|name| EditStore::open(&name, &spec.source, spec.apply)).transpose()?;
     let mut report = bribey_harness::run::run_task_limited(&spec, &mut watched, &available, approver, subagents, None, ask, store)?;
+    if !report.applied.is_empty() {
+        let _ = bribey_core::events::emit("changed", json!({"files": report.applied}));
+    }
     // Not fatal: the run may already be applied, so its summary must still be shown.
     let mut warnings = report.hook_errors.clone();
     if let Some(dir)=memory {

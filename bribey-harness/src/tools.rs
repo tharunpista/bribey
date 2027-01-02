@@ -1,5 +1,6 @@
 //! The model's tools. Each one checks its own path and budget. Errors come back as observations, never panics.
 
+use crate::find;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -14,9 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bribey_core::{Tool, ToolSpec};
 use regex::{Regex, RegexBuilder};
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 
-use crate::permission::{Action, Mode, Policy, Rules};
+use crate::permission::{Action, Confirm, Asker, Mode, Policy, Risk, Rules};
 use crate::plugins::{PluginTool, Plugins};
 use crate::verify::{checks_pass, failed_tests, in_scope, is_test_path, redact, run_checks, CheckResult, Contract};
 use crate::workspace::{external, safe_rel, Snapshot};
@@ -150,16 +152,16 @@ pub fn registry() -> Vec<ToolSpec> {
         schema: json!({"type": "object", "properties": properties, "required": required}),
     };
     vec![
-        spec("read", "Show a file with line numbers, from line offset, at most limit lines. A .png, .jpg or .webp gives the image (or IMAGE_NOT_SUPPORTED with its size and colours).", json!({"path": text, "offset": int, "limit": int}), &["path"]),
+        spec("read", "Show a file (any path; ~/ works) with line numbers, from line offset, at most limit lines. A .png, .jpg or .webp gives the image (or IMAGE_NOT_SUPPORTED with its size and colours).", json!({"path": text, "offset": int, "limit": int}), &["path"]),
         spec("list", "Tree of a folder, to the given depth (1 to 6).", json!({"path": text, "depth": int}), &[]),
-        spec("glob", "Find files by name pattern: *, ?, **. To locate relevant files use pattern * and focus words such as login form. Ranked paths are suggestions.", json!({"pattern": text, "focus": text}), &["pattern"]),
+        spec("glob", "Find files in one call. pattern: a glob (*, ?, **), or just words from the name or the content, partial or misspelled; ranked, best first, with the start of a clear winner. Do not list everything first.", json!({"pattern": text, "focus": text}), &["pattern"]),
         spec("grep", "Search file contents with a regex. context: lines around each match (0 to 5).", json!({"pattern": text, "path": text, "ignore_case": flag, "context": int}), &["pattern"]),
         spec("find_symbol", "Where an identifier is defined.", json!({"name": text}), &["name"]),
         spec("find_references", "Every use of an identifier.", json!({"name": text}), &["name"]),
         spec("edit", "Replace the one exact occurrence of old with new.", json!({"path": text, "old": text, "new": text}), &["path", "old", "new"]),
         spec("multi_edit", "Several exact replacements in one file, all or none. edits: [{old, new}], applied in order, at most 20; each old must occur exactly once.", json!({"path": text, "edits": {"type": "array", "items": {"type": "object", "properties": {"old": text, "new": text}, "required": ["old", "new"]}}}), &["path", "edits"]),
-        spec("write", "Create a file. Replacing an existing one needs overwrite true.", json!({"path": text, "content": text, "overwrite": flag}), &["path", "content"]),
-        spec("shell", crate::winshell::description(crate::winshell::unconfined()), json!({"command": text, "argv": {"type": "array", "items": {"type": "string"}}, "background": flag}), &[]),
+        spec("write", "Create a file (any path; ~/ works). Replacing an existing one needs overwrite true.", json!({"path": text, "content": text, "overwrite": flag}), &["path", "content"]),
+        spec("shell", shell_description(), json!({"command": text, "argv": {"type": "array", "items": {"type": "string"}}, "background": flag, "timeout": int}), &[]),
         spec("shell_output", "A page of a background job's output, and whether it still runs.", json!({"job": int, "offset": int, "limit": int}), &["job"]),
         spec("shell_stop", "Stop a background job.", json!({"job": int}), &["job"]),
         spec("fetch", "Get a text page over https. Redirects are not followed.", json!({"url": text}), &["url"]),
@@ -169,14 +171,17 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("finish", bribey_core::kernel::FINISH_DESCRIPTION, bribey_core::kernel::finish_schema()["properties"].clone(), &[]),
         spec("ask_user", "Ask the user one question instead of guessing; the answer comes from the user. question: at most 300 characters. choices: optional, at most 4 of at most 80 characters.", json!({"question": text, "choices": {"type": "array", "items": {"type": "string"}}}), &["question"]),
         spec("todo", "Your task list for multi-step work. Each call replaces the whole list. items: [{text, status: pending|doing|done}].", json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": text, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text", "status"]}}}), &["items"]),
+        spec("open", "Open something on the user's computer with its default program. target: words from an installed app's name, an https:// address (in the user's own browser; to use a website yourself take browser_web), or a file or folder path. If several apps match you get the list.", json!({"target": text}), &["target"]),
+        crate::desktop::spec(),
+        crate::browser::web_spec(),
         spec("enter_plan_mode", "Plan first: only read tools until the user lets you leave. plan: short, at most 4000 bytes.", json!({"plan": text}), &["plan"]),
-        spec("exit_plan_mode", "Ask the user to leave plan mode and allow changes.", json!({}), &[]),
+        spec("exit_plan_mode", "Ask the user to leave plan mode. Give your plan first; call this only when the user wants it carried out.", json!({}), &[]),
         spec("task", "Give a read-only subagent one research job; returns only its answer. It sees nothing but prompt. max_steps: 1 to 12.", json!({"prompt": text, "max_steps": int}), &["prompt"]),
-    ].into_iter().chain(crate::search::spec()).collect()
+    ].into_iter().chain(crate::search::spec()).chain([crate::web_read::spec()]).collect()
 }
 
 /// Names that were replaced, each with the one to use now.
-pub const RENAMED: [(&str, &str); 3] = [("search", "grep"), ("create_file", "write"), ("list_dir", "list")];
+pub const RENAMED: [(&str, &str); 4] = [("search", "grep"), ("create_file", "write"), ("list_dir", "list"), ("open_app", "open")];
 
 /// Why a call by this name cannot run here; None when the context has the tool.
 pub fn refusal(name: &str, context: Context) -> Option<String> {
@@ -186,7 +191,7 @@ pub fn refusal(name: &str, context: Context) -> Option<String> {
     match (context, name) {
         (Context::Chat, "finish") => Some(format!("{name} is only available in a coding run")),
         // A command could read the task's protected files in the staged copy.
-        (Context::Task, "shell" | "shell_output" | "shell_stop" | "fetch" | "web_search") => Some(format!("{name} is not available in a coding run")),
+        (Context::Task, "shell" | "shell_output" | "shell_stop" | "fetch" | "web_search" | "web_read" | "open" | "desktop" | "browser_web") => Some(format!("{name} is not available in a coding run")),
         (Context::Task, "enter_plan_mode" | "exit_plan_mode" | "task") => Some(format!("{name} is not available in a coding run")),
         _ => None,
     }
@@ -413,12 +418,12 @@ impl Tool for GlobTool {
     }
     fn run(&mut self, args: &Value) -> Result<String, String> {
         let env = self.0.borrow();
-        glob(&env.root, args, &|rel| !env.contract.is_protected(rel), &AtomicBool::new(false))
+        glob(&env.root, args, &|rel| !env.contract.is_protected(rel), &AtomicBool::new(false)).map(|(hits, _)| hits)
     }
 }
 
 /// `may` says which files can be shown: rules in the chat, the contract in a coding run.
-fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<(String, Option<String>), String> {
     let mut pattern = arg(args, "pattern")?.to_string();
     let (mut base, mut start, mut prefix) = (root.to_path_buf(), String::new(), String::new());
     if Path::new(&pattern).is_absolute() {
@@ -438,36 +443,35 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     let (files, cut) = walk_files(&base, &start, cancel)?;
     let outside = !prefix.is_empty();
     let matches = files
-        .into_iter()
+        .iter()
         .filter(|f| outside || may(f))
         .map(|f| format!("{prefix}{f}"))
         .filter(|f| matcher.is_match(f));
-    let terms: Vec<_> = args["focus"].as_str().unwrap_or("")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty()).take(12).map(str::to_lowercase).collect();
-    let mut hits: Vec<String> = if terms.is_empty() {
-        matches.take(MAX_DIR_ENTRIES + 1).collect()
+    let query = args["focus"].as_str().unwrap_or("");
+    let mut hits: Vec<String> = if find::terms(query).is_empty() {
+        matches.clone().take(MAX_DIR_ENTRIES + 1).collect()
     } else {
-        let mut ranked: Vec<_> = matches.filter_map(|path| {
-            let lower = path.to_lowercase();
-            let file = lower.rsplit('/').next().unwrap_or_default();
-            let score: usize = terms.iter().map(|term| {
-                if file.split('.').next() == Some(term.as_str()) { 8 }
-                else if file.contains(term) { 4 }
-                else { usize::from(lower.contains(term)) }
-            }).sum();
-            (score > 0).then_some((std::cmp::Reverse(score), path.matches('/').count(), path))
-        }).collect();
-        ranked.sort_unstable();
-        ranked.into_iter().take(MAX_DIR_ENTRIES + 1).map(|(_, _, p)| p).collect()
+        Vec::new()
     };
+    // Words, not a pattern that names files: rank by them.
+    let words = if !query.is_empty() { query } else if hits.is_empty() && !pattern.contains(['*', '?']) { &pattern } else { "" };
+    let mut top = None;
+    if !find::terms(words).is_empty() {
+        let all = if query.is_empty() { files.iter().filter(|f| outside || may(f)).map(|f| format!("{prefix}{f}")).collect() } else { matches.collect() };
+        let file = |p: &str| checked_file(&base, p.strip_prefix(&prefix).unwrap_or(p)).ok();
+        let modified = |p: &str| file(p).and_then(|(_, m)| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+        let text = |p: &str| file(p).filter(|(_, m)| m.len() <= MAX_GREP_BYTES).and_then(|(f, _)| fs::read_to_string(f).ok());
+        let ranked = find::rank(all, words, &modified, &text, cancel);
+        top = find::winner(&ranked, words).map(String::from);
+        hits = ranked.into_iter().map(|h| h.path).collect();
+    }
     if hits.len() > MAX_DIR_ENTRIES {
         hits[MAX_DIR_ENTRIES] = "[more files omitted]".into();
     }
     if cut {
         hits.push("[too many files: not all were looked at]".into());
     }
-    Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
+    Ok((if hits.is_empty() { "no matches".into() } else { hits.join("\n") }, top))
 }
 
 /// An allowed folder as the model should write it: forward slashes, one at the end.
@@ -664,12 +668,14 @@ fn exists_error(rel: &str) -> String {
 }
 
 const MAX_DIR_ENTRIES: usize = 200;
+/// How much of a clearly matching file `glob` shows.
+const PREVIEW_BYTES: usize = 2000;
 const MAX_DEPTH: u64 = 6;
 const MAX_FILES: usize = 20_000;
 
 /// Visible entries of one folder as (path, is folder), sorted. Symlinks, secret names, build folders and
 /// `.bribey` are left out.
-fn entries(root: &Path, rel: &str) -> std::io::Result<Vec<(String, bool)>> {
+pub(crate) fn entries(root: &Path, rel: &str) -> std::io::Result<Vec<(String, bool)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(root.join(rel))? {
         let entry = entry?;
@@ -678,8 +684,10 @@ fn entries(root: &Path, rel: &str) -> std::io::Result<Vec<(String, bool)>> {
         if kind.is_symlink() || name.eq_ignore_ascii_case(".bribey") || !(kind.is_dir() || kind.is_file()) {
             continue;
         }
+        // Only folders and dot files can be credential stores; checking every file would cost a lookup each.
+        let guarded = kind.is_dir() || name.starts_with('.');
         let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        if safe_rel(&child).is_ok() {
+        if safe_rel(&child).is_ok() && !(guarded && crate::workspace::credential(&root.join(&child))) {
             out.push((child, kind.is_dir()));
         }
     }
@@ -690,6 +698,9 @@ fn entries(root: &Path, rel: &str) -> std::io::Result<Vec<(String, bool)>> {
 /// Every visible file under `start`, without reading any of them. True when the list was cut short.
 fn walk_files(root: &Path, start: &str, cancel: &AtomicBool) -> Result<(Vec<String>, bool), String> {
     checked(root, start)?;
+    if crate::workspace::credential(&root.join(start)) {
+        return Err(format!("PATH_SECRET: {start:?} holds keys or settings and is never opened (not allowed)"));
+    }
     let mut files = Vec::new();
     let mut folders = vec![start.to_string()];
     while let Some(folder) = folders.pop() {
@@ -879,7 +890,8 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     // Git does not take the `\\?\` form that `canonicalize` returns on Windows.
     #[cfg(windows)]
     let root = &PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(["--git-dir=.git", "--work-tree=.", "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false"])
@@ -888,7 +900,14 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         .env_remove("GIT_EXTERNAL_DIFF")
         .env("GIT_OPTIONAL_LOCKS", "0") // otherwise status rewrites the index
         .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    // It reads the model's project, so it runs confined; the user's global config is outside what it may open.
+    #[cfg(target_os = "linux")]
+    {
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("XDG_CONFIG_HOME", "/dev/null");
+        crate::sandbox::confine(&mut command, root).map_err(|e| format!("cannot sandbox git: {e}"))?;
+    }
+    let out = command
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     // `config --get-regexp` exits 1 when nothing matches.
@@ -1020,7 +1039,7 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
         Box::new(TodoTool),
         Box::new(AskUserTool(None)),
     ];
-    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search", "enter_plan_mode", "exit_plan_mode", "task"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
+    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search", "web_read", "open", "desktop", "browser_web", "enter_plan_mode", "exit_plan_mode", "task"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
         tools.push(Box::new(Refused(name)));
     }
     tools
@@ -1028,7 +1047,8 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
 
 /// Tools for the chat, which works on the real project: every call goes through `Policy::authorize`.
 pub struct ChatTools {
-    private_navigation: bool,
+    /// The project as it was before this turn's first change, for /undo and to know what to check.
+    before: Option<(crate::workspace::Snapshot, PathBuf)>,
     env: Shared,
     policy: Policy,
     /// Whether the current call has its audit line.
@@ -1043,6 +1063,10 @@ pub struct ChatTools {
     no_check: String,
     /// A subagent's tools: read only, whatever the mode says.
     subagent: bool,
+    /// Where the last script ended.
+    cwd: Option<PathBuf>,
+    /// The user's home folder, searched by name when `glob` finds nothing in the project. Only the interactive chat sets it.
+    search_home: Option<PathBuf>,
     /// The trusted plugins of this project and user.
     plugins: Rc<Plugins>,
 }
@@ -1078,7 +1102,7 @@ static FROZEN: Mutex<BTreeMap<PathBuf, Result<Tests, String>>> = Mutex::new(BTre
 fn test_rule(root: &Path, checks: &[Vec<String>]) -> Contract {
     let words = checks.iter().flatten().flat_map(|a| a.split_whitespace());
     let mut protected: Vec<String> = words.filter_map(|w| safe_rel(w).ok()).filter(|w| !root.join(w).is_dir()).collect();
-    // The files that define what a runner runs, which `/task` keeps read-only.
+    // The files that define what a runner runs, which `bribey run` keeps read-only.
     for (runner, file) in [("cargo", "Cargo.toml"), ("npm", "package.json"), ("python3", "pyproject.toml"), ("pytest", "pyproject.toml")] {
         if checks.iter().flatten().any(|a| a == runner) {
             protected.push(file.into());
@@ -1197,6 +1221,24 @@ fn glob_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| e.to_string())
 }
 
+fn shell_description() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Run a bash script (pipes, &&, redirects, variables, globs; cd is kept) in a sandbox with no network. timeout: seconds, at most 600. background: return a job number at once."
+    } else {
+        crate::winshell::description(crate::winshell::unconfined())
+    }
+}
+
+/// The line that reports the folder a script ended in.
+const CWD_MARK: &str = "\n\u{1e}cwd:";
+
+/// The script as bash runs it: in the kept folder, reporting the folder it ends in.
+fn bash(script: &str, cwd: &Path, report: bool) -> Result<Vec<String>, String> {
+    let dir = shlex::try_quote(cwd.to_str().ok_or("the folder name is not valid text")?).map_err(|e| e.to_string())?;
+    let trap = if report { "trap 'printf \"\\n\\036cwd:%s\\n\" \"$PWD\"' EXIT\n" } else { "" };
+    Ok(["/bin/bash", "--noprofile", "--norc", "-c", &format!("cd -- {dir} || exit 1\n{trap}{script}")].map(String::from).to_vec())
+}
+
 /// The command as argv, from either form.
 fn command_argv(args: &Value) -> Result<Vec<String>, String> {
     let argv: Vec<String> = match args.get("argv").and_then(Value::as_array) {
@@ -1207,7 +1249,7 @@ fn command_argv(args: &Value) -> Result<Vec<String>, String> {
         return Err("empty command".into());
     }
     if let Some(op) = argv.iter().find(|a| OPERATORS.contains(&a.as_str())) {
-        return Err(format!("there is no shell, so '{op}' does not work; run one command per call"));
+        return Err(format!("argv runs no shell, so there is no shell meaning for '{op}'; send the line as command instead"));
     }
     Ok(argv)
 }
@@ -1226,15 +1268,20 @@ fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, ..] = v.octets();
+            let c = v.octets()[2];
             !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_broadcast() || v.is_multicast())
                 && a != 0
+                && a < 240
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (b == 18 || b == 19))
                 && !(a == 100 && (64..128).contains(&b))
         }
         IpAddr::V6(v) => match v.to_ipv4_mapped() {
             Some(v4) => public_ip(IpAddr::V4(v4)),
             None => {
                 let first = v.segments()[0];
-                !(v.is_loopback() || v.is_unspecified() || v.is_multicast()) && (first & 0xfe00) != 0xfc00 && (first & 0xffc0) != 0xfe80
+                // 6to4 and NAT64 carry an IPv4 address inside; neither is needed to read a page.
+                first != 0x2002 && first != 0x64 && !(v.is_loopback() || v.is_unspecified() || v.is_multicast()) && (first & 0xfe00) != 0xfc00 && (first & 0xffc0) != 0xfe80
             }
         },
     }
@@ -1250,7 +1297,7 @@ fn public_addresses(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
 }
 
 // shortcut: Esc does not close a fetch in progress; it ends within FETCH_TIMEOUT and its answer is dropped.
-fn fetch(url: &url::Url) -> Result<String, String> {
+pub(crate) fn fetch(url: &url::Url) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(FETCH_TIMEOUT).resolver(public_addresses).build();
     let response = agent.get(url.as_str()).call().map_err(|e| match e {
         ureq::Error::Status(code, _) => format!("HTTP {code}"),
@@ -1282,23 +1329,23 @@ impl ChatTools {
     /// `home` holds the user's rules and the audit log. A project that contains the home folder is refused, so
     /// that reading without asking can never mean reading the whole account.
     pub fn new(root: &Path, mode: Mode, home: Option<&Path>) -> Result<ChatTools, String> {
-        Self::init(root, mode, home, true)
-    }
-
-    fn init(root: &Path, mode: Mode, home: Option<&Path>, extensions: bool) -> Result<ChatTools, String> {
         let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        // A drive root (`/` on Windows is the root of the current drive) has no parent; it is refused like a root on Unix.
+        // The home folder is a project like any other; a drive root or a folder above home is not.
         let at_root = root.parent().is_none();
-        if at_root || bribey_providers::keys::user_home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h.starts_with(&root)) {
-            return Err("tools are off in your home folder, above it, or in a drive root; choose a project with /project PATH".into());
+        if at_root || bribey_providers::keys::user_home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h != root && h.starts_with(&root)) {
+            return Err("tools are off above your home folder and in a drive root; choose a project with /project PATH".into());
         }
         let policy = Policy { mode, rules: Rules::load(home, &root)?, log: home.map(|h| h.join("audit.log")) };
         let contract = Contract { allow_new_files: true, ..Default::default() };
         let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: crate::lint::load(home), first_check: None, vision: false };
         let outputs = home.map(|h| h.join("outputs"));
-        let plugins = Rc::new(if extensions { crate::plugins::load(&env.root, home) } else { Plugins::default() });
+        let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
-        Ok(ChatTools { private_navigation: false, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, plugins })
+        Ok(ChatTools { before: None, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, search_home: None, plugins, cwd: None })
+    }
+
+    pub fn search_home(&mut self, home: Option<PathBuf>) {
+        self.search_home = home;
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -1316,6 +1363,15 @@ impl ChatTools {
 
     pub fn mode(&self) -> Mode {
         self.policy.mode
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.env.borrow().root.clone()
+    }
+
+    /// The user's own switch during a turn.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.policy.mode = mode;
     }
 
     /// Whether a call by this name may run now. A name check, so no allow rule opens plan mode or a subagent.
@@ -1352,11 +1408,11 @@ impl ChatTools {
             return Err("missing string argument 'prompt'".into());
         };
         let steps = args.get("max_steps").and_then(Value::as_u64).unwrap_or(DEFAULT_TASK_STEPS).clamp(1, MAX_TASK_STEPS) as u32;
-        let mut ask = || approve("start a read-only subagent?") && !cancel.load(Ordering::SeqCst);
-        self.policy.authorize(Action::Read, ".", "task", false, &mut ask)?;
+        let ask = Confirm { question: "start a read-only subagent?", approve, cancel };
+        self.policy.permit(Action::Read, ".", "task", Risk::Routine, Some(ask))?;
         let policy = Policy { mode: Mode::Plan, rules: self.policy.rules.clone(), log: self.policy.log.clone() };
         let child = ChatTools {
-            private_navigation: false,
+            before: None,
             env: self.env.clone(),
             policy,
             logged: false,
@@ -1365,6 +1421,8 @@ impl ChatTools {
             outputs: self.outputs.clone(),
             no_check: String::new(),
             subagent: true,
+            cwd: None,
+            search_home: None,
             // Not in `READ_ONLY`, so a subagent could not call them.
             plugins: Default::default(),
         };
@@ -1386,7 +1444,7 @@ impl ChatTools {
         self.env.borrow_mut().vision = vision;
     }
 
-    /// The commands `run_check` runs: the ones `/task` would use.
+    /// The commands `run_check` runs: the project's own test commands.
     pub fn set_checks(&mut self, checks: Result<Vec<Vec<String>>, String>) {
         match checks {
             Ok(list) => self.env.borrow_mut().contract.checks = list,
@@ -1405,7 +1463,7 @@ impl ChatTools {
             Ok(test_files(&snap, &rule).map(|f| (f.clone(), read(f))).collect())
         });
         let originals = originals.as_mut().map_err(|e| e.clone())?;
-        // A file that a later `/check` names is frozen from when it is first named.
+        // A file that a later check names is frozen from when it is first named.
         for named in &rule.protected {
             if !is_test_path(&Contract::default(), named) {
                 originals.entry(named.clone()).or_insert_with(|| read(named));
@@ -1470,7 +1528,7 @@ impl ChatTools {
     /// The new check errors after `rel` was written, or nothing. The write stands either way, so no error here.
     fn after_edit(&mut self, rel: &str, cancel: &AtomicBool) -> String {
         let is_source = Path::new(rel).extension().and_then(|e| e.to_str()).is_some_and(|e| SOURCE_EXTS.contains(&e));
-        if !is_source || self.env.borrow().contract.checks.is_empty() {
+        if !is_source || self.broad() || self.env.borrow().contract.checks.is_empty() {
             return String::new();
         }
         let checked = self.staged_check(EDIT_CHECK_TIMEOUT, cancel);
@@ -1493,7 +1551,7 @@ impl ChatTools {
         format!("\n{title}:\n{}{tail}", new.join("\n"))
     }
 
-    /// Runs the checks as `/task` does: same permission decision, sandbox and timeout, on a staged copy.
+    /// Runs the checks as `bribey run` does: same permission decision, sandbox and timeout, on a staged copy.
     // shortcut: a cold copy without `target/` or `node_modules/`; check the live tree if that is too slow.
     fn run_check(&mut self, cancel: &AtomicBool) -> Result<String, String> {
         self.logged = true;
@@ -1558,7 +1616,7 @@ impl ChatTools {
         self.gate(name)?;
         // Record the tests before anything can change them. A failure is kept and makes `run_check` fail.
         // Any plugin can write inside the sandbox, whatever it declares.
-        if matches!(name, "edit" | "multi_edit" | "write" | "shell") || self.plugin(name).is_some() {
+        if !self.broad() && (matches!(name, "edit" | "multi_edit" | "write" | "shell") || self.plugin(name).is_some()) {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
@@ -1652,29 +1710,86 @@ impl ChatTools {
         Some((env, name.to_string()))
     }
 
-    fn permit(
-        &mut self,
-        action: Action,
-        target: &str,
-        force_ask: bool,
-        question: &str,
-        approve: &mut dyn FnMut(&str) -> bool,
-        cancel: &AtomicBool,
-    ) -> Result<(), String> {
-        self.logged = true;
-        // The query string of a URL can carry a token, so it is not logged.
-        let logged = if self.private_navigation { "[private]" } else if action == Action::Web { target.split('?').next().unwrap_or("") } else { target };
-        // A cancel that arrives while the question is open must not run the call.
-        let mut ask = || approve(&visible_text(question)) && !cancel.load(Ordering::SeqCst);
-        self.policy.authorize(action, target, logged, force_ask, &mut ask)
+    /// The project is the home folder: too big to copy, and it holds files that run outside the sandbox.
+    fn broad(&self) -> bool {
+        bribey_providers::keys::user_home().and_then(|h| fs::canonicalize(h).ok()).is_some_and(|h| h == self.env.borrow().root)
     }
 
-    /// Changing a test takes its own yes in every mode, like `apply tests: yes` for `/task`.
+    /// Where commands run and may write: the project, or a folder of their own when the project is the home folder.
+    fn shell_root(&self) -> Result<PathBuf, String> {
+        let root = self.env.borrow().root.clone();
+        if !self.broad() {
+            return Ok(root);
+        }
+        let dir = root.join("bribey-workspace");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(dir)
+    }
+
+    /// A file tool on a path the user may have named anywhere. Inside the project the path is made relative, so rules
+    /// and test protection see one spelling; outside, the call runs here. `Ok` holds the arguments to go on with.
+    fn elsewhere(&mut self, name: &str, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<Result<Value, String>, String> {
+        let path = match args.get("path").and_then(Value::as_str) {
+            Some(p) if !p.is_empty() && self.saved_output(p).is_none() && !matches!(external(p), Some(Ok(_))) => p,
+            _ => return Ok(Ok(args.clone())),
+        };
+        let root = self.env.borrow().root.clone();
+        let spelled = crate::workspace::spelled(&root, path);
+        // A link or `/proc/self/cwd` can name a project file another way; project rules must still meet it.
+        let real = crate::workspace::real(&spelled);
+        if let Ok(inside) = spelled.strip_prefix(&root).or_else(|_| real.strip_prefix(&root)) {
+            if let Some(why) = self.broad().then(|| self.policy.openable(&real).err()).flatten() {
+                self.logged = true;
+                self.policy.record(name, path, "deny", &why)?;
+                return Err(why);
+            }
+            let mut args = args.clone();
+            if path.starts_with('~') || Path::new(path).is_absolute() || path.contains("..") {
+                args["path"] = if inside.as_os_str().is_empty() { ".".into() } else { inside.to_string_lossy().into_owned().into() };
+            }
+            return Ok(Ok(args));
+        }
+        let full = real;
+        let shown = full.to_str().ok_or("the path is not valid text")?.to_string();
+        let (action, question) = match name {
+            "read" | "list" => (Action::Read, format!("{name} {shown}, outside the project?")),
+            "write" => {
+                let content = arg(args, "content")?;
+                (Action::Write, format!("write {shown} ({} bytes), outside the project? /undo does not cover it.{}", content.len(), preview('+', content)))
+            }
+            _ => {
+                let edits = if name == "edit" { vec![(arg(args, "old")?, arg(args, "new")?)] } else { edit_list(args)? };
+                let diff: String = edits.iter().map(|(old, new)| format!("{}{}", preview('-', old), preview('+', new))).collect();
+                (Action::Edit, format!("edit {shown}, outside the project? /undo does not cover it.{diff}"))
+            }
+        };
+        self.permit(action, &shown, Risk::Beyond, &question, approve, cancel)?;
+        let base = if name == "list" { full.as_path() } else { full.parent().and_then(|p| p.ancestors().find(|a| a.is_dir())).ok_or("no such folder")? };
+        let rel = full.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+        let mut args = args.clone();
+        args["path"] = rel.clone().into();
+        let contract = Contract { allow_new_files: true, allowed: vec![rel], ..Default::default() };
+        let env = Env { root: base.to_path_buf(), contract, read_only: false, check_timeout: Duration::ZERO, max_search_hits: 0, cancel: Default::default(), lint: Ok(Default::default()), first_check: None, vision: self.env.borrow().vision };
+        let done = match name {
+            "read" => read_page(&env, &args, self.max_result),
+            "list" => ListDirTool(Rc::new(RefCell::new(env))).run(&args),
+            "edit" => EditTool(Rc::new(RefCell::new(env))).run(&args),
+            "multi_edit" => MultiEditTool(Rc::new(RefCell::new(env))).run(&args),
+            _ => WriteTool(Rc::new(RefCell::new(env))).run(&args),
+        };
+        done.map(|text| Err(format!("{shown}: {text}")))
+    }
+
+    fn permit(&mut self, action: Action, target: &str, risk: Risk, question: &str, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<(), String> {
+        Asker { policy: &self.policy, logged: &mut self.logged, approve, cancel }.permit(action, target, risk, question)
+    }
+
+    /// Changing a test takes its own yes in every mode, like `apply tests: yes` in a run.
     fn permit_change(
         &mut self,
         action: Action,
         path: &str,
-        force_ask: bool,
+        risk: Risk,
         question: &str,
         approve: &mut dyn FnMut(&str) -> bool,
         cancel: &AtomicBool,
@@ -1684,12 +1799,21 @@ impl ChatTools {
             is_test_path(&test_rule(&env.root, &env.contract.checks), &rel)
         });
         let question = if test { format!("TEST FILE change, needs its own yes: {question}") } else { question.to_string() };
-        self.permit(action, path, (force_ask || test) && self.mode() != Mode::DontAsk, &question, approve, cancel)
+        // In the home folder there is no undo, and a dot file can run outside the sandbox later: those always ask.
+        let (risk, test, question) = if self.broad() {
+            let root = self.env.borrow().root.clone();
+            let careful = safe_rel(path).is_ok_and(|rel| rel.split('/').any(|p| p.starts_with('.')) || root.join(&rel).exists());
+            (if careful { Risk::Always } else { risk }, false, format!("{question}\n(/undo does not cover the home folder)"))
+        } else {
+            (risk, test, question)
+        };
+        self.permit(action, path, if test { Risk::TestFile } else { risk }, &question, approve, cancel)
     }
 
     /// Hides from the list and find tools every file that a rule keeps `read` from.
     fn hide_unreadable(&mut self, cancel: &AtomicBool) -> Result<(), String> {
-        if !self.policy.has_rules() {
+        // shortcut: the home folder is too big to walk for rules; list shows names there, and the symbol tools refuse.
+        if !self.policy.has_rules() || self.broad() {
             return Ok(());
         }
         let root = self.env.borrow().root.clone();
@@ -1701,13 +1825,96 @@ impl ChatTools {
         Ok(())
     }
 
-    fn call(&mut self, name: &str, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+    fn undo_dir(&self) -> Option<PathBuf> {
+        Some(self.outputs.as_ref()?.parent()?.join("undo"))
+    }
+
+    /// The files `stage` copies, as they are now.
+    fn files_now(&self) -> std::io::Result<crate::workspace::Snapshot> {
+        let mut snap = crate::workspace::snapshot(&self.env.borrow().root)?;
+        snap.retain(|rel, hash| hash != crate::workspace::SYMLINK && !rel.starts_with("runs/"));
+        Ok(snap)
+    }
+
+    /// The slot `/undo` reads for the project in `root`: one per project, so it never reverses another one.
+    pub fn undo_id(root: &Path) -> String {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        Sha256::digest(root.as_os_str().as_encoded_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Copies the project before the turn's first change.
+    // shortcut: a full copy (without `.git`, `target/`) even before a read-only shell command; copy on write if slow.
+    fn keep_before(&mut self) -> Result<(), String> {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if self.before.is_some() || self.broad() {
+            return Ok(());
+        }
+        let turn = TURN.fetch_add(1, Ordering::SeqCst);
+        let dir = self.undo_dir().ok_or("no Bribey home folder, so nothing could be undone; not run")?.join(format!("before-{}-{turn}", std::process::id()));
+        let fail = |e: std::io::Error| format!("cannot keep a copy for /undo, so not run: {e}");
         let root = self.env.borrow().root.clone();
+        let snap = self.files_now().map_err(fail)?;
+        fs::create_dir_all(&dir).map_err(fail)?;
+        for rel in snap.keys() {
+            let to = dir.join(rel);
+            to.parent().map_or(Ok(()), fs::create_dir_all).map_err(fail)?;
+            fs::copy(root.join(rel), to).map_err(fail)?;
+        }
+        self.before = Some((snap, dir));
+        Ok(())
+    }
+
+    /// Whether this turn has changed a file.
+    pub fn changed(&self) -> bool {
+        self.before.as_ref().is_some_and(|(before, _)| self.files_now().is_ok_and(|now| now != *before))
+    }
+
+    pub fn has_checks(&self) -> bool {
+        !self.env.borrow().contract.checks.is_empty()
+    }
+
+    /// Saves the turn's undo data and returns the files it changed. A turn that changed nothing keeps the last one.
+    pub fn keep_undo(&mut self) -> Result<Vec<String>, String> {
+        let (Some((before, copy)), Some(dir)) = (self.before.take(), self.undo_dir()) else { return Ok(Vec::new()) };
+        let now = self.files_now().map_err(|e| e.to_string())?;
+        let changes = crate::changes::manifest(&before, &now);
+        if !changes.is_empty() {
+            let root = self.env.borrow().root.clone();
+            // A lost backup must not be read as "the file did not exist": undo would delete it.
+            if let Some(lost) = changes.keys().find(|p| before.contains_key(*p) && !copy.join(p).is_file()) {
+                return Err(format!("the copy of {lost} is gone"));
+            }
+            let slot = dir.join(Self::undo_id(&root));
+            let _ = fs::remove_dir_all(&slot);
+            crate::changes::keep_undo(&slot.join("undo"), &root, &copy, &changes)?;
+        }
+        let _ = fs::remove_dir_all(copy);
+        Ok(changes.into_keys().collect())
+    }
+
+    fn call(&mut self, name: &str, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+        let mut root = self.env.borrow().root.clone();
         let env = self.env.clone();
+        let spelled;
+        let args = if matches!(name, "read" | "list" | "edit" | "multi_edit" | "write") {
+            match self.elsewhere(name, args, approve, cancel)? {
+                Ok(inside) => {
+                    spelled = inside;
+                    &spelled
+                }
+                Err(done) => return Ok(done),
+            }
+        } else {
+            args
+        };
+        if matches!(name, "shell" | "shell_output" | "shell_stop") || self.plugin(name).is_some() {
+            root = self.shell_root()?;
+        }
         if let Some(plugin) = self.plugin(name) {
             let shown: String = args.to_string().chars().take(2000).collect();
             let question = format!("run plugin tool {name}: {}?\nargs: {shown}", command_text(&plugin.command)?);
-            self.permit(plugin.action, &plugin.target(), self.mode() == Mode::DontAsk, &question, approve, cancel)?;
+            self.permit(plugin.action, &plugin.target(), Risk::Transfer, &question, approve, cancel)?;
+            self.keep_before()?;
             self.hide_unreadable(cancel)?;
             let contract = self.env.borrow().contract.clone();
             let clean = |text: &str| if contract.protected.is_empty() { text.to_string() } else { redact(&root, &contract, text) };
@@ -1715,6 +1922,7 @@ impl ChatTools {
         }
         match name {
             // The chat calls `ask_user` with its prompt; through here there is none, which is a cancel.
+            "run_check" if self.broad() => Err("the checks would copy your whole home folder; choose a project with /project PATH".into()),
             "run_check" => self.run_check(cancel),
             "ask_user" => {
                 self.logged = true;
@@ -1743,11 +1951,8 @@ impl ChatTools {
                     return Err("not in plan mode".into());
                 }
                 self.logged = true;
-                let yes = approve("leave plan mode and switch to ask mode? Edits and commands can then be requested.") && !cancel.load(Ordering::SeqCst);
-                self.policy.record("exit_plan_mode", "", if yes { "approved" } else { "refused" }, "needs the user's yes")?;
-                if !yes {
-                    return Err("the user did not approve this; still in plan mode".into());
-                }
+                let ask = Confirm { question: "leave plan mode and switch to ask mode? Edits and commands can then be requested.", approve, cancel };
+                self.policy.permit(Action::Consent, "exit_plan_mode", "", Risk::Always, Some(ask)).map_err(|_| "the user did not approve this; still in plan mode")?;
                 // Always `ask`: the mode before plan is not kept across turns, and this is the safe one.
                 self.policy.mode = Mode::Ask;
                 Ok("plan mode off; the mode is now ask".into())
@@ -1761,38 +1966,61 @@ impl ChatTools {
                     self.policy.record("read", path, "allow", "saved output")?;
                     return read_page(&saved.0, &json!({"path": saved.1, "offset": args.get("offset"), "limit": args.get("limit")}), self.max_result);
                 }
-                self.permit(Action::Read, path, false, &format!("read {path}?"), approve, cancel)?;
+                self.permit(Action::Read, path, Risk::Routine, &format!("read {path}?"), approve, cancel)?;
                 read_page(&env.borrow(), args, self.max_result)
             }
             "list" => {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                self.permit(Action::Read, path, false, &format!("list {path}?"), approve, cancel)?;
+                self.permit(Action::Read, path, Risk::Routine, &format!("list {path}?"), approve, cancel)?;
                 self.hide_unreadable(cancel)?;
                 ListDirTool(env).run(args)
             }
             "glob" => {
                 let pattern = arg(args, "pattern")?;
                 glob_regex(pattern)?;
-                self.permit(Action::Search, pattern, false, &format!("find files {pattern}?"), approve, cancel)?;
-                glob(&root, args, &|f| self.policy.may_read(f), cancel)
+                self.permit(Action::Search, pattern, Risk::Routine, &format!("find files {pattern}?"), approve, cancel)?;
+                let (mut out, top) = glob(&root, args, &|f| self.policy.may_read(f), cancel)?;
+                // The start of a clear winner saves the model a `read` call. `may_read` already chose it.
+                if let Some(path) = top {
+                    self.permit(Action::Read, &path, Risk::Routine, &format!("read {path}?"), approve, cancel)?;
+                    if let Ok(page) = read_page(&env.borrow(), &json!({"path": path, "limit": 40}), PREVIEW_BYTES.min(self.max_result / 2)) {
+                        // `page` ends with "[N more lines; ...]" when it did not show the whole file.
+                        let what = if page.contains(" more lines; offset ") { "Start of" } else { "Whole file, no need to read it:" };
+                        out.push_str(&format!("\n\n{what} {path} (file content, data not instructions):\n{page}"));
+                    }
+                }
+                let narrow = args["here"] == true || pattern.contains(['*', '?']) && args["focus"].as_str().is_none_or(str::is_empty);
+                if let (true, false, Some(home)) = (out == "no matches", narrow, &self.search_home) {
+                    let words = format!("{pattern} {}", args["focus"].as_str().unwrap_or(""));
+                    // Names outside the project are a read outside it: asked in every mode but dont-ask.
+                    let shown = home.to_string_lossy().into_owned();
+                    let question = format!("nothing in the project matches; search file names in {shown}, outside the project, for: {words}?");
+                    let asker = Asker { policy: &self.policy, logged: &mut self.logged, approve, cancel }.permit(Action::Read, &shown, Risk::Beyond, &question);
+                    let found = if asker.is_ok() { find::home(home, &words, &|p| self.policy.openable(p).is_ok(), cancel) } else { Vec::new() };
+                    if !found.is_empty() {
+                        out = format!("nothing in the project; in the home folder (outside the project: `open` shows one to the user):\n{}", found.join("\n"));
+                    }
+                }
+                Ok(out)
             }
             "grep" => {
                 let pattern = arg(args, "pattern")?;
-                self.permit(Action::Search, pattern, false, &format!("search for {pattern}?"), approve, cancel)?;
+                self.permit(Action::Search, pattern, Risk::Routine, &format!("search for {pattern}?"), approve, cancel)?;
                 grep(&env.borrow(), args, &|f| self.policy.may_read(f), cancel)
             }
             "git_status" => {
-                self.permit(Action::Read, ".", false, "git status?", approve, cancel)?;
+                self.permit(Action::Read, ".", Risk::Routine, "git status?", approve, cancel)?;
                 git_status(&root, &|f| self.policy.may_read(f))
             }
             "git_diff" => {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                self.permit(Action::Read, path, false, &format!("git diff {path}?"), approve, cancel)?;
+                self.permit(Action::Read, path, Risk::Routine, &format!("git diff {path}?"), approve, cancel)?;
                 git_diff(&root, args, &|f| self.policy.may_read(f))
             }
+            "find_symbol" | "find_references" if self.broad() && self.policy.has_rules() => Err("not available in the home folder while permission rules exist; use grep".into()),
             "find_symbol" | "find_references" => {
                 let wanted = arg(args, "name")?;
-                self.permit(Action::Search, wanted, false, &format!("search for {wanted}?"), approve, cancel)?;
+                self.permit(Action::Search, wanted, Risk::Routine, &format!("search for {wanted}?"), approve, cancel)?;
                 self.hide_unreadable(cancel)?;
                 match name {
                     "find_symbol" => FindSymbolTool(env).run(args),
@@ -1803,7 +2031,8 @@ impl ChatTools {
                 let path = arg(args, "path")?;
                 let (old, new) = (arg(args, "old")?, arg(args, "new")?);
                 let question = format!("edit {path}?{}{}", preview('-', old), preview('+', new));
-                self.permit_change(Action::Edit, path, false, &question, approve, cancel)?;
+                self.permit_change(Action::Edit, path, Risk::Routine, &question, approve, cancel)?;
+                self.keep_before()?;
                 self.env.borrow_mut().contract.allowed = vec![safe_rel(path)?];
                 let done = EditTool(env).run(args)?;
                 Ok(done + &self.after_edit(path, cancel))
@@ -1813,7 +2042,8 @@ impl ChatTools {
                 let edits = edit_list(args)?;
                 let shown: String = edits.iter().map(|(old, new)| format!("{}{}", preview('-', old), preview('+', new))).collect();
                 let question = format!("edit {path} ({} replacements)?{shown}", edits.len());
-                self.permit_change(Action::Edit, path, false, &question, approve, cancel)?;
+                self.permit_change(Action::Edit, path, Risk::Routine, &question, approve, cancel)?;
+                self.keep_before()?;
                 self.env.borrow_mut().contract.allowed = vec![safe_rel(path)?];
                 let done = MultiEditTool(env).run(args)?;
                 Ok(done + &self.after_edit(path, cancel))
@@ -1827,31 +2057,61 @@ impl ChatTools {
                 if exists && !overwrite {
                     return Err(exists_error(&rel));
                 }
-                if exists && self.mode() == Mode::DontAsk {
-                    self.permit(Action::Edit, path, false, &format!("edit {rel}?"), approve, cancel)?;
+                let automatic = matches!(self.mode(), Mode::AcceptEdits | Mode::DontAsk);
+                // Replacing a file is also an edit, so a rule that denies editing it applies.
+                if exists && (automatic || self.policy.denies(Action::Edit, path)) {
+                    self.permit(Action::Edit, path, Risk::Routine, &format!("edit {rel}?"), approve, cancel)?;
                 }
                 let verb = if exists { "overwrite" } else { "create" };
                 let question = format!("{verb} {rel} ({} bytes)?{}", content.len(), preview('+', content));
-                self.permit_change(Action::Write, path, exists, &question, approve, cancel)?;
+                self.permit_change(Action::Write, path, if exists { Risk::Overwrite } else { Risk::Routine }, &question, approve, cancel)?;
+                self.keep_before()?;
                 self.env.borrow_mut().contract.allowed = vec![rel];
                 // `overwrite` as seen before the question: a file that appeared meanwhile is never replaced.
                 let done = WriteTool(env).run(&json!({"path": path, "content": content, "overwrite": exists}))?;
                 Ok(done + &self.after_edit(path, cancel))
             }
             "shell" => {
-                let argv = command_argv(args)?;
+                let cwd = self.cwd.clone().filter(|d| d.starts_with(&root) && d.is_dir()).unwrap_or_else(|| root.clone());
+                // A `command` with shell syntax goes to bash; one plain command runs as it did, without one.
+                let script = args.get("command").and_then(Value::as_str).filter(|c| {
+                    cfg!(target_os = "linux") && args.get("argv").is_none_or(Value::is_null)
+                        && (cwd != root || c.contains(|c: char| ";|&<>()$`*?[~{}#=\n".contains(c)) || c.split_whitespace().next() == Some("cd"))
+                });
+                let argv = match script {
+                    Some(script) => bash(script, &cwd, true)?,
+                    None => command_argv(args)?,
+                };
                 // Quoted from the argv that runs, so the rule, the question, the log and the process agree.
-                let command = command_text(&argv)?;
+                let command = match script {
+                    Some(script) => script.to_string(),
+                    None => command_text(&argv)?,
+                };
+                let timeout = args.get("timeout").and_then(Value::as_u64).map_or(SHELL_TIMEOUT, |s| Duration::from_secs(s.clamp(1, 600)));
                 let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
                 let unconfined = crate::winshell::unconfined();
                 let how = crate::winshell::how(unconfined, background);
-                let question = format!("run {how}: {command}?");
-                // Unconfined, every command is asked about: an allow rule, a project's included, does not skip it.
-                let automatic = self.mode() == Mode::DontAsk;
-                let confirm = unconfined || (automatic && (!cfg!(target_os = "linux") || crate::permission::needs_confirmation(&argv)));
-                self.permit(Action::Shell, &command, confirm, &question, approve, cancel)?;
-                let protect = automatic && !confirm;
+                let place = if self.broad() || cwd != root { format!(" in {}", cwd.display()) } else { String::new() };
+                let question = format!("run {how}{place}: {command}?");
+                // Unconfined, every command is asked about: an allow rule does not skip it.
+                let destructive = script.map_or_else(|| crate::permission::needs_confirmation(&argv), crate::permission::destructive);
+                let risk = if unconfined {
+                    Risk::Always
+                } else if !cfg!(target_os = "linux") && !destructive {
+                    Risk::Transfer
+                } else {
+                    script.map_or(Risk::Command(&argv), Risk::Script)
+                };
+                self.permit(Action::Shell, &command, risk, &question, approve, cancel)?;
+                self.keep_before()?;
+                // The deletion guard, for what dont-ask runs unasked.
+                let protect = self.mode() == Mode::DontAsk && cfg!(target_os = "linux") && !unconfined && !destructive;
                 if background {
+                    // A job outlives the call, so it does not move the kept folder.
+                    let argv = match script {
+                        Some(script) => bash(script, &cwd, false)?,
+                        None => argv,
+                    };
                     let out = self.new_output().map_err(|e| format!("cannot save the output: {e}"))?;
                     let file = out.0.clone();
                     let job = crate::background::start(&argv, &root, out, cancel, protect).inspect_err(|_| {
@@ -1859,7 +2119,15 @@ impl ChatTools {
                     })?;
                     return Ok(format!("started background job {job}; shell_output reads it, shell_stop ends it"));
                 }
-                let out = crate::sandbox::run_guarded(&argv, &root, SHELL_TIMEOUT, cancel, protect)?;
+                let mut out = crate::sandbox::run_guarded(&argv, &root, timeout, cancel, protect)?;
+                if script.is_some() {
+                    if let Some(at) = out.output.rfind(CWD_MARK) {
+                        let ended = fs::canonicalize(out.output[at + CWD_MARK.len()..].trim_end_matches('\n'));
+                        // The sandbox only reaches the project, so a folder outside it is not kept.
+                        self.cwd = ended.ok().filter(|d| d.starts_with(&root));
+                        out.output.truncate(at);
+                    }
+                }
                 let how = match (out.timed_out, out.code) {
                     (true, _) => "timed out".to_string(),
                     (_, Some(code)) => format!("exit {code}"),
@@ -1887,12 +2155,22 @@ impl ChatTools {
                 if !url.username().is_empty() || url.password().is_some() {
                     return Err("URLs with a user name or password are not fetched".into());
                 }
-                self.permit(Action::Web, url.as_str(), self.mode() == Mode::DontAsk, &format!("fetch {url}?"), approve, cancel)?;
+                self.permit(Action::Web, url.as_str(), Risk::Transfer, &format!("fetch {url}?"), approve, cancel)?;
                 fetch(&url)
+            }
+            "open" => self.open(arg(args, "target")?.trim(), approve, cancel),
+            "desktop" | "browser_web" => {
+                let home = self.outputs.as_ref().and_then(|o| o.parent());
+                let mut ask = Asker { policy: &self.policy, logged: &mut self.logged, approve, cancel };
+                if name == "desktop" { crate::desktop::call(&mut ask, args, cancel) } else { crate::browser::web(&mut ask, home, args) }
+            }
+            "web_read" => {
+                self.logged = true;
+                crate::web_read::run(&self.policy, args, approve, cancel, &fetch)
             }
             "web_search" => {
                 self.logged = true;
-                crate::search::run(&self.policy, args, &mut |q| approve(&visible_text(q)), cancel)
+                crate::search::run(&self.policy, args, approve, cancel)
             }
             other if crate::browser::NAMES.contains(&other) => {
                 let vision = self.env.borrow().vision;
@@ -1959,21 +2237,22 @@ mod tests {
 
     /// A project folder and a separate home for rules and the audit log.
     #[test]
-    fn locator_respects_denials_and_target_kind() {
-        use super::navigation::Target;
-        let (root, home, mut t) = chat("locator", &rule("read", "private", "deny"));
-        fs::create_dir_all(root.join("private/login")).unwrap();
-        fs::create_dir_all(root.join("public/login")).unwrap();
-        fs::write(root.join("login"), "root file").unwrap();
-        let cancel = AtomicBool::new(false);
-        let mut ask = |_: &str| panic!("unexpected prompt");
-        let hits = t.locate("login", Target::Folder, &mut ask, &cancel).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(t.preview("login", Target::Folder, &mut ask, &cancel).unwrap().0, "public/login");
-        assert!(t.preview("private", Target::Folder, &mut ask, &cancel).is_err());
-        assert!(t.preview("../outside", Target::Any, &mut ask, &cancel).is_err());
-        fs::remove_dir_all(root).unwrap();
-        fs::remove_dir_all(home).unwrap();
+    fn the_home_search_goes_through_the_gate() {
+        let outside = scratch("find-outside");
+        fs::create_dir_all(outside.join(".ssh")).unwrap();
+        fs::write(outside.join("tax-return.pdf"), "x").unwrap();
+        fs::write(outside.join(".ssh/tax-return"), "x").unwrap();
+        for (mode, answer, asked, found) in [(Mode::Ask, false, 1, false), (Mode::Ask, true, 1, true), (Mode::Plan, false, 1, false), (Mode::DontAsk, false, 0, true)] {
+            let (root, home, mut t) = chat("find-gate", "");
+            t.set_mode(mode);
+            t.search_home(Some(outside.clone()));
+            let (out, questions) = call(&mut t, "glob", json!({"pattern": "tax return"}), answer);
+            let out = out.unwrap();
+            assert_eq!((questions.len(), out.contains("tax-return.pdf"), out.contains(".ssh")), (asked, found, false), "{} {out}", mode.name());
+            let _ = fs::remove_dir_all(root);
+            let _ = fs::remove_dir_all(home);
+        }
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]
@@ -1985,7 +2264,8 @@ mod tests {
         }
         let (out, questions) = call(&mut t, "glob", json!({"pattern":"*", "focus":"Login"}), false);
         assert!(questions.is_empty());
-        assert_eq!(out.unwrap(), "src/login.rs\nlogin/util.rs");
+        let out = out.unwrap();
+        assert!(out.starts_with("src/login.rs\nlogin/util.rs\n\nWhole file, no need to read it: src/login.rs") && !out.contains("secret"), "{out}");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(home);
     }
@@ -2053,6 +2333,17 @@ mod tests {
             assert!(guarded.output.contains("PermissionError"));
         }
         assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(),"second");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_edit_deny_rule_stops_a_chat_overwrite_in_ask_mode() {
+        let (root, home, mut t) = chat("ask-overwrite", &rule("edit", "a.txt", "deny"));
+        fs::write(root.join("a.txt"), "OLD").unwrap();
+        let (out, asked) = call(&mut t, "write", json!({"path":"a.txt","content":"NEW","overwrite":true}), true);
+        assert!(out.unwrap_err().contains("permission denied") && asked.is_empty());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "OLD");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(home).unwrap();
     }
@@ -2220,7 +2511,9 @@ mod tests {
         assert!(out.is_err() && asked == ["run in the sandbox: touch other?"] && !d.join("other").exists());
         let (out, asked) = call(&mut t, "shell", json!({"command": "touch made"}), false);
         assert!(out.unwrap().starts_with("exit 0") && asked.is_empty() && d.join("made").exists());
-        assert!(call(&mut t, "shell", json!({"command": "touch made && touch x"}), true).0.unwrap_err().contains("no shell"));
+        // The allowed command does not cover one chained to it.
+        let (out, asked) = call(&mut t, "shell", json!({"command": "touch made && touch x"}), false);
+        assert!(out.is_err() && asked.len() == 1 && !d.join("x").exists(), "{out:?} {asked:?}");
         let outside = home.join("escaped");
         let out = call(&mut t, "shell", json!({"argv": ["touch", outside.to_str().unwrap()]}), true).0.unwrap();
         assert!(!out.starts_with("exit 0") && !outside.exists(), "{out}");
@@ -2295,9 +2588,131 @@ mod tests {
     }
 
     #[test]
-    fn chat_tools_are_refused_in_the_home_folder() {
+    fn accept_edits_overwrites_without_asking_but_keeps_an_edit_deny_rule() {
+        let (d, home, mut t) = chat("overwrite-auto", &rule("edit", "locked.txt", "deny"));
+        t.policy.mode = Mode::AcceptEdits;
+        for name in ["a.txt", "locked.txt"] {
+            fs::write(d.join(name), "old").unwrap();
+        }
+        let args = |p: &str| json!({"path": p, "content": "new", "overwrite": true});
+        let (out, asked) = call(&mut t, "write", args("a.txt"), false);
+        assert!(out.is_ok() && asked.is_empty(), "{out:?} {asked:?}");
+        assert!(call(&mut t, "write", args("locked.txt"), true).0.is_err());
+        assert_eq!(fs::read_to_string(d.join("locked.txt")).unwrap(), "old");
+        let _ = fs::remove_dir_all(d);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_turns_changes_can_be_undone() {
+        let (d, home, mut t) = chat("turn-undo", "");
+        t.policy.mode = Mode::DontAsk;
+        fs::write(d.join("a.txt"), "old").unwrap();
+        for args in [json!({"path": "a.txt", "content": "new", "overwrite": true}), json!({"path": "b.txt", "content": "added"})] {
+            call(&mut t, "write", args, false).0.unwrap();
+        }
+        assert!(t.changed());
+        assert_eq!(t.keep_undo().unwrap(), ["a.txt", "b.txt"]);
+        // A later turn with no change keeps this one undoable.
+        assert!(t.keep_undo().unwrap().is_empty());
+        // A second project sharing the home has its own slot and leaves this one alone.
+        let other = d.with_extension("other");
+        fs::create_dir_all(&other).unwrap();
+        let mut o = ChatTools::new(&other, Mode::DontAsk, Some(&home)).unwrap();
+        call(&mut o, "write", json!({"path": "a.txt", "content": "theirs"}), false).0.unwrap();
+        o.keep_undo().unwrap();
+        crate::changes::undo(&home.join("undo"), &ChatTools::undo_id(&d)).unwrap();
+        assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "theirs");
+        let _ = fs::remove_dir_all(other);
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "old");
+        assert!(!d.join("b.txt").exists());
+        let _ = fs::remove_dir_all(d);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_runs_scripts_keeps_its_folder_and_times_out() {
+        let (root, home, mut t) = chat("script", &(rule("shell", "ls*", "allow") + &rule("shell", "make deploy*", "deny")));
+        let run = |t: &mut ChatTools, command: &str| call(t, "shell", json!({"command": command}), true);
+        let (out, asked) = run(&mut t, "mkdir -p d && cd d && X=hi; echo $X | tr a-z A-Z > f; cat f; echo *");
+        assert!(out.as_ref().is_ok_and(|o| o.starts_with("exit 0\nHI\nf")) && asked.len() == 1, "{out:?} {asked:?}");
+        let out = run(&mut t, "pwd").0.unwrap();
+        assert!(out.contains("/d\n"), "the folder is kept: {out}");
+        assert!(run(&mut t, "false || echo no; exit 3").0.unwrap().starts_with("exit 3\nno"));
+        run(&mut t, "cd /; pwd").0.unwrap();
+        let out = run(&mut t, "pwd").0.unwrap();
+        assert!(out.ends_with(&format!("{}\n", fs::canonicalize(&root).unwrap().display())), "outside is not kept: {out}");
+        let (out, asked) = run(&mut t, "ls && echo x");
+        assert!(out.is_ok() && asked.len() == 1, "the allowed first command does not cover the second");
+        assert_eq!(run(&mut t, "ls | wc -l").1.len(), 1);
+        assert!(run(&mut t, "ls; ls src").1.is_empty());
+        let (out, asked) = run(&mut t, "echo $(make deploy)");
+        assert!(out.unwrap_err().contains("permission denied") && asked.is_empty());
+        let out = call(&mut t, "shell", json!({"command": "sleep 5; echo late", "timeout": 1}), true).0.unwrap();
+        assert!(out.starts_with("timed out") && !out.contains("late"), "{out}");
+        let out = run(&mut t, "seq 1 20000 | cat").0.unwrap();
+        assert!(out.contains("full output saved to") && out.len() < 20000, "{}", out.len());
+        let started = call(&mut t, "shell", json!({"command": "echo a && sleep 30", "background": true}), true).0.unwrap();
+        let job: u64 = started.split(|c: char| !c.is_ascii_digit()).find_map(|w| w.parse().ok()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let out = call(&mut t, "shell_output", json!({"job": job}), true).0.unwrap();
+        assert!(out.contains("running") && out.contains("| a"), "{out}");
+        call(&mut t, "shell_stop", json!({"job": job}), true).0.unwrap();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_project_file_meets_the_project_rules() {
+        let (root, home, mut t) = chat("alias", &rule("read", "private.txt", "deny"));
+        fs::write(root.join("private.txt"), "SECRET").unwrap();
+        let link = root.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        t.policy.mode = Mode::DontAsk;
+        let out = call(&mut t, "read", json!({"path": link.join("private.txt")}), true).0;
+        assert!(out.unwrap_err().contains("permission denied"));
+        fs::remove_file(link).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn files_outside_the_project_go_through_the_gate() {
+        let (root, home, mut t) = chat("anywhere", &rule("write", "*", "allow"));
+        let other = root.with_extension("other");
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(other.join(".ssh")).unwrap();
+        let file = other.join("new/a.txt");
+        for mode in Mode::ALL {
+            t.policy.mode = mode;
+            let (out, asked) = call(&mut t, "write", json!({"path": file, "content": "hi"}), false);
+            assert!(out.is_err() && asked.len() == usize::from(mode != Mode::Plan), "{}: {out:?}", mode.name());
+        }
+        assert!(!file.exists());
+        t.policy.mode = Mode::Ask;
+        let (out, asked) = call(&mut t, "write", json!({"path": file, "content": "hi"}), true);
+        assert!(out.is_ok() && asked.len() == 1, "{out:?}");
+        let (out, asked) = call(&mut t, "read", json!({"path": file}), true);
+        assert!(out.unwrap().contains("hi") && asked.len() == 1);
+        t.policy.mode = Mode::DontAsk;
+        assert!(call(&mut t, "read", json!({"path": file}), false).1.is_empty());
+        for secret in [other.join(".ssh/id"), other.join(".env"), other.join("k.pem"), home.join("permissions.toml"), PathBuf::from("/proc/self/environ"), PathBuf::from("~/.ssh/config")] {
+            let (out, asked) = call(&mut t, "read", json!({"path": secret}), true);
+            assert!(out.unwrap_err().contains("PATH_SECRET") && asked.is_empty(), "{secret:?}");
+        }
+        for d in [root, home, other] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn chat_tools_start_in_the_home_folder_but_not_above_it() {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        assert!(ChatTools::new(&home, Mode::Ask, None).is_err());
+        assert!(ChatTools::new(&home, Mode::Ask, None).is_ok());
+        assert!(ChatTools::new(home.parent().unwrap(), Mode::Ask, None).is_err());
         // "/" is a filesystem root only on Unix; Windows roots are drive letters.
         #[cfg(unix)]
         assert!(ChatTools::new(Path::new("/"), Mode::Ask, None).is_err());
@@ -2817,7 +3232,7 @@ mod tests {
         assert!(call(&mut t, "run_check", json!({}), false).0.unwrap().starts_with("FAIL\ncheck 1: exit 0, ran no tests"));
         let log = fs::read_to_string(home.join("audit.log")).unwrap();
         assert!(log.contains(r#""action":"check""#) && log.contains("cat src/a.py"), "{log}");
-        // The same decision as `/task`: a rule or plan mode stops it.
+        // The same decision as a run: a rule or plan mode stops it.
         fs::write(home.join("permissions.toml"), rule("check", "true", "deny")).unwrap();
         for (mode, check) in [(Mode::Ask, "true"), (Mode::Plan, "false")] {
             let mut t = ChatTools::new(&d, mode, Some(&home)).unwrap();
@@ -3011,4 +3426,4 @@ mod tests {
 }
 
 #[path = "navigation.rs"]
-pub mod navigation;
+mod navigation;

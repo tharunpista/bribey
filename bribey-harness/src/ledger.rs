@@ -1,8 +1,8 @@
 //! Append-only JSON Lines ledger. One line per event, with milliseconds since the run started, so every
 //! stage's time is measured rather than estimated.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,8 +26,6 @@ impl Ledger {
         if let (Some(base), Value::Object(extra)) = (line.as_object_mut(), fields) {
             base.extend(extra);
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        writeln!(file, "{line}")?;
-        file.sync_data()
+        bribey_core::events::append(&self.path, &line)
     }
 }

@@ -113,6 +113,61 @@ pub(crate) fn external(path: &str) -> Option<Result<(PathBuf, String), String>> 
     Some(find())
 }
 
+/// The path a name means: `~/` and relative names expanded and `..` folded, by text alone.
+pub(crate) fn spelled(root: &Path, path: &str) -> PathBuf {
+    let home = bribey_providers::keys::user_home();
+    let path = match (path.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')), home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => root.join(path),
+    };
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(out.pop()),
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `path` with the symlinks of its existing part followed.
+pub(crate) fn real(path: &Path) -> PathBuf {
+    let found = path.ancestors().find_map(|a| Some((a, fs::canonicalize(a).ok()?)));
+    // Joining an empty rest would add a trailing slash, which rules would not match.
+    let joined = found.and_then(|(a, real)| {
+        let rest = path.strip_prefix(a).ok()?;
+        Some(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
+    });
+    joined.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Passwords, keys, browser profiles, Bribey's own settings and the kernel's view of processes.
+pub(crate) fn credential(full: &Path) -> bool {
+    const HOME: [&str; 22] = [
+        ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".password-store", ".local/share/keyrings", ".mozilla", ".config/google-chrome",
+        ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".config/gh", ".config/gcloud", ".config/bribey", ".codex", ".npmrc",
+        ".pypirc", ".bash_history", "snap", ".var/app",
+    ];
+    let home = bribey_providers::keys::user_home().map(|h| real(&h));
+    let settings = [crate::permission::home(), bribey_providers::keys::config_dir()];
+    ["/proc", "/sys", "/dev"].iter().any(|p| full.starts_with(p))
+        || settings.into_iter().flatten().any(|s| full.starts_with(real(&s)))
+        || home.is_some_and(|h| HOME.iter().any(|p| full.starts_with(h.join(p))))
+}
+
+/// Why a real path may never be opened, wherever the project is.
+pub(crate) fn openable(full: &Path) -> Result<(), String> {
+    let shown = full.to_string_lossy();
+    if credential(full) {
+        return Err(format!("PATH_SECRET: passwords, keys and settings are never opened (not allowed); refused {shown:?}"));
+    }
+    full.components().try_for_each(|c| match c {
+        Component::Normal(s) => refused_part(&s.to_string_lossy(), false, &shown),
+        _ => Ok(()),
+    })
+}
+
 /// Accept only plain relative paths inside the workspace.
 pub fn safe_rel(rel: &str) -> Result<String, String> {
     let p = Path::new(rel);
