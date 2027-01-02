@@ -454,8 +454,6 @@ fn cached_entries(root: &Path, folder: &str) -> Result<Names, String> {
 }
 
 fn apps(query: &str) -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
-    let q = query.to_lowercase();
     let mut dirs = vec![
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
@@ -465,6 +463,13 @@ fn apps(query: &str) -> Vec<(String, PathBuf)> {
     if let Some(home) = bribey_providers::keys::user_home() {
         dirs.push(home.join(".local/share/applications"));
     }
+    apps_in(&dirs, query)
+}
+
+/// Desktop entries in `dirs` whose name, file name, keywords or generic name contain every word of `query`.
+fn apps_in(dirs: &[PathBuf], query: &str) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
     for dir in dirs {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -492,14 +497,10 @@ fn apps(query: &str) -> Vec<(String, PathBuf)> {
             let Some(name) = section.lines().find_map(|l| l.strip_prefix("Name=")) else {
                 continue;
             };
-            if name.to_lowercase().contains(&q)
-                || path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&q)
-            {
+            let field = |key: &str| section.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("");
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let haystack = format!("{name} {stem} {} {}", field("Keywords="), field("GenericName=")).to_lowercase();
+            if words.iter().all(|w| haystack.contains(w.as_str())) {
                 found.push((name.to_owned(), path));
             }
         }
@@ -642,6 +643,7 @@ fn external(
                 ));
             }
             if route == "/app" {
+                // An exact name wins; otherwise a single match for every word of the request launches.
                 let exact: Vec<_> = found
                     .iter()
                     .filter(|(name, p)| {
@@ -649,7 +651,8 @@ fn external(
                             || p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(arg))
                     })
                     .collect();
-                if let [(name, path)] = exact.as_slice() {
+                let pick: Vec<_> = if exact.is_empty() { found.iter().collect() } else { exact };
+                if let [(name, path)] = pick.as_slice() {
                     let file = path.to_str().ok_or("Invalid application path")?;
                     return desktop(
                         t,
@@ -803,4 +806,21 @@ fn unslashed_search_sentences_go_to_the_model() {
     assert!(matches!(request("search for login", None), Some(Request::Content(t, _)) if t == "login"));
     assert!(matches!(request("search \"login flow\"", None), Some(Request::Content(t, _)) if t == "login flow"));
     assert!(matches!(request("/search login flow", None), Some(Request::Content(t, _)) if t == "login flow"));
+}
+
+#[test]
+fn app_match_uses_every_word_of_the_request() {
+    let dir = std::env::temp_dir().join(format!("bribey-apps-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let entry = |file: &str, name: &str, extra: &str| fs::write(dir.join(file), format!("[Desktop Entry]\nType=Application\nName={name}\n{extra}\n")).unwrap();
+    entry("brave-browser.desktop", "Brave Web Browser", "Keywords=internet;web;");
+    entry("firefox.desktop", "Firefox", "GenericName=Web Browser");
+    entry("hidden.desktop", "Brave Hidden", "NoDisplay=true");
+    let dirs = [dir.clone()];
+    let names = |q: &str| apps_in(&dirs, q).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names("brave browser"), ["Brave Web Browser"]);
+    assert_eq!(names("web browser"), ["Brave Web Browser", "Firefox"]);
+    assert_eq!(names("brave"), ["Brave Web Browser"]);
+    assert!(names("brave editor").is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }
