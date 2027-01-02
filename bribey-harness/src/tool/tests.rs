@@ -250,3 +250,12 @@ fn shell_chains_commands_keeps_cd_takes_workdir_and_times_out() {
     let out = p.run("shell", json!({"command": "echo start && sleep 5", "timeout": 1})).unwrap();
     assert!(out.starts_with("timed out\nstart\n[stopped after 1 s"), "{out}");
 }
+
+#[test]
+fn a_call_after_prose_runs_with_either_key_order() {
+    let text = "Fixing now:\n\n{\"args\":{\"path\":\"a\",\"old\":\"x\",\"new\":\"y\"},\"tool\":\"edit\"}";
+    let reply = bribey_core::Reply { text: text.into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None };
+    let calls = crate::subagents::actions(&reply, &ChatTools::specs());
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "edit");
+}

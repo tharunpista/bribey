@@ -63,7 +63,8 @@ pub fn actions(reply: &Reply, specs: &[ToolSpec]) -> Vec<(String, Value)> {
     }
     // Prose first. An open code fence before the call means it is a quotation.
     // `<tool_call>` is the model's own marker, so it may follow prose on the same line; a JSON object may not.
-    let json = text.find("\n{\"tool\"").map(|i| i + 1);
+    // Either key order: the history the model is shown writes `args` first.
+    let json = ["\n{\"tool\"", "\n{\"args\""].iter().filter_map(|m| text.find(m)).min().map(|i| i + 1);
     let Some(at) = [text.find("<tool_call>"), json].into_iter().flatten().min() else {
         return Vec::new();
     };

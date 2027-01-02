@@ -86,3 +86,6 @@ CL = `openclaw/src/agents`.
 
 Not done in this step: the coding run still uses the old tools; `git_status`, `git_diff` and `run_check`
 stay separate (plan mode, `ask` and subagents have no shell).
+
+Output limit as built: 2,000 lines or 50 KB is the ceiling; the chat loop still lowers it to 8,000 bytes a
+result (16 KB for shell), so a task does not cost more tokens than before.

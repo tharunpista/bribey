@@ -7,6 +7,7 @@ Each task uses a fresh folder. Approvals are answered yes, except for anything t
 uses sudo, sends or downloads, or opens apps and browsers.
 """
 import argparse, os, pty, re, select, shutil, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -58,46 +59,60 @@ TASKS = {
 
 
 def run(name, binary, provider, timeout):
+    """A terminal for stdin (so approvals can be answered) and a pipe for stdout (so chat stays in line mode)."""
     seed, turns, check = TASKS[name]
     root = Path(tempfile.mkdtemp(prefix=f"bribey-real-{name}-"))
     if seed:
         seed(root)
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(root)
-        os.execvp(binary, [binary, "chat", "--provider", provider])
-    log, mark, queue, start = "", 0, ["/mode accept-edits", *turns], time.time()
-    finished = False
-    while time.time() - start < timeout:
-        if select.select([fd], [], [], 0.5)[0]:
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["setsid", "--ctty", "--wait", binary, "chat", "--provider", provider],
+                         cwd=root, stdin=slave, stdout=subprocess.PIPE, stderr=slave, start_new_session=True)
+    os.close(slave)
+    out, tty, seen_out, seen_tty = "", "", 0, 0
+    queue, start, finished = ["/mode accept-edits", *turns], time.time(), False
+
+    def send(text):
+        os.write(master, (text + "\n").encode())
+
+    while time.time() - start < timeout and p.poll() is None and not finished:
+        for fd in select.select([p.stdout.fileno(), master], [], [], 0.5)[0]:
             try:
-                log += ANSI.sub("", os.read(fd, 65536).decode("utf-8", "replace"))
+                data = ANSI.sub("", os.read(fd, 65536).decode("utf-8", "replace"))
             except OSError:
-                break
-        new = log[mark:]
-        if "assphrase" in new:
-            os.write(fd, b"\n")
-            mark = len(log)
-        elif new.rstrip().endswith("[y/N]"):
-            question = new.strip().splitlines()[-1]
-            os.write(fd, b"n\n" if REFUSE.search(question) else b"y\n")
-            mark = len(log)
-        elif new.endswith("bribey> "):
-            if not queue:
+                data = ""
+            if fd == master:
+                tty += data
+            else:
+                out += data
+        if "assphrase" in tty[seen_tty:]:
+            seen_tty = len(tty)
+            send("")
+        elif tty[seen_tty:].rstrip().endswith("[y/N]"):
+            question = tty[seen_tty:].strip().splitlines()[-1]
+            seen_tty = len(tty)
+            send("n" if REFUSE.search(question) else "y")
+        # A stray empty line can print a second prompt before /mode is answered, which would end the task early.
+        elif out[seen_out:].endswith("bribey> ") and (len(queue) > len(turns) or "mode: accept-edits" in out):
+            seen_out = len(out)
+            if queue:
+                send(queue.pop(0))
+            else:
                 finished = True
-                break
-            os.write(fd, (queue.pop(0) + "\n").encode())
-            mark = len(log)
-    try:
-        os.kill(pid, 9)
-        os.waitpid(pid, 0)
-    except OSError:
-        pass
+    exited = p.poll() is not None and not finished
+    if not exited:
+        send("/exit")
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["pkill", "-KILL", "-P", str(p.pid)], check=False)
+            p.kill()
+            p.wait()
+    os.close(master)
     ok = finished and check(root)
-    why = "" if ok else ("result not on disk" if finished else "timed out or exited early")
-    if PRINTED.search(log):
+    why = "" if ok else "result not on disk" if finished else "exited early" if exited else "timed out"
+    if PRINTED.search(out):
         ok, why = False, "a tool request was printed instead of run"
-    (root / "transcript.txt").write_text(log)
+    (root / "transcript.txt").write_text(out + "\n--- terminal ---\n" + tty)
     print(f"{'PASS' if ok else 'FAIL'}  {name:<9} {time.time() - start:6.1f}s  {why}  {'' if ok else root}", flush=True)
     if ok:
         shutil.rmtree(root, ignore_errors=True)
@@ -108,14 +123,17 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--provider", default="claude-sub")
     a.add_argument("--bin", default="bribey")
-    a.add_argument("--timeout", type=int, default=240)
+    a.add_argument("--timeout", type=int, default=150)
+    a.add_argument("--jobs", type=int, help="tasks at once; default 3, or 1 for a local model, which needs the whole GPU")
     a.add_argument("tasks", nargs="*")
     o = a.parse_args()
     unknown = [n for n in o.tasks if n not in TASKS]
     if unknown:
         a.error(f"unknown task {unknown}; choose from {', '.join(TASKS)}")
     names = o.tasks or list(TASKS)
-    passed = sum(run(n, o.bin, o.provider, o.timeout) for n in names)
+    jobs = o.jobs or (1 if re.search("local|gguf", o.provider) else 3)
+    with ThreadPoolExecutor(jobs) as pool:
+        passed = sum(pool.map(lambda n: run(n, o.bin, o.provider, o.timeout), names))
     print(f"{passed}/{len(names)} passed with {o.provider}")
     raise SystemExit(0 if passed == len(names) else 1)
 
