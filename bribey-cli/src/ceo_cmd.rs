@@ -3,12 +3,15 @@
 
 use std::time::Duration;
 
-use bribey_harness::company::{self, ceo, library, specialists};
+use bribey_harness::company::{self, ceo, learning, library, specialists};
 use bribey_providers::{default_profiles, route, Access, Profile, ProviderModel, Wire};
 
 use crate::{run_cmd, tui};
 
 pub fn run(args: &[String]) -> Result<i32, String> {
+    if maintenance(args) {
+        return manage(args);
+    }
     let (mut words, mut local) = (Vec::new(), false);
     for a in args {
         match a.as_str() {
@@ -87,4 +90,37 @@ fn lead() -> Result<Profile, String> {
         println!("warning: {w}");
     }
     Ok(choice.profile)
+}
+
+pub fn maintenance(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("--approve-skill" | "--create" | "--brief" | "--status" | "--learn"))
+}
+
+fn manage(args: &[String]) -> Result<i32, String> {
+    let dir = company::dir().ok_or("no settings folder; set BRIBEY_HOME")?;
+    match args {
+        [flag, name, reviewer] if flag == "--approve-skill" => {
+            library::approve(&dir, name, reviewer)?;
+            println!("Approved {name}. Add it to the skills list of the specialists that need it.");
+        }
+        [flag, template, name] if flag == "--create" => {
+            learning::create(&dir, template, name)?;
+            println!("Created {name}. Check its tools and acceptance checks in {}/specialists/{name}.toml", dir.display());
+        }
+        [flag, words @ ..] if flag == "--brief" => {
+            let request = words.join(" ");
+            company::work::check_request(&request)?;
+            let project = std::env::current_dir().map_err(|e| e.to_string())?;
+            println!("{}", bribey_harness::tools::visible_text(&learning::brief(&project, &request)));
+        }
+        [flag] if matches!(flag.as_str(), "--status" | "--learn") => {
+            let lines=learning::review(&dir,flag=="--learn")?;
+            if lines.is_empty(){println!("No specialists. Use bribey ceo --create rust backend");}
+            for line in lines {println!("{}",bribey_harness::tools::visible_text(&line));}
+            let project=std::env::current_dir().map_err(|e|e.to_string())?;
+            println!("{}",learning::recall(&dir,&project));
+        }
+        _ => return Err("usage: bribey ceo --approve-skill NAME REVIEWER | --create rust|web|review NAME | --brief REQUEST | --status | --learn".into()),
+    }
+    Ok(0)
 }

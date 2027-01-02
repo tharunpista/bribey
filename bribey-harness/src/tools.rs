@@ -96,7 +96,9 @@ fn checked(root: &Path, rel: &str) -> Result<PathBuf, String> {
 /// A checked regular file (reading a FIFO would hang) with its metadata.
 fn checked_file(root: &Path, rel: &str) -> Result<(PathBuf, fs::Metadata), String> {
     let path = checked(root, rel)?;
-    let meta = fs::symlink_metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
+    let meta = fs::symlink_metadata(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { format!("FILE_MISSING: {rel}") } else { format!("{rel}: {e}") }
+    })?;
     if !meta.is_file() {
         return Err(format!("{rel} is not a regular file"));
     }
@@ -150,7 +152,7 @@ pub fn registry() -> Vec<ToolSpec> {
     vec![
         spec("read", "Show a file with line numbers, from line offset, at most limit lines. A .png, .jpg or .webp gives the image (or IMAGE_NOT_SUPPORTED with its size and colours).", json!({"path": text, "offset": int, "limit": int}), &["path"]),
         spec("list", "Tree of a folder, to the given depth (1 to 6).", json!({"path": text, "depth": int}), &[]),
-        spec("glob", "Find files by name pattern: *, ?, **.", json!({"pattern": text}), &["pattern"]),
+        spec("glob", "Find files by name pattern: *, ?, **. To locate relevant files use pattern * and focus words such as login form. Ranked paths are suggestions.", json!({"pattern": text, "focus": text}), &["pattern"]),
         spec("grep", "Search file contents with a regex. context: lines around each match (0 to 5).", json!({"pattern": text, "path": text, "ignore_case": flag, "context": int}), &["pattern"]),
         spec("find_symbol", "Where an identifier is defined.", json!({"name": text}), &["name"]),
         spec("find_references", "Every use of an identifier.", json!({"name": text}), &["name"]),
@@ -435,13 +437,30 @@ fn glob(root: &Path, args: &Value, may: &dyn Fn(&str) -> bool, cancel: &AtomicBo
     let matcher = glob_regex(&pattern)?;
     let (files, cut) = walk_files(&base, &start, cancel)?;
     let outside = !prefix.is_empty();
-    let mut hits: Vec<String> = files
+    let matches = files
         .into_iter()
         .filter(|f| outside || may(f))
         .map(|f| format!("{prefix}{f}"))
-        .filter(|f| matcher.is_match(f))
-        .take(MAX_DIR_ENTRIES + 1)
-        .collect();
+        .filter(|f| matcher.is_match(f));
+    let terms: Vec<_> = args["focus"].as_str().unwrap_or("")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty()).take(12).map(str::to_lowercase).collect();
+    let mut hits: Vec<String> = if terms.is_empty() {
+        matches.take(MAX_DIR_ENTRIES + 1).collect()
+    } else {
+        let mut ranked: Vec<_> = matches.filter_map(|path| {
+            let lower = path.to_lowercase();
+            let file = lower.rsplit('/').next().unwrap_or_default();
+            let score: usize = terms.iter().map(|term| {
+                if file.split('.').next() == Some(term.as_str()) { 8 }
+                else if file.contains(term) { 4 }
+                else { usize::from(lower.contains(term)) }
+            }).sum();
+            (score > 0).then_some((std::cmp::Reverse(score), path.matches('/').count(), path))
+        }).collect();
+        ranked.sort_unstable();
+        ranked.into_iter().take(MAX_DIR_ENTRIES + 1).map(|(_, _, p)| p).collect()
+    };
     if hits.len() > MAX_DIR_ENTRIES {
         hits[MAX_DIR_ENTRIES] = "[more files omitted]".into();
     }
@@ -1009,6 +1028,7 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
 
 /// Tools for the chat, which works on the real project: every call goes through `Policy::authorize`.
 pub struct ChatTools {
+    private_navigation: bool,
     env: Shared,
     policy: Policy,
     /// Whether the current call has its audit line.
@@ -1262,6 +1282,10 @@ impl ChatTools {
     /// `home` holds the user's rules and the audit log. A project that contains the home folder is refused, so
     /// that reading without asking can never mean reading the whole account.
     pub fn new(root: &Path, mode: Mode, home: Option<&Path>) -> Result<ChatTools, String> {
+        Self::init(root, mode, home, true)
+    }
+
+    fn init(root: &Path, mode: Mode, home: Option<&Path>, extensions: bool) -> Result<ChatTools, String> {
         let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         // A drive root (`/` on Windows is the root of the current drive) has no parent; it is refused like a root on Unix.
         let at_root = root.parent().is_none();
@@ -1272,9 +1296,9 @@ impl ChatTools {
         let contract = Contract { allow_new_files: true, ..Default::default() };
         let env = Env { root, contract, read_only: false, check_timeout: SHELL_TIMEOUT, max_search_hits: MAX_HITS, cancel: Default::default(), lint: crate::lint::load(home), first_check: None, vision: false };
         let outputs = home.map(|h| h.join("outputs"));
-        let plugins = Rc::new(crate::plugins::load(&env.root, home));
+        let plugins = Rc::new(if extensions { crate::plugins::load(&env.root, home) } else { Plugins::default() });
         let env = Rc::new(RefCell::new(env));
-        Ok(ChatTools { env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, plugins })
+        Ok(ChatTools { private_navigation: false, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, plugins })
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -1332,6 +1356,7 @@ impl ChatTools {
         self.policy.authorize(Action::Read, ".", "task", false, &mut ask)?;
         let policy = Policy { mode: Mode::Plan, rules: self.policy.rules.clone(), log: self.policy.log.clone() };
         let child = ChatTools {
+            private_navigation: false,
             env: self.env.clone(),
             policy,
             logged: false,
@@ -1638,7 +1663,7 @@ impl ChatTools {
     ) -> Result<(), String> {
         self.logged = true;
         // The query string of a URL can carry a token, so it is not logged.
-        let logged = if action == Action::Web { target.split('?').next().unwrap_or("") } else { target };
+        let logged = if self.private_navigation { "[private]" } else if action == Action::Web { target.split('?').next().unwrap_or("") } else { target };
         // A cancel that arrives while the question is open must not run the call.
         let mut ask = || approve(&visible_text(question)) && !cancel.load(Ordering::SeqCst);
         self.policy.authorize(action, target, logged, force_ask, &mut ask)
@@ -1659,7 +1684,7 @@ impl ChatTools {
             is_test_path(&test_rule(&env.root, &env.contract.checks), &rel)
         });
         let question = if test { format!("TEST FILE change, needs its own yes: {question}") } else { question.to_string() };
-        self.permit(action, path, force_ask || test, &question, approve, cancel)
+        self.permit(action, path, (force_ask || test) && self.mode() != Mode::DontAsk, &question, approve, cancel)
     }
 
     /// Hides from the list and find tools every file that a rule keeps `read` from.
@@ -1682,7 +1707,7 @@ impl ChatTools {
         if let Some(plugin) = self.plugin(name) {
             let shown: String = args.to_string().chars().take(2000).collect();
             let question = format!("run plugin tool {name}: {}?\nargs: {shown}", command_text(&plugin.command)?);
-            self.permit(plugin.action, &plugin.target(), false, &question, approve, cancel)?;
+            self.permit(plugin.action, &plugin.target(), self.mode() == Mode::DontAsk, &question, approve, cancel)?;
             self.hide_unreadable(cancel)?;
             let contract = self.env.borrow().contract.clone();
             let clean = |text: &str| if contract.protected.is_empty() { text.to_string() } else { redact(&root, &contract, text) };
@@ -1802,6 +1827,9 @@ impl ChatTools {
                 if exists && !overwrite {
                     return Err(exists_error(&rel));
                 }
+                if exists && self.mode() == Mode::DontAsk {
+                    self.permit(Action::Edit, path, false, &format!("edit {rel}?"), approve, cancel)?;
+                }
                 let verb = if exists { "overwrite" } else { "create" };
                 let question = format!("{verb} {rel} ({} bytes)?{}", content.len(), preview('+', content));
                 self.permit_change(Action::Write, path, exists, &question, approve, cancel)?;
@@ -1819,16 +1847,19 @@ impl ChatTools {
                 let how = crate::winshell::how(unconfined, background);
                 let question = format!("run {how}: {command}?");
                 // Unconfined, every command is asked about: an allow rule, a project's included, does not skip it.
-                self.permit(Action::Shell, &command, unconfined, &question, approve, cancel)?;
+                let automatic = self.mode() == Mode::DontAsk;
+                let confirm = unconfined || (automatic && (!cfg!(target_os = "linux") || crate::permission::needs_confirmation(&argv)));
+                self.permit(Action::Shell, &command, confirm, &question, approve, cancel)?;
+                let protect = automatic && !confirm;
                 if background {
                     let out = self.new_output().map_err(|e| format!("cannot save the output: {e}"))?;
                     let file = out.0.clone();
-                    let job = crate::background::start(&argv, &root, out, cancel).inspect_err(|_| {
+                    let job = crate::background::start(&argv, &root, out, cancel, protect).inspect_err(|_| {
                         let _ = fs::remove_file(file);
                     })?;
                     return Ok(format!("started background job {job}; shell_output reads it, shell_stop ends it"));
                 }
-                let out = crate::sandbox::run(&argv, &root, SHELL_TIMEOUT, cancel)?;
+                let out = crate::sandbox::run_guarded(&argv, &root, SHELL_TIMEOUT, cancel, protect)?;
                 let how = match (out.timed_out, out.code) {
                     (true, _) => "timed out".to_string(),
                     (_, Some(code)) => format!("exit {code}"),
@@ -1856,7 +1887,7 @@ impl ChatTools {
                 if !url.username().is_empty() || url.password().is_some() {
                     return Err("URLs with a user name or password are not fetched".into());
                 }
-                self.permit(Action::Web, url.as_str(), false, &format!("fetch {url}?"), approve, cancel)?;
+                self.permit(Action::Web, url.as_str(), self.mode() == Mode::DontAsk, &format!("fetch {url}?"), approve, cancel)?;
                 fetch(&url)
             }
             "web_search" => {
@@ -1927,6 +1958,38 @@ mod tests {
     }
 
     /// A project folder and a separate home for rules and the audit log.
+    #[test]
+    fn locator_respects_denials_and_target_kind() {
+        use super::navigation::Target;
+        let (root, home, mut t) = chat("locator", &rule("read", "private", "deny"));
+        fs::create_dir_all(root.join("private/login")).unwrap();
+        fs::create_dir_all(root.join("public/login")).unwrap();
+        fs::write(root.join("login"), "root file").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut ask = |_: &str| panic!("unexpected prompt");
+        let hits = t.locate("login", Target::Folder, &mut ask, &cancel).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(t.preview("login", Target::Folder, &mut ask, &cancel).unwrap().0, "public/login");
+        assert!(t.preview("private", Target::Folder, &mut ask, &cancel).is_err());
+        assert!(t.preview("../outside", Target::Any, &mut ask, &cancel).is_err());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn focused_search_ranks_visible_paths_only() {
+        let (root, home, mut t) = chat("focus", &rule("read", "secret/login.rs", "deny"));
+        for dir in ["login", "secret", "src"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        for file in ["login/util.rs", "secret/login.rs", "src/login.rs", "src/main.rs"] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        let (out, questions) = call(&mut t, "glob", json!({"pattern":"*", "focus":"Login"}), false);
+        assert!(questions.is_empty());
+        assert_eq!(out.unwrap(), "src/login.rs\nlogin/util.rs");
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(home);
+    }
+
     fn chat(name: &str, rules: &str) -> (PathBuf, PathBuf, ChatTools) {
         let d = scratch(name);
         let home = d.with_extension("home");
@@ -1966,6 +2029,35 @@ mod tests {
     }
 
     #[test]
+    fn dont_ask_confirms_transfers_and_removals_even_with_allow_rules() {
+        let rules = rule("shell", "*", "allow") + &rule("web", "*", "allow") + &rule("edit", "locked.txt", "deny");
+        let (root, home, mut tools) = chat("auto-permissions", &rules);
+        tools.policy.mode = Mode::DontAsk;
+        fs::write(root.join("locked.txt"), "protected").unwrap();
+        for content in ["first", "second"] {
+            let (out, prompts) = call(&mut tools, "write", json!({"path":"new.txt","content":content,"overwrite":true}), false);
+            assert!(out.is_ok() && prompts.is_empty(), "{out:?}");
+        }
+        assert!(call(&mut tools, "write", json!({"path":"locked.txt","content":"oops","overwrite":true}), true).0.is_err());
+        for argv in [json!(["rm","new.txt"]),json!(["curl","https://example.org"]),json!(["git","clone","example"])] {
+            let (out, prompts) = call(&mut tools,"shell",json!({"argv":argv}),false);
+            assert!(out.is_err() && prompts.len()==1, "{out:?}");
+        }
+        assert_eq!(call(&mut tools,"fetch",json!({"url":"https://example.org"}),false).1.len(),1);
+        #[cfg(target_os="linux")]
+        {
+            let (out, prompts) = call(&mut tools,"shell",json!({"argv":["python3","-c","import os; os.unlink('new.txt')"]}),false);
+            assert!(out.is_err() && prompts.len() == 1);
+            let argv = ["python3", "-c", "import os; os.unlink('new.txt')"].map(String::from);
+            let guarded = crate::sandbox::run_guarded(&argv, &root, SHELL_TIMEOUT, &AtomicBool::new(false), true).unwrap();
+            assert!(guarded.output.contains("PermissionError"));
+        }
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(),"second");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn a_test_change_needs_its_own_yes_in_accept_edits_even_with_an_allow_rule() {
         let rules = rule("edit", "tests/*", "allow") + &rule("write", "*", "allow");
         let (d, mut t) = test_project("chat-testgate", Mode::AcceptEdits, &rules);
@@ -1990,7 +2082,8 @@ mod tests {
             assert!(out.is_ok() && asked.len() == 1, "{out:?} {asked:?}");
         }
         t.policy.mode = Mode::DontAsk;
-        assert!(call(&mut t, "edit", json!({"path": "tests/want.txt", "old": "two", "new": "x"}), true).0.is_err());
+        let (out, prompts) = call(&mut t, "edit", json!({"path": "tests/want.txt", "old": "two", "new": "x"}), false);
+        assert!(out.is_ok() && prompts.is_empty());
     }
 
     #[test]
@@ -2916,3 +3009,6 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 }
+
+#[path = "navigation.rs"]
+pub mod navigation;

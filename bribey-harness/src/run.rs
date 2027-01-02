@@ -191,12 +191,13 @@ pub fn run_task_with(
     subagents: Option<Subagents>,
     ask: Option<Ask>,
 ) -> Result<TaskReport, String> {
-    run_task_limited(spec, model, available_skills, approver, subagents, None, ask)
+    run_task_limited(spec, model, available_skills, approver, subagents, None, ask, None)
 }
 
 /// `run_task_with`, offering only the tools in `only` (`None`: all of them). It comes with the user's own request,
 /// because the goal built around it (roles, skills, an earlier failure) may hold bug words the user never wrote.
-pub(crate) fn run_task_limited(
+#[allow(clippy::too_many_arguments)]
+pub fn run_task_limited(
     spec: &TaskSpec,
     model: &mut dyn Model,
     available_skills: &[Skill],
@@ -204,6 +205,7 @@ pub(crate) fn run_task_limited(
     subagents: Option<Subagents>,
     only: Option<(&[String], &str)>,
     ask: Option<Ask>,
+    checkpoint: Option<Box<dyn crate::checkpoint::Store>>,
 ) -> Result<TaskReport, String> {
     let started = Instant::now();
     let started_at = unix_secs();
@@ -277,7 +279,9 @@ pub(crate) fn run_task_limited(
         goal.push_str(&format!("\n\nSkill {} (v{}): {}\n{}", s.name, s.version, s.description, s.guidance));
     }
     log("skills", json!({"used": skills_used}));
-    let bug = reports_a_bug(only.map_or(&spec.goal, |(_, request)| request));
+    // Only the request counts: recorded "Project history" lessons mention fixes and errors in every project.
+    let request = only.map_or(spec.goal.as_str(), |(_, request)| request);
+    let bug = reports_a_bug(request.split("\nProject history: ").next().unwrap_or(request));
     if bug && only.is_none_or(|(o, _)| o.iter().any(|n| n == "run_check")) {
         goal.push_str(REPRODUCE);
     }
@@ -357,6 +361,16 @@ pub(crate) fn run_task_limited(
     if let Some(r) = &runner {
         tools = hooks::wrap(tools, r, limits.max_observation_bytes);
         limits.system_context = r.session_context();
+    }
+    if let Some(store) = checkpoint {
+        if runner.is_some() || !plugin_names.is_empty() {
+            return Err("Edit checkpoints require a run without hooks or plugins".into());
+        }
+        let count = crate::checkpoint::attach(store, spec, &before, &mut tools)?;
+        log("checkpoint", json!({"restored_edits": count}));
+        if count > 0 {
+            limits.system_context.push_str(&format!("\nRestored {count} staged edits. Inspect current files before continuing. Re-run checks."));
+        }
     }
     let mut refusals = 0u32;
 
@@ -478,7 +492,7 @@ pub(crate) fn run_task_limited(
     let mut test_changes = Changes::new();
     let mut tests_required = false;
     if final_outcome.is_success() {
-        let (code, tests) = verify::split_tests(&contract, &manifest_out);
+        let (code, tests) = verify::split_candidate(&contract, &manifest_out, &spec.source, &spec.scratch);
         let cancel = spec.limits.cancel.clone().unwrap_or_default();
         let fresh = |set: &Changes| {
             verify::fresh_check(&spec.source, &spec.scratch, set, &contract, spec.check_timeout, &cancel)

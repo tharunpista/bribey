@@ -422,7 +422,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         return cmd_undo(&args[1..]).map(|_| 0);
     }
     // `--local` uses no key, so the vault stays locked.
-    if args.first().map(String::as_str) == Some("ceo") && args.iter().any(|a| a == "--local") {
+    if args.first().map(String::as_str) == Some("ceo") && (args.iter().any(|a| a == "--local") || ceo_cmd::maintenance(&args[1..])) {
         return ceo_cmd::run(&args[1..]);
     }
     keys_cmd::unlock_if_stored();
@@ -492,11 +492,14 @@ const USAGE: &str = "usage:
   bribey ask   [--provider NAME] TEXT
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
                --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
-               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--checkpoint NAME] [--patch FILE] [--provider NAME] [--skills DIR]
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
                [--trace]  one line per model step (no values but a failed check's output) in runs/RUN_ID/trace.jsonl
                [--answer]  the goal is a question: finish with no change is done
                [--interactive]  read ask_user answers from stdin (on by default in a terminal)
+  bribey ceo --approve-skill NAME REVIEWER
+  bribey ceo --create rust|web|review NAME
+  bribey ceo --brief REQUEST | --status | --learn
   bribey ceo [--local] [--allow-unsandboxed-checks] REQUEST
                                the strongest ranked model plans, builds and checks on a copy; writes a patch, not your files
                                a paid model needs ceo_daily_cap_usd in SETTINGS/settings.toml; --local: GGUF only
@@ -511,6 +514,7 @@ const USAGE: &str = "usage:
   bribey --version
 
 in the session, /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what a task may do;
+dont-ask allows routine actions and confirms downloads and removals.
 rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml
 memory: saved automatically from chat; /memory lists it; notes in SETTINGS/memory/
 SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribey (Windows)
@@ -570,6 +574,7 @@ fn cmd_hooks(args: &[String]) -> Result<i32, String> {
 
 /// Split a check string on spaces. No shell: quotes and pipes are not interpreted.
 fn cmd_run(args: &[String]) -> Result<i32, String> {
+    let mut checkpoint = None;
     let mut r = run_cmd::RunArgs {
         provider: "local".into(),
         workspace: PathBuf::new(),
@@ -611,14 +616,15 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--interactive" => r.interactive = true,
             "--allow-new-files" => r.allow_new_files = true,
             "--allow-read" => bribey_harness::workspace::allow_read(std::path::Path::new(it2.next().ok_or("--allow-read needs a folder")?))?,
-            "--keep-recent" => r.keep_recent = it2.next().and_then(|v| v.parse().ok()),
-            "--token-budget" => r.token_budget = it2.next().and_then(|v| v.parse().ok()),
-            "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),
-            "--old-bytes" => r.old_bytes = it2.next().and_then(|v| v.parse().ok()),
+            "--keep-recent" => r.keep_recent = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--keep-recent needs a number")?),
+            "--token-budget" => r.token_budget = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--token-budget needs a number")?),
+            "--time-limit" => r.time_limit = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--time-limit needs seconds")?),
+            "--old-bytes" => r.old_bytes = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--old-bytes needs a number")?),
             "--allow-delete" => r.allow_delete = true,
             "--subagents" => r.subagents = it2.next().and_then(|v| v.parse().ok()).ok_or("--subagents needs a number")?,
             "--require-sandbox" => r.require_sandbox = true,
             "--allow-unsandboxed-checks" => bribey_harness::verify::allow_unsandboxed(),
+            "--checkpoint" => checkpoint = Some(it2.next().cloned().ok_or("--checkpoint needs a name")?),
             "--patch" => r.patch = Some(PathBuf::from(it2.next().cloned().ok_or("--patch needs a file")?)),
             "--max-steps" => r.max_steps = it2.next().and_then(|v| v.parse().ok()).ok_or("--max-steps needs a number")?,
             "--skills" => r.skills_dir = PathBuf::from(it2.next().cloned().ok_or("--skills needs a value")?),
@@ -628,7 +634,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     if r.workspace.as_os_str().is_empty() || r.goal.is_empty() || (r.allowed.is_empty() && !r.answer) {
         return Err(format!("run needs --workspace, --goal and at least one --allow\n{USAGE}"));
     }
-    run_cmd::run(r)
+    run_cmd::run(r, checkpoint)
 }
 
 fn main() {

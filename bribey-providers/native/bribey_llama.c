@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "llama.h"
 #include "ggml-backend.h"
 
@@ -14,7 +15,56 @@ typedef struct {
     const struct llama_vocab *vocab;
     int n_ctx;
     const unsigned char *cancel; /* the running call's flag; NULL between calls */
+    /* Checkpoint near the end of the last prompt: its first n_kept tokens are still in memory, and `state` holds the part
+     * (recurrent/hybrid, sliding window) that cannot be rewound by removing positions. */
+    llama_token *kept;
+    uint8_t *state;
+    size_t state_len;
+    int n_kept;
 } bribey_h;
+
+/* Tokens left after the checkpoint: the template's generation prompt is not repeated in the next turn's history. */
+#define BRIBEY_CHECKPOINT_TAIL 16
+
+/* How many leading tokens of `next` the checkpoint covers: all of `kept` or nothing, always leaving one to decode. */
+int bribey_reusable(const int *kept, int n_kept, const int *next, int n_next) {
+    if (n_kept <= 0 || n_kept >= n_next || memcmp(kept, next, (size_t)n_kept * sizeof *kept) != 0) return 0;
+    return n_kept;
+}
+
+static bool decode(bribey_h *h, llama_token *toks, int n) {
+    return n <= 0 || llama_decode(h->ctx, llama_batch_get_one(toks, n)) == 0;
+}
+
+/* Reads the prompt, restoring the checkpoint when this prompt starts with it. One checkpoint per model: a side call with
+ * a different prompt (summary, subagent) replaces it. */
+static bool read_prompt(bribey_h *h, llama_token *toks, int nt, int *reused) {
+    llama_memory_t mem = llama_get_memory(h->ctx);
+    int from = bribey_reusable(h->kept, h->n_kept, toks, nt);
+    if (from && !(llama_state_seq_set_data_ext(h->ctx, h->state, h->state_len, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+                  && llama_memory_seq_rm(mem, 0, from, -1)))
+        from = 0;
+    if (!from) { llama_memory_clear(mem, true); h->n_kept = 0; }
+    *reused = from;
+
+    int at = nt - BRIBEY_CHECKPOINT_TAIL;
+    if (at > from) {
+        if (!decode(h, toks + from, at - from)) { h->n_kept = 0; return false; }
+        h->n_kept = 0;
+        size_t len = llama_state_seq_get_size_ext(h->ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        uint8_t *state = realloc(h->state, len ? len : 1);
+        if (state) h->state = state;
+        llama_token *kept = realloc(h->kept, (size_t)at * sizeof *kept);
+        if (kept) h->kept = kept;
+        if (len && state && kept) {
+            h->state_len = llama_state_seq_get_data_ext(h->ctx, state, len, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            memcpy(kept, toks, (size_t)at * sizeof *kept);
+            if (h->state_len) h->n_kept = at;
+        }
+        from = at;
+    }
+    return decode(h, toks + from, nt - from);
+}
 
 static bool is_cancelled(const unsigned char *flag) {
     return flag && __atomic_load_n(flag, __ATOMIC_SEQ_CST);
@@ -68,6 +118,9 @@ void *bribey_load(const char *path, int n_gpu_layers, int n_ctx, const unsigned 
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = (uint32_t)n_ctx;
     cp.n_batch = (uint32_t)n_ctx;
+    /* llama.cpp defaults to 4 threads. One per physical core, as in bribey_asr.c. */
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    cp.n_threads = cp.n_threads_batch = cpus > 16 ? 8 : cpus > 1 ? (int)(cpus / 2) : 1;
     struct llama_context *c = llama_init_from_model(m, cp);
     if (!c) { llama_model_free(m); set_err(err, errlen, "llama.cpp could not create a context (not enough memory?)"); return NULL; }
     bribey_h *h = calloc(1, sizeof *h);
@@ -81,7 +134,7 @@ void *bribey_load(const char *path, int n_gpu_layers, int n_ctx, const unsigned 
 }
 
 static int chat(bribey_h *h, int n_msg, const char **roles, const char **contents, int max_tokens,
-                char *out, int outlen, int *prompt_tokens, int *completion_tokens, char *err, int errlen) {
+                char *out, int outlen, int *prompt_tokens, int *completion_tokens, int *reused_tokens, char *err, int errlen) {
     if (!h || n_msg <= 0) { set_err(err, errlen, "no model or no messages"); return 1; }
     struct llama_chat_message *msgs = calloc((size_t)n_msg, sizeof *msgs);
     if (!msgs) { set_err(err, errlen, "out of memory"); return 1; }
@@ -115,8 +168,7 @@ static int chat(bribey_h *h, int n_msg, const char **roles, const char **content
         return 1;
     }
 
-    llama_memory_clear(llama_get_memory(h->ctx), true);
-    if (llama_decode(h->ctx, llama_batch_get_one(toks, nt)) != 0) {
+    if (!read_prompt(h, toks, nt, reused_tokens)) {
         free(toks);
         set_err(err, errlen, "llama.cpp failed to read the prompt");
         return 1;
@@ -151,10 +203,10 @@ static int chat(bribey_h *h, int n_msg, const char **roles, const char **content
  * *completion_tokens get the counts. */
 int bribey_chat(void *hp, int n_msg, const char **roles, const char **contents, int max_tokens,
                 char *out, int outlen, int *prompt_tokens, int *completion_tokens,
-                const unsigned char *cancel, char *err, int errlen) {
+                int *reused_tokens, const unsigned char *cancel, char *err, int errlen) {
     bribey_h *h = (bribey_h *)hp;
     if (h) h->cancel = cancel;
-    int rc = chat(h, n_msg, roles, contents, max_tokens, out, outlen, prompt_tokens, completion_tokens, err, errlen);
+    int rc = chat(h, n_msg, roles, contents, max_tokens, out, outlen, prompt_tokens, completion_tokens, reused_tokens, err, errlen);
     if (h) h->cancel = NULL;
     return is_cancelled(cancel) ? 2 : rc;
 }
@@ -164,5 +216,7 @@ void bribey_free(void *hp) {
     if (!h) return;
     llama_free(h->ctx);
     llama_model_free(h->model);
+    free(h->kept);
+    free(h->state);
     free(h);
 }

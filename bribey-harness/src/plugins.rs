@@ -295,7 +295,7 @@ pub(crate) fn execute(argv: &[String], root: &Path, input: String, timeout: Dura
     }
 
     // The shell's sandbox and refusal, with `run_check`'s environment.
-    let mut command = crate::sandbox::command(argv, root)?;
+    let mut command = crate::sandbox::command(argv, root, false)?;
     let tmp = command.get_envs().find(|(k, _)| *k == "TMPDIR").and_then(|(_, v)| v.map(ToOwned::to_owned));
     command.env_clear().envs(crate::verify::check_env(root));
     if let Some(t) = &tmp {

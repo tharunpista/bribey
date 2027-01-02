@@ -10,3 +10,6 @@ pub use kernel::{run, Report, Tool};
 pub use limits::Limits;
 pub use model::{Message, Model, ModelError, Reply, Role, ToolCall, ToolSpec};
 pub use outcome::Outcome;
+
+pub mod protocol;
+pub mod runtime;

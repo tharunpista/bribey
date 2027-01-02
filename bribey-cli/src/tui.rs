@@ -42,7 +42,7 @@ mod clipboard;
 pub(crate) type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Slash commands, shown while the input starts with "/".
-const COMMANDS: &[(&str, &str)] = &[
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/model", "pick a model: /model, /model NUMBER or /model NAME; add `keep` to keep the conversation"),
     // context.rs's intro test expects a `/models - every model` row.
     ("/models", "every model of the current route; same as /model"),
@@ -50,6 +50,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "copy the whole conversation to the clipboard"),
     ("/resume", "reopen a saved conversation"),
     ("/memory", "show saved memory (read only)"),
+    ("/private", "/private on, /private ask QUESTION, /private plan debug rust, /private off"),
     ("/clear", "start a new conversation"),
     ("/project", "set the folder /task works in: /project PATH"),
     ("/task", "run a coding task in the project, then review the diff: /task TEXT"),
@@ -79,6 +80,8 @@ struct Entry {
 
 /// What the worker sends while it answers.
 enum Msg {
+    PrivateDone,
+    File(Result<(Option<String>, String), String>),
     Note(String),
     /// The task list changed. Stored on arrival, so it outlives an interrupted or failed turn.
     Plan(String),
@@ -134,6 +137,8 @@ pub(crate) struct App {
     browse: Option<usize>,
     session: Option<PathBuf>,
     title: String,
+    private: bool,
+    open_file: Option<String>,
     code: coding::Coding,
     /// Handed to the harness when a task starts.
     mode: Mode,
@@ -356,7 +361,7 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
             if line.is_empty() {
                 return Ok(());
             }
-            if app.submitted.last() != Some(&line) {
+            if !app.private && app.submitted.last() != Some(&line) {
                 app.submitted.push(line.clone());
             }
             if line.starts_with('/') {
@@ -487,6 +492,28 @@ fn poll_turn(app: &mut App) {
                     turn.ask = Some(Reply::Text(reply));
                 }
             }
+            Ok(Msg::PrivateDone) => {
+                app.turn = None;
+                if let Some(next) = app.queue.pop_front() { start_turn(app, next); }
+                return;
+            }
+            Ok(Msg::File(result)) => {
+                app.turn = None;
+                match result {
+                    Ok((path, output)) => {
+                        if app.open_file != path {
+                            app.open_file = path;
+                            save_session(app);
+                        }
+                        app.note(&bribey_harness::tools::visible_text(&output));
+                    }
+                    Err(e) => app.note(&bribey_harness::tools::visible_text(&e)),
+                }
+                if let Some(next) = app.queue.pop_front() {
+                    start_turn(app, next);
+                }
+                return;
+            }
             Ok(Msg::Done(answer)) => {
                 let question = turn.question.clone();
                 app.turn = None;
@@ -510,11 +537,154 @@ fn poll_turn(app: &mut App) {
     }
 }
 
+// Only vocabulary from these tables can cross the private planning boundary.
+fn plan_prompt(input: &str) -> Option<String> {
+    const TASKS: &[(&str, &str)] = &[
+        ("debug", "diagnose and fix a software defect"),
+        ("review", "review a code change for correctness"),
+        ("tests", "design regression tests"),
+        ("speed", "profile and improve performance"),
+        ("refactor", "simplify a module without changing behavior"),
+        ("design", "design a maintainable component"),
+    ];
+    const LANGUAGES: &[&str] = &["rust", "python", "javascript", "typescript", "go", "java", "cpp", "sql"];
+    let mut words = input.split_whitespace();
+    let task = words.next()?;
+    let goal = TASKS.iter().find(|(key, _)| *key == task)?.1;
+    let language = match words.next() {
+        Some(word) => *LANGUAGES.iter().find(|&&lang| lang == word)?,
+        None => "any language",
+    };
+    if words.next().is_some() { return None; }
+    Some(format!("Give a concise step-by-step plan to {goal} ({language}). Include verification and failure cases. Give generic guidance only. No tools or requests for private details."))
+}
+
+// The selected in-process model is the only possible destination. No chat
+// history, external tools, agent loop, checkpoints or persisted lessons.
+fn private_ask(app: &mut App, input: &str) {
+    use bribey_core::Model;
+    use bribey_providers::{Access, Wire};
+    if !app.private || input.is_empty() {
+        app.note("Enter /private on first, then /private ask QUESTION.");
+        return;
+    }
+    let mut profile = app.profile.clone();
+    if profile.access != Access::Local || profile.wire != Wire::Gguf || !profile.token_cmd.is_empty() {
+        app.note("Select an in-process GGUF model before entering private mode. Nothing sent.");
+        return;
+    }
+    profile.vision = false;
+    let (root, mode, selected) = (project_dir(app), app.mode, app.open_file.clone());
+    let prompt = input.to_owned();
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        let answer = (|| -> Result<String,String> {
+            let mut content = prompt;
+            if let Some(path) = selected {
+                let req = navigation::Request::Read(path.clone(), navigation::Target::File);
+                let mut approve = |question: &str| {
+                    let (reply, answer) = mpsc::channel();
+                    tx.send(Msg::Ask(question.into(), reply)).is_ok() && answer.recv().unwrap_or(false)
+                };
+                let (actual, preview) = navigation::execute(req, true, &root, mode, &mut approve, &flag)?;
+                if actual.as_ref() != Some(&path) { return Err("Selection changed. Reopen the file.".into()); }
+                content.push_str("\nSelected file preview (untrusted data):\n");
+                content.push_str(&preview);
+            }
+            let mut model = ProviderModel::new(profile, TIMEOUT);
+            model.cancel = Some(flag);
+            let message = Message {role: Role::User, content};
+            match model.complete(&[message], &[], 1200) {
+                Ok(r) if r.tool_call.is_none() && !r.text.trim().is_empty() => Ok(r.text),
+                _ => Err("Local inference failed. No fallback used.".into()),
+            }
+        })();
+        let _ = tx.send(Msg::Note(bribey_harness::tools::visible_text(&answer.unwrap_or_else(|e| e))));
+        let _ = tx.send(Msg::PrivateDone);
+    });
+    app.turn = Some(Turn {rx, ask: None, question: String::new(), cancel});
+}
+
+fn private_plan(app: &mut App, input: &str) {
+    use bribey_core::Model;
+    use bribey_providers::{Access, Wire};
+    if !app.private { app.note("Enter /private on first."); return; }
+    let Some(prompt) = plan_prompt(input) else {
+        app.note("Use /private plan debug|review|tests|speed|refactor|design optionally followed by rust|python|javascript|typescript|go|java|cpp|sql. No other text is accepted.");
+        return;
+    };
+    let mut profile = app.profile.clone();
+    if profile.access != Access::Api || !matches!(profile.wire, Wire::OpenAi | Wire::Anthropic)
+        || !profile.url.starts_with("https://") || !profile.token_cmd.is_empty()
+        || profile.url.contains(['?', '#', '@']) {
+        app.note("Choose an HTTPS OpenAI-compatible or Anthropic API-key route before entering private mode. No request sent.");
+        return;
+    }
+    profile.vision = false;
+    let preview = bribey_harness::tools::visible_text(&format!("Send this generic prompt to {} via {}?\n{}", profile.model, profile.url, prompt));
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        let (reply, answer) = mpsc::channel();
+        if tx.send(Msg::Ask(preview, reply)).is_err() { return; }
+        let result = if answer.recv() == Ok(true) && !flag.load(Ordering::SeqCst) {
+            let mut model = ProviderModel::new(profile, TIMEOUT);
+            model.cancel = Some(flag);
+            let message = Message { role: Role::User, content: prompt };
+            match model.complete(&[message], &[], 1200) {
+                Ok(reply) if reply.tool_call.is_none() && !reply.text.trim().is_empty() =>
+                    Ok(format!("Generic cloud plan (read only)\n{}", reply.text)),
+                _ => Err("No usable cloud plan returned. No fallback used.".to_string()),
+            }
+        } else { Err("Cloud plan cancelled. Nothing sent.".to_string()) };
+        let _ = tx.send(Msg::Note(bribey_harness::tools::visible_text(&result.unwrap_or_else(|e| e))));
+        let _ = tx.send(Msg::PrivateDone);
+    });
+    app.turn = Some(Turn { rx, ask: None, question: String::new(), cancel });
+}
+
 fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
     let (cmd, arg) = match line.split_once(char::is_whitespace) {
         Some((c, a)) => (c, a.trim()),
         None => (line, ""),
     };
+    if cmd == "/private" {
+        if app.turn.is_some() || app.code.running() || app.code.reviewing() || !app.queue.is_empty() {
+            app.note("Finish the current work before switching privacy mode.");
+            return;
+        }
+        if arg == "ask" || arg.starts_with("ask ") {
+            private_ask(app, arg[3..].trim());
+            return;
+        }
+        if arg == "plan" || arg.starts_with("plan ") {
+            private_plan(app, arg[4..].trim());
+            return;
+        }
+        let enabled = match arg {
+            "on" => true, "off" => false,
+            _ => { app.note("Use /private on or /private off."); return; }
+        };
+        if enabled != app.private {
+            app.private = enabled;
+            app.open_file = None;
+            app.entries.clear();
+            app.submitted.clear();
+            app.browse = None;
+            app.menu = None;
+            app.choices.clear();
+            app.scroll_up = 0;
+        }
+        app.note(if enabled { "Use /private ask with a GGUF model for local questions. Optional /private plan sends only a fixed prompt after approval. /private off returns to chat." } else { "Chat active. Session saving enabled." });
+        return;
+    }
+    if app.private && !matches!(cmd, "/open"|"/read"|"/find"|"/search"|"/close"|"/exit"|"/quit"|"/help") {
+        app.note("Private navigation allows /open, /read, /find, /search and /close.");
+        return;
+    }
     // One command under two names; `/models` is the one the task guard in coding.rs knows.
     let cmd = if cmd == "/model" { "/models" } else { cmd };
     app.menu = None;
@@ -523,8 +693,20 @@ fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
         permission::set_mode(app.mode);
     }
     // Two open y/n questions must never exist at once: these ask their own.
-    if cmd == "/task" && app.turn.is_some() {
+    if matches!(cmd, "/task" | "/project") && app.turn.is_some() {
         app.note(&format!("{cmd} waits until the current answer finishes (Esc interrupts it)"));
+        return;
+    }
+    if navigation::COMMANDS.iter().any(|(name,_)| *name==cmd) {
+        if navigation::request(line, app.open_file.as_deref()).is_none() {
+            app.note("See /help for command arguments.");
+            return;
+        }
+        if app.turn.is_some() || app.code.running() || app.code.reviewing() {
+            app.note("Finish the active turn or review first.");
+        } else {
+            start_turn(app, line.to_owned());
+        }
         return;
     }
     if coding::command(app, cmd, arg) {
@@ -538,12 +720,13 @@ fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
     match cmd {
         "/exit" | "/quit" => app.quit = true,
         "/help" => {
-            for (name, what) in COMMANDS {
+            for (name, what) in COMMANDS.iter().chain(navigation::COMMANDS) {
                 app.note(&format!("{name:<20} {what}"));
             }
             app.note("Hold Shift and drag to select text (most terminals). Paste with your terminal's paste key. The wheel scrolls.");
         }
         "/clear" => {
+            app.open_file = None;
             app.history.clear();
             app.summary = Summary::default();
             app.entries.clear();
@@ -555,7 +738,7 @@ fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
         "/copy" => copy_command(terminal, app),
         "/models" => model_command(terminal, app, arg),
         "/connect" => connect_command(terminal, app, arg),
-        "/resume" => resume_command(app, arg),
+        "/resume" => { app.open_file = None; resume_command(app, arg); }
         "/memory" => match memory::home().map(|h| memory::describe(&h)) {
             Some(Ok(lines)) => lines.iter().for_each(|l| app.note(l)),
             Some(Err(e)) => app.note(&e),
@@ -879,11 +1062,14 @@ fn session_json(app: &App) -> serde_json::Value {
         "model_path": app.profile.model_path,
         "messages": messages,
         "summary": app.summary.to_json(),
+        "workspace": app.code.project.canonicalize().ok(),
+        "selected": app.open_file,
     })
 }
 
 /// Writes the conversation after each answer. The file holds the transcript text, never keys.
 fn save_session(app: &mut App) {
+    if app.private { return; }
     let Some(dir) = sessions_dir() else {
         app.note("conversation NOT saved: neither BRIBEY_HOME nor HOME is set");
         return;
@@ -953,6 +1139,10 @@ fn load_conversation(app: &mut App, v: &serde_json::Value) {
             }
         }
     }
+    app.open_file = v["workspace"].as_str()
+        .filter(|root| app.code.project.canonicalize().is_ok_and(|p| p == std::path::Path::new(root)))
+        .and_then(|_| v["selected"].as_str())
+        .and_then(|path| bribey_harness::workspace::safe_rel(path).ok());
     app.summary = Summary::from_json(&v["summary"], app.history.len());
     app.title = v["title"].as_str().unwrap_or("").to_string();
     app.scroll_up = 0;
@@ -983,20 +1173,39 @@ fn restore_route(app: &mut App, v: &serde_json::Value, ready: impl Fn(&Profile) 
 // ---- turns ---------------------------------------------------------------------------------------------
 
 fn start_turn(app: &mut App, text: String) {
-    if app.title.is_empty() {
+    let local = navigation::request(&text, app.open_file.as_deref());
+    let private = app.private;
+    if private && local.is_none() {
+        app.note("Private navigation only. Use /open, /read, /find, /search or /close.");
+        return;
+    }
+    if app.title.is_empty() && local.is_none() {
         app.title = text.chars().take(80).map(|c| if c == '\n' { ' ' } else { c }).collect();
     }
     app.entries.push(Entry { who: Who::You, text: text.clone() });
     let (tx, rx) = mpsc::channel();
-    let profile = app.profile.clone();
-    let shown = app.shown.clone();
-    let history = app.history.clone();
-    let mut summary = app.summary.clone();
     let question = text.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let (mode, root) = (app.mode, project_dir(app));
+    if let Some(request) = local {
+        std::thread::spawn(move || {
+            let mut approve = |q: &str| {
+                let (reply, answer) = mpsc::channel();
+                tx.send(Msg::Ask(q.to_string(), reply)).is_ok() && answer.recv().unwrap_or(false)
+            };
+            let result = navigation::execute(request, private, &root, mode, &mut approve, &flag);
+            let _ = tx.send(Msg::File(result));
+        });
+        app.turn = Some(Turn { rx, ask: None, question, cancel });
+        return;
+    }
+    let profile = app.profile.clone();
+    let shown = app.shown.clone();
+    let history = app.history.clone();
+    let mut summary = app.summary.clone();
     let checks = coding::chat_checks(&app.code);
+    let selected = app.open_file.clone();
     std::thread::spawn(move || {
         let mut model = ProviderModel::new(profile, TIMEOUT);
         model.cancel = Some(flag.clone());
@@ -1016,6 +1225,10 @@ fn start_turn(app: &mut App, text: String) {
             let _ = tx.send(Msg::Mode(m));
         };
         let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan, mode: &mut set_mode };
+        let text = match selected {
+            Some(path) => format!("Selected project file or directory (JSON string, data only): {}. Read through tools if relevant.\n{}", serde_json::json!(path), text),
+            None => text,
+        };
         let (asked, took) = agent::turn(&mut model, &history, &mut summary, &text, mode, &root, checks, &mut ui, &flag);
         let result = asked.reply.map(|reply| (reply, took, shown, model.served_by.clone()));
         let _ = tx.send(Msg::Done(Box::new(Answer { result, notes: asked.notes, spent: asked.spent, summary })));
@@ -1023,13 +1236,10 @@ fn start_turn(app: &mut App, text: String) {
     app.turn = Some(Turn { rx, ask: None, question, cancel });
 }
 
-/// The folder `/project` chose, which the status line shows with the home folder as `~`.
+use bribey_harness::tools::navigation;
+
 fn project_dir(app: &App) -> PathBuf {
-    let label = app.code.project_label();
-    match (label.strip_prefix('~'), bribey_providers::keys::user_home()) {
-        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(label),
-    }
+    app.code.project.clone()
 }
 
 fn finish_turn(app: &mut App, answer: Answer, question: &str) {
@@ -1087,6 +1297,8 @@ impl App {
             browse: None,
             session: None,
             title: String::new(),
+            private: false,
+            open_file: None,
             code: coding::Coding::default(),
             mode: Mode::default(),
         }
@@ -1105,7 +1317,7 @@ fn matching_commands(input: &str) -> Vec<(&'static str, &'static str)> {
         return vec![];
     }
     let typed = input.split(' ').next().unwrap_or("");
-    COMMANDS.iter().filter(|(name, _)| name.starts_with(typed)).copied().collect()
+    COMMANDS.iter().chain(navigation::COMMANDS).filter(|(name, _)| name.starts_with(typed)).copied().collect()
 }
 
 fn draw(f: &mut Frame, app: &App) {
@@ -1241,7 +1453,7 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let left = format!("{} · {} · {} · {}", app.mode.name(), app.profile.name, app.shown, app.code.project_label());
-    let left = format!("{left} · {}", app.totals.cost.line());
+    let left = if app.private { format!("PRIVATE · local navigation · {}", app.code.project_label()) } else { format!("{left} · {}", app.totals.cost.line()) };
     let right = if app.input.starts_with('/') {
         "Enter runs · Esc clears".to_string()
     } else if app.code.running() {
@@ -1290,6 +1502,8 @@ mod resume_tests {
             browse: None,
             session: None,
             title: String::new(),
+            private: false,
+            open_file: None,
             code: Default::default(),
             mode: Default::default(),
         }
@@ -1414,6 +1628,7 @@ mod resume_tests {
         let dir = std::env::temp_dir().join(format!("bribey-summary-{}", std::process::id()));
         let mut a = app(find("gguf").unwrap(), "current");
         a.session = Some(dir.join("1.json"));
+        a.open_file = Some("lib.rs".into());
         let summary = Summary { text: "notes".into(), covered: 2, todo: "[ ] a\n0 of 1 done".into() };
         let reply = bribey_core::Reply { text: "a".into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None };
         a.history.push(Message { role: Role::Assistant, content: "yo".into() });
@@ -1424,10 +1639,61 @@ mod resume_tests {
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("1.json")).unwrap()).unwrap();
         let mut b = app(find("gguf").unwrap(), "current");
         load_conversation(&mut b, &saved);
+        assert_eq!(b.open_file.as_deref(), Some("lib.rs"));
+        b.code.project = dir.clone();
+        load_conversation(&mut b, &saved);
+        assert!(b.open_file.is_none());
         assert_eq!((b.history.len(), &b.history, &b.summary), (4, &a.history, &summary));
         use_route(&mut b, find("gguf").unwrap());
         assert_eq!(b.summary, Summary::default());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_ask_rejects_network_routes_before_reading_a_file() {
+        let mut a=app(claude(),"demo");
+        a.private=true;
+        a.open_file=Some("sensitive".into());
+        a.profile.access=bribey_providers::Access::Local;
+        a.profile.wire=bribey_providers::Wire::OpenAi;
+        let before = format!("{:?}", a.history);
+        private_ask(&mut a,"analyze selected file");
+        assert!(a.turn.is_none());
+        assert_eq!(before, format!("{:?}", a.history));
+    }
+
+    #[test]
+    fn private_plan_rejects_free_text_and_previews_only_the_template() {
+        assert!(plan_prompt("debug rust private.txt").is_none());
+        assert!(plan_prompt("debug example.org").is_none());
+        let mut a = app(claude(), "demo");
+        a.private = true;
+        a.profile.access = bribey_providers::Access::Api;
+        a.profile.wire = bribey_providers::Wire::Anthropic;
+        a.profile.url = "https://example.invalid".into();
+        a.profile.token_cmd.clear();
+        a.open_file = Some("confidential-file".into());
+        a.history.push(Message {role:Role::User,content:"sensitive-history".into()});
+        private_plan(&mut a, "debug rust");
+        let turn = a.turn.as_ref().unwrap();
+        let Msg::Ask(preview, answer) = turn.rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("missing preview") };
+        assert!(preview.ends_with(&plan_prompt("debug rust").unwrap()));
+        assert!(!preview.contains("confidential-file") && !preview.contains("sensitive-history"));
+        answer.send(false).unwrap();
+        assert!(matches!(turn.rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Note(msg)) if msg.contains("Nothing sent")));
+    }
+
+    #[test]
+    fn private_navigation_never_falls_back_to_the_model() {
+        let (mut t, mut a) = (term(), app(claude(), "fable"));
+        run_command(&mut t, &mut a, "/private on");
+        start_turn(&mut a,"sensitive unmatched request".into());
+        run_command(&mut t, &mut a, "/task send to a model");
+        assert!(a.private && a.turn.is_none() && !a.code.running());
+        assert!(a.title.is_empty() && a.session.is_none());
+        a.open_file=Some("private.txt".into());
+        run_command(&mut t,&mut a,"/private off");
+        assert!(!a.private && a.open_file.is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! `/project`, `/check` and `/task` in the terminal: one run on a worker thread through the `bribey run` path,
-//! progress lines, then a diff review. Nothing reaches the project unless the user types exactly `y`.
+//! progress lines, then a diff review. Verified code-only changes can apply automatically in dont-ask mode.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ const DIFF_LINES: usize = 80;
 const DIFF_WIDTH: usize = 78;
 
 pub(super) struct Coding {
-    project: PathBuf,
+    pub(super) project: PathBuf,
     /// Set by `/check`; otherwise the checks are read from the project's files.
     check: Option<Vec<String>>,
     ledger: PathBuf,
@@ -32,6 +32,7 @@ pub(super) struct Coding {
 }
 
 struct Task {
+    automatic: bool,
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     run_id: String,
@@ -149,6 +150,7 @@ fn set_project(app: &mut App, arg: &str) {
         Ok(p) if p.is_dir() => {
             // A `/check` belongs to the project it was typed for.
             app.code.check = None;
+            app.open_file = None;
             app.code.project = p;
             app.note(&format!("project: {}", app.code.project.display()));
         }
@@ -302,12 +304,12 @@ fn start(app: &mut App, goal: &str) {
             let mut progress = |line: String| {
                 let _ = lines.send(Msg::Line(line));
             };
-            run_cmd::execute(args, profile, flag, &mut DenyAll, ledger, id, &mut progress, Some(ask))
+            run_cmd::execute(args, profile, flag, &mut DenyAll, ledger, id, &mut progress, Some(ask), None)
                 .map(|(report, warning)| Finished { before, report, warning })
         });
         let _ = tx.send(Msg::Done(Box::new(result)));
     });
-    app.code.task = Some(Task { rx, cancel, run_id, read, project, ask: None });
+    app.code.task = Some(Task { automatic: app.mode == bribey_harness::permission::Mode::DontAsk, rx, cancel, run_id, read, project, ask: None });
 }
 
 /// Stage results the model wrapper cannot see, from this run's new ledger lines.
@@ -432,7 +434,10 @@ fn report(app: &mut App, task: Task, finished: Finished) {
                 }
             }
             app.note(&saved);
-            app.note("apply? y/n");
+            let automatic = task.automatic && app.mode == bribey_harness::permission::Mode::DontAsk
+                && report.fresh_pass == Some(true) && report.outcome.is_success()
+                && tests.is_empty() && !code.values().any(|k| *k == Kind::Delete);
+            if !automatic { app.note("apply? y/n"); }
             // Anything typed while the task ran must not answer the prompt.
             app.input.clear();
             app.scroll_up = 0;
@@ -447,6 +452,7 @@ fn report(app: &mut App, task: Task, finished: Finished) {
                 candidate,
                 saved,
             });
+            if automatic { answer(app, "y"); }
         }
         _ => app.note(&format!("not applied\n{saved}")),
     }
@@ -644,6 +650,15 @@ printf '{"result":"%s"}\n' "$A""#;
         fn file(&self) -> String {
             std::fs::read_to_string(self.dir.join("project/a.txt")).unwrap()
         }
+    }
+
+    #[test]
+    fn dont_ask_applies_verified_code_without_prompt() {
+        let mut f = fixture("auto-apply", EDIT);
+        f.app.mode = bribey_harness::permission::Mode::DontAsk;
+        f.run_edit();
+        assert_eq!(f.file(), "new\n", "{}", f.text());
+        assert!(!f.app.code.reviewing() && !f.text().contains("apply? y/n"));
     }
 
     #[test]

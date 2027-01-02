@@ -41,17 +41,40 @@ impl Mode {
             Mode::Ask => "reads and searches run; writes, edits, shell and web ask",
             Mode::AcceptEdits => "writes and edits in the workspace run; shell and web ask",
             Mode::Plan => "read and search only",
-            Mode::DontAsk => "anything that would ask is denied",
+            Mode::DontAsk => "allow routine actions; confirm downloads and deletions",
         }
     }
 
     pub fn parse(name: &str) -> Option<Mode> {
-        Mode::ALL.into_iter().find(|m| m.name() == name)
+        match name {
+            "default" => Some(Self::Ask),
+            "acceptEdits" => Some(Self::AcceptEdits),
+            "bypassPermissions" => Some(Self::DontAsk),
+            _ => Mode::ALL.into_iter().find(|m| m.name() == name),
+        }
     }
 
     pub fn next(self) -> Mode {
         Mode::ALL[(self as usize + 1) % Mode::ALL.len()]
     }
+}
+
+/// Direct transfers and destructive commands require confirmation even under an allow rule.
+/// The sandbox also blocks indirect removals for automatic Linux shell commands.
+pub(crate) fn needs_confirmation(argv: &[String]) -> bool {
+    argv.iter().any(|word| {
+        let leaf = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+        matches!(leaf.trim_end_matches(".exe"),
+            "rm" | "rmdir" | "unlink" | "shred" | "trash" | "del" | "erase" | "remove-item"
+            | "delete" | "-delete" | "--delete" | "clean" | "reset" | "uninstall" | "remove"
+            | "curl" | "wget" | "wget2" | "aria2c" | "scp" | "rsync" | "download" | "fetch"
+            | "clone" | "pull" | "install" | "upgrade" | "npx" | "invoke-webrequest"
+            | "mv" | "move" | "dd" | "truncate" | "powershell" | "pwsh" | "cmd"
+            | "sh" | "bash" | "zsh" | "dash" | "fish" | "node" | "perl" | "ruby" | "php"
+            | "deno" | "bun" | "xargs" | "exec" | "pip" | "pip3" | "aria2" | "sftp")
+            || leaf.starts_with("python")
+            || (leaf == "i" && argv.first().is_some_and(|p| p.ends_with("npm")))
+    })
 }
 
 /// The mode the next run starts with. A process setting, as `verify::allow_unsandboxed` is.
@@ -218,6 +241,7 @@ pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decisi
             let effect = match (mode, action) {
                 (_, Action::Read | Action::Search) => Effect::Allow,
                 (Mode::Plan, _) => Effect::Deny,
+                (Mode::DontAsk, _) => Effect::Allow,
                 // The check is the user's own command.
                 (_, Action::Check) => Effect::Allow,
                 (Mode::AcceptEdits, Action::Write | Action::Edit) => Effect::Allow,
@@ -228,7 +252,6 @@ pub fn decide(mode: Mode, rules: &Rules, action: Action, target: &str) -> Decisi
     };
     match effect {
         Effect::Allow => Decision::Allow(reason),
-        Effect::Ask if mode == Mode::DontAsk => Decision::Deny(format!("{reason}; dont-ask mode")),
         Effect::Ask => Decision::Ask(reason),
         Effect::Deny => Decision::Deny(reason),
     }
@@ -295,7 +318,6 @@ impl Policy {
     ) -> Result<(), String> {
         let name = format!("{action:?}").to_lowercase();
         let decision = match decide(self.mode, &self.rules, action, target) {
-            Decision::Allow(why) if force_ask && self.mode == Mode::DontAsk => Decision::Deny(format!("{why}; dont-ask mode")),
             Decision::Allow(why) if force_ask => Decision::Ask(why),
             other => other,
         };
@@ -345,7 +367,7 @@ impl Policy {
         match decide(self.mode, &self.rules, action, target) {
             Decision::Allow(why) => self.record(&name, target, "allow", &why),
             // Edits only reach the staged copy: the question is asked when they are applied (apply? y/n, --apply).
-            Decision::Ask(why) if matches!(action, Action::Write | Action::Edit) => {
+            Decision::Ask(why) if self.mode != Mode::DontAsk && matches!(action, Action::Write | Action::Edit) => {
                 self.record(&name, target, "ask", &format!("{why}; staged copy only until applied"))
             }
             Decision::Ask(why) => {
@@ -478,7 +500,7 @@ mod tests {
     #[test]
     fn each_mode_has_its_default_for_each_action() {
         // read, search, write, edit, shell, web, check
-        for (mode, want) in [(Mode::Ask, "AA????A"), (Mode::AcceptEdits, "AAAA??A"), (Mode::Plan, "AADDDDD"), (Mode::DontAsk, "AADDDDA")] {
+        for (mode, want) in [(Mode::Ask, "AA????A"), (Mode::AcceptEdits, "AAAA??A"), (Mode::Plan, "AADDDDD"), (Mode::DontAsk, "AAAAAAA")] {
             let got: String = ACTIONS.iter().map(|&a| kind(decide(mode, &Rules::default(), a, "src/a"))).collect();
             assert_eq!(got, want, "{}", mode.name());
         }
@@ -508,7 +530,7 @@ mod tests {
         let r = rules(&[(Action::Edit, "src/*", Effect::Deny), (Action::Edit, "*", Effect::Allow), (Action::Edit, "*", Effect::Ask)]);
         assert_eq!(kind(decide(Mode::AcceptEdits, &r, Action::Edit, "./src/a")), 'D');
         assert_eq!(kind(decide(Mode::AcceptEdits, &r, Action::Edit, "b")), '?');
-        assert_eq!(kind(decide(Mode::DontAsk, &r, Action::Edit, "b")), 'D');
+        assert_eq!(kind(decide(Mode::DontAsk, &r, Action::Edit, "b")), '?');
         let two = rules(&[(Action::Shell, "git *", Effect::Allow), (Action::Shell, "git stat??*", Effect::Allow)]);
         assert_eq!(decide(Mode::Ask, &two, Action::Shell, "git status"), Decision::Allow("rule 'git stat??*' in t".into()));
         assert!(!matches("git status*", "git stash") && matches("a*b*c", "a/x/b/y/c") && !matches("a?", "a"));

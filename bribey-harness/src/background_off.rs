@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub fn start(_: &[String], _: &Path, _: (PathBuf, File), _: &AtomicBool) -> Result<usize, String> {
+pub fn start(_: &[String], _: &Path, _: (PathBuf, File), _: &AtomicBool, _: bool) -> Result<usize, String> {
     Err(crate::sandbox::refusal())
 }
 

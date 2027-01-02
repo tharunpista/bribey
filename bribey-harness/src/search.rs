@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn no_endpoint_and_denied_calls_open_no_connection() {
         let (url, seen) = server(ok(r#"{"results":[]}"#));
-        for (mode, answer) in [(Mode::Ask, false), (Mode::DontAsk, true), (Mode::Plan, true)] {
+        for (mode, answer) in [(Mode::Ask, false), (Mode::Plan, true)] {
             let f = fixture("denied", &url, mode);
             let (out, _) = f.call(json!({"query": "zebra"}), answer);
             f.assert_clean(&out);

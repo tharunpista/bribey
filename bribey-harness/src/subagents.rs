@@ -59,10 +59,8 @@ pub fn text_protocol(specs: &[ToolSpec]) -> String {
         "\n\nTo use a tool, reply with only one JSON object {\"tool\": NAME, \"args\": {...}} and nothing else. You then \
          get its result and may use another. To answer, reply in plain text.\nTools:",
     );
-    for t in specs {
-        let args = t.schema["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        out.push_str(&format!("\n- {} ({args}): {}", t.name, t.description));
-    }
+    out.push('\n');
+    out.push_str(&bribey_core::protocol::signatures(specs));
     out
 }
 

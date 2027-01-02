@@ -69,3 +69,31 @@ fn signed_in_clis_are_listed_and_receive_the_chosen_model() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// An exit 0 with no answer, or a Claude error reply, must be an error, not an empty successful reply.
+#[test]
+fn silent_or_error_replies_are_errors() {
+    let dir = std::env::temp_dir().join(format!("bribey-silent-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    };
+    let ask = [Message { role: Role::User, content: "hi".into() }];
+    let route = |name: &str, bin: String| {
+        let mut p: Profile = catalog::builtin().into_iter().find(|p| p.name == name).unwrap();
+        p.bin = bin;
+        p
+    };
+    // Codex exits 0 but never writes its answer file.
+    let codex = route("codex-sub", script("codex", "#!/bin/sh\n[ \"$1 $2\" = \"login status\" ] && { echo \"Logged in using ChatGPT\" >&2; exit 0; }\ncat >/dev/null\nexit 0\n"));
+    let err = ProviderModel::new(codex, Duration::from_secs(10)).complete(&ask, &[], 100).unwrap_err();
+    assert!(err.to_string().contains("wrote no answer file"), "{err}");
+    // Claude exits 0 with an error flag in its JSON.
+    let claude = route("claude-sub", script("claude", "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\": true}'; exit 0; }\ncat >/dev/null\necho '{\"is_error\":true,\"result\":\"quota exceeded\"}'\n"));
+    let err = ProviderModel::new(claude, Duration::from_secs(10)).complete(&ask, &[], 100).unwrap_err();
+    assert!(err.to_string().contains("quota exceeded"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

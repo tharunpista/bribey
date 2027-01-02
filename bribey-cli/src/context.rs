@@ -26,18 +26,9 @@ const SUMMARIZE: &str = "Summarize this conversation as notes for yourself, unde
 Files touched, Open tasks, Errors. Write \"none\" under an empty one. Keep exact file names and the user's \
 constraints. Under 300 words. Reply with the notes only.";
 
-/// Name and description of each entry in tui.rs `COMMANDS`.
-// shortcut: parsed from the source because the constant is private; import it once it is `pub(crate)`.
 fn commands() -> String {
-    let table = include_str!("tui.rs").split_once("const COMMANDS").and_then(|(_, s)| s.split_once("\n];")).map_or("", |(t, _)| t);
-    table
-        .lines()
-        .filter(|l| l.trim_start().starts_with("(\"/"))
-        .filter_map(|l| {
-            let mut part = l.split('"');
-            Some(format!("\n{} - {}", part.nth(1)?, part.nth(1)?))
-        })
-        .collect()
+    crate::tui::COMMANDS.iter().chain(bribey_harness::tools::navigation::COMMANDS)
+        .map(|(name, help)| format!("\n{name} - {help}")).collect()
 }
 
 /// The start of every chat system message, read from disk each time: instructions, commands, the file rule, the

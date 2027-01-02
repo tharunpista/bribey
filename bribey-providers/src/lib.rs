@@ -783,8 +783,10 @@ fn collect(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The last 300 characters: a CLI's real error is at the end, after any banner.
 fn tail(s: &str) -> String {
-    s.chars().take(300).collect()
+    let n = s.chars().count();
+    s.chars().skip(n.saturating_sub(300)).collect()
 }
 
 pub struct ProviderModel {
@@ -923,13 +925,25 @@ impl ProviderModel {
     fn run_cli(&self, program: &str, args: &[&str], input: &str) -> Result<String, Failure> {
         let out = run_bounded(program, args, input, self.timeout, self.cancel.as_deref())?;
         if !out.ok {
-            return Err(Failure::other(format!("{program} exited {}: {}", out.status, tail(out.stderr.trim()))));
+            // Some CLIs report their real error on stdout, not stderr.
+            let err = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
+            return Err(Failure::other(format!("{program} exited {}: {}", out.status, tail(err))));
         }
         Ok(out.stdout)
     }
 }
 
 const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message.";
+
+fn check_cli_messages(wire: Wire, messages: &[Message]) -> Result<(), ModelError> {
+    if matches!(wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {
+        let loaded = secret_scan::loaded_secrets();
+        if messages.iter().any(|m| secret_scan::scan(&m.content, &loaded).is_some()) {
+            return Err(ModelError::other("refusing to send a possible credential to a CLI provider"));
+        }
+    }
+    Ok(())
+}
 
 impl Model for ProviderModel {
     fn supports_tools(&self) -> bool {
@@ -952,6 +966,7 @@ impl Model for ProviderModel {
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
         }
+        check_cli_messages(self.profile.wire, messages)?;
         self.profile.ready().map_err(ModelError::other)?;
         // The readiness check can run a status command for seconds.
         if is_set(self.cancel.as_deref()) {
@@ -994,9 +1009,16 @@ impl Model for ProviderModel {
                 }
                 let out = self.run_cli(&p.cli(), &args, &flatten(messages))?;
                 let v: Value = serde_json::from_str(&out).map_err(|_| ModelError::other("claude output was not JSON"))?;
+                if v["is_error"].as_bool() == Some(true) {
+                    return Err(ModelError::other(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
+                }
                 // modelUsage names the model that really ran; record it so the interface can show it.
                 self.served_by = main_model(&v);
-                Ok(parse_claude_cli(&v))
+                let reply = parse_claude_cli(&v);
+                if reply.text.is_empty() {
+                    return Err(ModelError::other("claude returned no answer"));
+                }
+                Ok(reply)
             }
             Wire::Gguf => {
                 let path = catalog::expand_home(&p.model_path).display().to_string();
@@ -1005,7 +1027,7 @@ impl Model for ProviderModel {
                 Ok(Reply {
                     text: a.text,
                     tool_call: None,
-                    cached_prompt_tokens: None,
+                    cached_prompt_tokens: (a.reused_tokens > 0).then_some(a.reused_tokens),
                     prompt_tokens: Some(a.prompt_tokens),
                     completion_tokens: Some(a.completion_tokens),
                     cost_usd: None,
@@ -1022,6 +1044,9 @@ impl Model for ProviderModel {
                 }
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = self.run_cli(&p.bin_path(), &refs, "")?;
+                if out.trim().is_empty() {
+                    return Err(ModelError::other(format!("{} exited 0 but gave no answer", p.bin_path())));
+                }
                 Ok(text_reply(out.trim()))
             }
             Wire::CodexCli => {
@@ -1040,9 +1065,13 @@ impl Model for ProviderModel {
                 }
                 args.push("-");
                 let result = self.run_cli(&p.cli(), &args, &flatten(messages));
-                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let text = std::fs::read_to_string(&file);
                 let _ = std::fs::remove_dir_all(&dir);
                 result?;
+                let text = text.map_err(|_| ModelError::other("codex exited 0 but wrote no answer file"))?;
+                if text.trim().is_empty() {
+                    return Err(ModelError::other("codex exited 0 but gave no answer"));
+                }
                 Ok(text_reply(text.trim()))
             }
         }
@@ -1379,6 +1408,15 @@ mod cancel_tests {
             name: "t".into(), access, wire, model: "m".into(), url, key_env: String::new(), auth_header: String::new(),
             token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, bin, args: vec![], login: vec![],
             auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
+        }
+    }
+
+    #[test]
+    fn cli_secret_guard_runs_before_provider_startup() {
+        for wire in [Wire::ClaudeCli, Wire::CodexCli, Wire::GenericCli] {
+            let message = Message { role: Role::User, content: "-----BEGIN PRIVATE KEY-----".into() };
+            let err = check_cli_messages(wire, &[message]).unwrap_err();
+            assert!(err.message.contains("possible credential") && !err.message.contains("BEGIN"));
         }
     }
 

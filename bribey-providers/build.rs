@@ -23,6 +23,10 @@ fn main() {
     let include = root.join("include");
     let ggml_include = root.join("ggml/include");
     let lib_dir = root.join("build/bin");
+    // A rebuilt llama.cpp must relink the runtime: a stale object crashes on load (segfault, exit 139).
+    for dir in [&include, &ggml_include, &lib_dir] {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     if !include.join("llama.h").is_file() || !lib_dir.join("libllama.so").exists() && !has_versioned_llama(&lib_dir) {
         println!("cargo:warning=llama.cpp not found at {}; the direct local route is disabled", root.display());
         return;

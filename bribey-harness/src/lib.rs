@@ -47,3 +47,5 @@ pub mod workspace;
 pub use approval::{Approver, DenyAll, TerminalApprover};
 pub use run::{run_task, run_task_with, TaskReport, TaskSpec};
 pub use verify::Contract;
+
+pub mod checkpoint;

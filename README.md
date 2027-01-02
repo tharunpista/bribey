@@ -109,6 +109,18 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 
 `--check` splits its value on spaces. There is no shell, so quotes and pipes are not interpreted.
 
+## Continuing a staged edit
+
+Add `--checkpoint NAME` to a CLI run. Repeat the same command to restore its staged edits under current permissions and continue with fresh model context and budgets.
+
+```sh
+bribey run --workspace ./demo --goal 'Update the greeting' --allow src/main.rs --check 'cargo test' --checkpoint greeting
+```
+
+The checkpoint binds the project path, source snapshot, goal, provider name and task contract. A mismatch stops restoration. Choose another name to start fresh. Checks run again before success. Restoring edits can run configured post-edit linters. The journal excludes model history, shell jobs and approvals. Runs with hooks, plugins or `--apply` cannot use checkpoints.
+
+The private file `BRIBEY_HOME/checkpoints/edit-NAME.json` contains edit arguments including source text, up to 16 MiB. It remains after completion. Remove that file when the run is finished and the data is no longer needed.
+
 ## Interactive session
 
 | Command | What it does |
@@ -116,7 +128,12 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 | `/connect` | Adds or signs in a model. |
 | `/model` (or `/models`) | Lists the models and picks one by number or name. |
 | `/mode` | Shows or sets the permission mode. Shift+Tab cycles modes. |
-| `/project PATH` | Sets the folder `/task` works in. |
+| `/project PATH` | Selects the project for chat and staged work. |
+| `/open PATH` | Preview a project file or list a folder. An exact root path wins, then a unique visible name or file stem. Ties show choices. |
+| `/find WORDS` | Rank visible files and folders by path keywords. Use wildcards for file patterns. |
+| `/search TEXT` | Search inside files for literal text, ignoring case. |
+| `/read [PATH]` | Read a file or refresh the exact selection. |
+| `/close` | Clear the file selection. |
 | `/check ARGV` | Sets the command that verifies a task. |
 | `/task TEXT` | Runs a coding task and reviews the diff before applying. |
 | `/undo RUN_ID` | Restores the files an applied task replaced. |
@@ -126,7 +143,31 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 | `/clear` | Starts a new conversation. |
 | `/help`, `/exit` | Lists commands; quits. |
 
+The terminal also handles `list root files`, `find main.rs`, `open README.md`, `read it` and `close it` locally. A resumed chat restores its file selection only in the same project. Later model requests include the selected path. Reading the contents requires a tool call.
+
+Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matching filenames and directories. A missing relative read may return filename suggestions from one permission-checked search. Verify the path before editing.
+
 Esc cancels the current answer or a running check.
+
+## Private navigation and external commands
+
+Enter `/private on` in an idle terminal chat before handling sensitive files. Navigation is local by default. Unrecognized input stays local. Bribey skips session saves, command history and the directory cache, and substitutes a private marker for navigation audit targets. The terminal still displays the requested text. Existing transcripts remain on disk. `/private off` clears the private display and selection and returns to the previous chat context. Use `/clear` to start a new conversation.
+
+For local analysis, select an in-process GGUF model before entering private mode. Use `/private ask QUESTION` to analyze the selected file preview or ask a standalone question. No cloud fallback or model tools are used.
+
+For optional cloud advice, select an HTTPS API-key route before entering private mode. Type `/private plan debug rust` to preview a fixed prompt and its destination. Only an explicit `y` sends the prompt, including in dont-ask mode. The provider sees the generic task, optional language, model, account and connection metadata. The planner receives no chat history, project context, attachments or tools. Its response is displayed only. This is data minimization, not encrypted inference. Type `/private plan` to list supported categories.
+
+Normal chat offers these explicit commands from a project directory.
+
+| Command | Behavior |
+|---|---|
+| `/apps editor`, `/app NAME` | Search Linux desktop entries and request launch by exact name or ID. |
+| `/tool cargo`, `/run cargo --version` | Locate an executable on PATH or use the normal command runner. |
+| `/browse https://example.org` | Request an external Linux desktop browser launch. |
+| `/web QUERY` | Search using the configured search service. |
+| `/inspect http://localhost:3000` | Inspect a local page with the headless browser. |
+
+Desktop launches run outside the command sandbox. In dont-ask mode, exact desktop app launches can proceed automatically. Browser URLs still require confirmation. A launch request does not confirm the window opened. A project shell command can have broader access than the direct file tools. Credential detection checks recognized patterns and known environment secrets. It cannot detect all personal information or recover redacted data.
 
 ## Tools the model can call
 
@@ -145,13 +186,17 @@ Modes:
 - `ask` (default): reads and searches run freely; edits, writes, shell and fetch ask first.
 - `accept-edits`: edits inside the project run without a question; shell and fetch still ask.
 - `plan`: reads and searches only.
-- `dont-ask`: anything that would ask is refused instead.
+- `dont-ask`: automatically allow routine actions, including edits, overwrites, web searches and verified code-only task application. Explicit deny and ask rules still apply. Downloads, URL launches, memory deletions and recognized destructive commands require confirmation. Staged deletions still require the deletion flag and approval.
+
+Mode aliases are `default`, `acceptEdits` and `bypassPermissions` for `ask`, `accept-edits` and `dont-ask` respectively. Bribey’s dont-ask is a custom allow-by-default mode.
+
+On Linux, automatically permitted foreground and background shell commands cannot unlink files or remove directories in the project. Commands that need removal for temporary files or renaming can fail. This guard does not prevent overwriting data. Scripts launched through a shell, plugins and shell commands on other platforms still ask. Desktop apps have their own permissions after launch.
 
 A rules file lets you allow or deny specific actions and commands: `~/.config/bribey/permissions.toml` for you, and `<project>/.bribey/permissions.toml` for a project. Deny beats ask beats allow. Protected paths (`.git`, `.bribey`, secret-looking names, anything outside the project) are always denied.
 
 Every decision is written to `audit.log` with the action, target and reason, never file contents.
 
-Test files are protected separately: a change to one needs its own approval, and checks run against the original tests.
+Staged test changes need separate approval. Direct chat edits to tests ask except in `dont-ask` mode.
 
 ## Sandbox
 
@@ -215,3 +260,23 @@ The project license is not settled. Until it is, treat the whole repository unde
 ## Contributing
 
 This is a personal project. Issues and pull requests are not being accepted yet.
+
+## CEO workflow
+
+Run these from a project with the new binary on your path. A Rust profile uses Cargo tests. The web and review templates use npm test and Cargo Clippy respectively. Inspect the generated TOML before assigning work.
+
+```sh
+bribey ceo --create rust backend
+bribey ceo --brief "fix the search timeout"
+bribey ceo --local "fix the search timeout"
+bribey ceo --status
+bribey ceo --learn
+```
+
+The preview uses project markers and a fixed checklist. A real task uses the planner to write a specific goal, select an eligible specialist and assign a temporary copy of its role to the worker model. Its allowed tools, skills, cost limit and acceptance checks come from the profile. The copy expires when the run returns. The CEO produces a patch for review. Local execution requires a configured in-process GGUF model. Without `--local` the lead can be a paid provider and see the task and project context.
+
+Learning runs at the end of staged runs and CEO attempts. There is no polling timer. Project-specific markers record recognized diagnostics and verified language categories once. The prompts use fixed guidance. Raw output never becomes a reusable instruction. Named checkpoints skip injecting changing observations to keep replay stable.
+
+The CEO records a project-scoped request digest in new work events. Older logs can contain plaintext. Digests are not encryption. Specialist performance is shared across projects in a settings folder. A distinct task outcome counts once. Three consecutive distinct qualifying failures retire a role generation. The CEO reconstructs its successor from history, inheriting checks, permissions and approved skills. No user profile is deleted.
+
+Use `bribey ceo --status` to inspect the active team and project lessons. `--learn` rebuilds missing strategy drafts. Review each draft in company/library and use `bribey ceo --approve-skill NAME REVIEWER` before adding it to a profile. No service automatically approves drafts or runs online research.

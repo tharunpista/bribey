@@ -59,12 +59,12 @@ extern "C" fn kill_all() {
 }
 
 /// Starts the command, its output going to `out`, and returns the job number at once.
-pub fn start(argv: &[String], root: &Path, out: (PathBuf, File), cancel: &AtomicBool) -> Result<usize, String> {
+pub fn start(argv: &[String], root: &Path, out: (PathBuf, File), cancel: &AtomicBool, protect: bool) -> Result<usize, String> {
     let mut jobs = lock(&JOBS);
     if jobs.iter().filter(|j| lock(&j.state).done.is_none()).count() >= MAX_RUNNING {
         return Err(format!("{MAX_RUNNING} background jobs are already running; stop one with shell_stop"));
     }
-    let mut command = crate::sandbox::command(argv, root)?;
+    let mut command = crate::sandbox::command(argv, root, protect)?;
     // SAFETY: prctl is async-signal-safe and allocates nothing.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -201,7 +201,7 @@ mod tests {
         let argv = [shell[0], shell[1], script].map(String::from);
         let file = work.with_extension("out");
         let out = (file.clone(), File::create(&file).unwrap());
-        let id = start(&argv, &work, out, &AtomicBool::new(false)).unwrap() as u64;
+        let id = start(&argv, &work, out, &AtomicBool::new(false), false).unwrap() as u64;
         let until = Instant::now() + Duration::from_secs(10);
         while !output(id, &work).unwrap().1.contains("ready") {
             assert!(Instant::now() < until, "no output");

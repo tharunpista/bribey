@@ -21,7 +21,7 @@ mod ffi {
         pub fn bribey_chat(
             h: *mut c_void, n_msg: c_int, roles: *const *const c_char, contents: *const *const c_char, max_tokens: c_int,
             out: *mut c_char, outlen: c_int, prompt_tokens: *mut c_int, completion_tokens: *mut c_int,
-            cancel: *const u8, err: *mut c_char, errlen: c_int,
+            reused_tokens: *mut c_int, cancel: *const u8, err: *mut c_char, errlen: c_int,
         ) -> c_int;
         #[allow(dead_code)]
         pub fn bribey_free(h: *mut c_void);
@@ -49,6 +49,8 @@ pub struct Answer {
     pub text: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Prompt tokens taken from the previous call instead of being read again.
+    pub reused_tokens: u64,
 }
 
 /// Answers one chat with the GGUF file at `path`. The model loads on first use and stays loaded.
@@ -86,12 +88,12 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
     let content_ptrs: Vec<*const c_char> = contents.iter().map(|c| c.as_ptr()).collect();
     let mut out = vec![0 as c_char; 64 * 1024];
     let mut err = [0 as c_char; 512];
-    let (mut p, mut c): (c_int, c_int) = (0, 0);
+    let (mut p, mut c, mut reused): (c_int, c_int, c_int) = (0, 0, 0);
     // SAFETY: all pointers refer to live buffers owned by this frame; the handle came from bribey_load.
     let rc = unsafe {
         ffi::bribey_chat(
             handle, messages.len() as c_int, role_ptrs.as_ptr(), content_ptrs.as_ptr(), max_tokens,
-            out.as_mut_ptr(), out.len() as c_int, &mut p, &mut c, flag, err.as_mut_ptr(), err.len() as c_int,
+            out.as_mut_ptr(), out.len() as c_int, &mut p, &mut c, &mut reused, flag, err.as_mut_ptr(), err.len() as c_int,
         )
     };
     if rc == 2 {
@@ -100,7 +102,7 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
     if rc != 0 {
         return Err(ModelError::other(c_buf(&err)));
     }
-    Ok(Answer { text: c_buf(&out).trim().to_string(), prompt_tokens: p as u64, completion_tokens: c as u64 })
+    Ok(Answer { text: c_buf(&out).trim().to_string(), prompt_tokens: p as u64, completion_tokens: c as u64, reused_tokens: reused as u64 })
 }
 
 #[cfg(not(bribey_direct_llama))]

@@ -12,7 +12,7 @@ use bribey_core::{Limits, Message, Model, Reply};
 use bribey_harness::ledger::Ledger;
 use bribey_harness::tools::Ask;
 use bribey_harness::subagents::{self, Subagents, MAX_PARALLEL};
-use bribey_harness::{cost, run_task_with, skills, Approver, Contract, TaskReport, TaskSpec, TerminalApprover};
+use bribey_harness::{cost, skills, Approver, Contract, TaskReport, TaskSpec, TerminalApprover};
 use bribey_providers::{default_profiles, Profile, ProviderModel, Wire};
 use serde_json::json;
 
@@ -251,6 +251,7 @@ pub(crate) fn execute(
     run_id: String,
     progress: &mut dyn FnMut(String),
     ask: Option<Ask>,
+    checkpoint: Option<String>,
 ) -> Result<(TaskReport, Option<String>), String> {
     if args.require_sandbox && bribey_harness::verify::sandbox_mode() == "none" {
         return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp, or macOS with sandbox-exec), and --require-sandbox was given", std::env::consts::OS));
@@ -285,8 +286,10 @@ pub(crate) fn execute(
     let available = skills::load_dir(&args.skills_dir).unwrap_or_default();
     // Per run, not per process: a second run must not wipe a staged copy kept after a failed save.
     let scratch = std::env::temp_dir().join(format!("ceo-run-{run_id}"));
+    let memory = bribey_harness::company::dir().filter(|_| !args.answer);
+    let history = memory.as_ref().filter(|_|checkpoint.is_none()).map(|d| bribey_harness::company::learning::recall(d, &args.workspace)).unwrap_or_default();
     let spec = TaskSpec {
-        goal: if args.answer { args.goal + bribey_harness::company::ceo::ANSWER_NOTE } else { args.goal },
+        goal: if args.answer { args.goal + bribey_harness::company::ceo::ANSWER_NOTE } else { args.goal + &history },
         source: args.workspace,
         contract: Contract {
             checks: args.checks,
@@ -318,9 +321,13 @@ pub(crate) fn execute(
     };
     let log = (spec.ledger.clone().unwrap_or_default(), spec.run_id.clone());
     let mut watched = Watched { model, started: false, progress, plan: String::new(), log, sent: Vec::new() };
-    let mut report = run_task_with(&spec, &mut watched, &available, approver, subagents, ask)?;
+    let store = checkpoint.map(|name| EditStore::open(&name, &spec.source, spec.apply)).transpose()?;
+    let mut report = bribey_harness::run::run_task_limited(&spec, &mut watched, &available, approver, subagents, None, ask, store)?;
     // Not fatal: the run may already be applied, so its summary must still be shown.
     let mut warnings = report.hook_errors.clone();
+    if let Some(dir)=memory {
+        warnings.extend(bribey_harness::company::learning::observe(&dir,&spec.source,&report,true).err());
+    }
     warnings.extend(record_route(&mut report, &watched.model, &spec).err());
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok((report, warning))
@@ -346,7 +353,7 @@ pub(crate) fn new_run_id() -> String {
     format!("{}-{millis}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
-pub fn run(args: RunArgs) -> Result<i32, String> {
+pub fn run(args: RunArgs, checkpoint: Option<String>) -> Result<i32, String> {
     let profile = default_profiles()
         .into_iter()
         .find(|p| p.name == args.provider)
@@ -356,7 +363,7 @@ pub fn run(args: RunArgs) -> Result<i32, String> {
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let ask = (args.interactive || terminal).then(stdin_ask);
     let (report, warning) =
-        execute(args, profile.clone(), cancel_on_ctrl_c(), &mut TerminalApprover, ledger, run_id.clone(), &mut |_| {}, ask)?;
+        execute(args, profile.clone(), cancel_on_ctrl_c(), &mut TerminalApprover, ledger, run_id.clone(), &mut |_| {}, ask, checkpoint)?;
     if let Some(e) = warning {
         eprintln!("warning: {e}");
     }
@@ -430,6 +437,26 @@ mod tests {
     use super::*;
     use bribey_harness::run_task;
 
+    #[test]
+    fn checkpoint_storage_is_exclusive_private_and_reopens() {
+        let name = format!("test-{}", new_run_id());
+        let root = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&root).unwrap();
+        let open = || EditStore::open(&name, &root, false);
+        let store = open().unwrap();
+        assert!(open().is_err());
+        assert!(store.load().unwrap().is_none());
+        let state = json!({"edits":[{"tool":"write"}]});
+        store.save(&state).unwrap();
+        drop(store);
+        assert_eq!(open().unwrap().load().unwrap(), Some(state));
+        let path = bribey_harness::permission::home().unwrap().join("checkpoints").join(format!("edit-{name}.json"));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The window of an in-process route reaches the kernel: a task too large for it is refused, not sent.
     #[test]
     fn a_gguf_route_runs_with_its_window() {
@@ -443,7 +470,7 @@ mod tests {
             protected: vec![], apply: false, allow_new_files: true, allow_delete: false, require_sandbox: false, max_steps: 2,
             skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None, subagents: 0, trace: false, answer: false, interactive: false,
         };
-        let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}, None).unwrap();
+        let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}, None, None).unwrap();
         assert_eq!(report.kernel.model_calls, 0);
         assert!(matches!(&report.outcome, bribey_core::Outcome::NotDone(why) if why.starts_with("not sent: ")), "{:?}", report.outcome);
         let _ = std::fs::remove_dir_all(&dir);
@@ -476,7 +503,7 @@ esac
             skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None, subagents: 2, trace: true, answer: false, interactive: false,
         };
         let ledger = dir.join("ledger.jsonl");
-        let (report, _) = execute(args, profile.clone(), Arc::default(), &mut TerminalApprover, ledger.clone(), "traced".into(), &mut |_| {}, None).unwrap();
+        let (report, _) = execute(args, profile.clone(), Arc::default(), &mut TerminalApprover, ledger.clone(), "traced".into(), &mut |_| {}, None, None).unwrap();
         assert!(dir.join("traced/trace.jsonl").exists(), "--trace did not reach the run");
         assert_eq!(report.subagents.len(), 2, "{:?}", report.outcome);
         assert_eq!(report.kernel.cost_usd, Some(1.0));
@@ -515,7 +542,7 @@ printf '%s\n' '{"result":"{\"tool\":\"finish\",\"args\":{\"message\":\"it is emp
             skills_dir: dir.join("none"), keep_recent: None, token_budget: None, time_limit: None, old_bytes: None, patch: None, subagents: 0, trace: false,
             answer: true, interactive: false,
         };
-        let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}, None).unwrap();
+        let (report, _) = execute(args, profile, Arc::default(), &mut TerminalApprover, dir.join("ledger.jsonl"), new_run_id(), &mut |_| {}, None, None).unwrap();
         assert!(report.outcome.is_success(), "{:?}", report.outcome);
         assert_eq!(report.kernel.message.as_deref(), Some("it is empty"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -615,5 +642,45 @@ printf '%s\n' '{"result":"{\"tool\":\"finish\",\"args\":{}}","total_cost_usd":0.
         let last: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
         assert_eq!((&last["requested_model"], &last["served_by"], &last["cost_usd"]), (&json!("opus"), &json!("claude-fake"), &json!(0.5)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+struct EditStore {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+impl EditStore {
+    fn open(name: &str, source: &std::path::Path, apply: bool) -> Result<Box<dyn bribey_harness::checkpoint::Store>, String> {
+        if name.is_empty() || name.len()>64 || !name.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_')) {
+            return Err("Use 1–64 letters, digits, underscores or hyphens for a checkpoint".into());
+        }
+        if apply { return Err("Checkpoint runs require patch review. Omit --apply.".into()); }
+        let home = bribey_harness::permission::home().ok_or("No settings directory")?;
+        let dir = home.join("checkpoints");
+        let root = source.canonicalize().map_err(|e|e.to_string())?;
+        if dir.starts_with(&root) { return Err("Keep checkpoint storage outside the project".into()); }
+        bribey_vault::create_private_dir(&dir).map_err(|e|e.to_string())?;
+        if dir.canonicalize().map_err(|e|e.to_string())?.starts_with(root) {return Err("Checkpoint storage overlaps project".into())}
+        let path = dir.join(format!("edit-{name}.json"));
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")).map_err(|e|e.to_string())?;
+        lock.try_lock().map_err(|e|format!("Cannot lock checkpoint: {e}"))?;
+        Ok(Box::new(Self{path,_lock:lock}))
+    }
+}
+impl bribey_harness::checkpoint::Store for EditStore {
+    fn load(&self)->Result<Option<serde_json::Value>,String>{
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+            Ok(m) if m.is_file() && m.len()<=16*1024*1024=> {
+                let data=std::fs::read(&self.path).map_err(|e|e.to_string())?;
+                serde_json::from_slice(&data).map(Some).map_err(|_|"Invalid checkpoint JSON".into())
+            }
+            _=>Err("Cannot open checkpoint as a regular file under 16 MiB".into())
+        }
+    }
+    fn save(&self,state:&serde_json::Value)->Result<(),String>{
+        let body=state.to_string();
+        if body.len()>16*1024*1024 {return Err("Checkpoint exceeds 16 MiB".into())}
+        crate::tui::sessions::write(&self.path,&body)
     }
 }
