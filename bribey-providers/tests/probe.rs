@@ -73,3 +73,20 @@ fn a_slow_model_is_reported_as_timed_out_and_a_200_as_working() {
     assert_eq!(probe(&p, "m", Duration::from_secs(5), 7).outcome, Outcome::Works);
     server.join().unwrap();
 }
+
+#[test]
+fn another_web_server_on_the_port_is_not_a_ready_model_server() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut stream = stream;
+            let _ = stream.read(&mut [0; 2048]);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>");
+        }
+    });
+    let mut p = bribey_providers::default_profiles().into_iter().find(|p| p.name == "local").unwrap();
+    p.url = format!("http://127.0.0.1:{port}/v1");
+    assert!(p.ready().unwrap_err().contains("lists no models"));
+}

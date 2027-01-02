@@ -51,3 +51,7 @@ pub fn run(_: &[String], _: &Path, _: Duration, _: &AtomicBool) -> Result<ShellO
 pub(crate) fn refusal() -> String {
     format!("no OS sandbox is available on {} (needs Linux, macOS or Windows); shell commands do not run", std::env::consts::OS)
 }
+
+pub(crate) fn run_guarded(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool, _: bool) -> Result<ShellOutput, String> {
+    run(argv, root, timeout, cancel)
+}

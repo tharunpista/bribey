@@ -98,6 +98,66 @@ fn mock_model(actions: Vec<(&str, Value)>) -> Mock {
     Mock { url, chat_requests }
 }
 
+/// A mock that answers each chat request with the next assistant message, as written.
+fn mock_messages(messages: Vec<Value>) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+    let chat_requests = Arc::new(Mutex::new(Vec::new()));
+    let log = chat_requests.clone();
+    let mut script: VecDeque<Value> = messages.into();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (method, body) = read_request(&mut stream);
+            if method.is_empty() {
+                continue;
+            }
+            let reply = if method == "GET" {
+                json!({"data": [{"id": "mock"}]})
+            } else {
+                log.lock().expect("log").push(body);
+                let message = script.pop_front().unwrap_or_else(|| json!({"role": "assistant", "content": "done"}));
+                json!({"choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+            };
+            let text = reply.to_string();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        }
+    });
+    Mock { url, chat_requests }
+}
+
+#[test]
+fn native_calls_run_and_a_call_printed_as_text_is_never_the_answer() {
+    let say = |content: &str| json!({"role": "assistant", "content": content});
+    let call = |id: &str, name: &str, args: Value| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}});
+    for bare in [
+        r#"{"args":{"path":"todo-app.html","content":"..."}}"#,
+        r#"{"args":{"command":"open","argv":["todo-app.html"]}}"#,
+        r#"{"args":{"name":"brave browser todo-app.html"}}"#,
+    ] {
+        let project = fresh_dir("bare-project");
+        let home = fresh_dir("bare-home");
+        let mock = mock_messages(vec![say(bare), say(bare)]);
+        let providers = configure(&home, &mock.url);
+        let out = text(&bribey(&project, &home, &providers, &["ask", "--provider", "local", "make a todo app"]));
+        assert!(out.contains("named no tool") && !out.contains("todo-app.html"), "{out}");
+    }
+    let project = fresh_dir("two-project");
+    fs::write(project.join("a.txt"), "alpha").expect("write");
+    let home = fresh_dir("two-home");
+    let two = json!({"role": "assistant", "content": null, "tool_calls": [call("x1", "list", json!({})), call("x2", "read", json!({"path": "a.txt"}))]});
+    let mock = mock_messages(vec![two]);
+    let providers = configure(&home, &mock.url);
+    let out = text(&bribey(&project, &home, &providers, &["ask", "--provider", "local", "look"]));
+    let requests = mock.chat_requests.lock().expect("log");
+    assert_eq!(requests.len(), 2, "{out}");
+    let sent: Value = serde_json::from_str(&requests[1]).expect("json");
+    let messages = sent["messages"].as_array().expect("messages");
+    let ids: Vec<&str> = messages.iter().filter_map(|m| m["tool_call_id"].as_str()).collect();
+    let calls: Vec<&str> = messages.iter().filter_map(|m| m["tool_calls"][0]["id"].as_str()).collect();
+    assert!(ids.len() == 2 && ids == calls && requests[1].contains("alpha") && sent["tools"].is_array(), "{sent}");
+    assert!(!messages.iter().any(|m| m["content"].as_str().is_some_and(|c| c.starts_with("{\"args\""))), "{sent}");
+}
+
 /// Reads one HTTP request: its method and its body (as text).
 fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
     let mut buf = Vec::new();

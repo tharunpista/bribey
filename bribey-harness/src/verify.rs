@@ -86,6 +86,35 @@ pub fn split_tests(c: &Contract, changes: &Changes) -> (Changes, Changes) {
     changes.clone().into_iter().partition(|(path, _)| !is_test_path(c, path))
 }
 
+// Treat a mixed file as one approval unit. A changed Rust test section must
+// never be part of the code-only candidate used to prove the original tests pass.
+fn rust_test_section(text: &str) -> &str {
+    static MARK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let mark = MARK.get_or_init(|| regex::Regex::new(
+        r"#\s*\[\s*(?:cfg\s*\([^\]]*\btest\b|(?:\w+::)*test\b)"
+    ).expect("static Rust test pattern"));
+    mark.find(text).map_or("", |m| &text[m.start()..])
+}
+
+pub(crate) fn split_candidate(c: &Contract, changes: &Changes, source: &Path, stage: &Path) -> (Changes, Changes) {
+    let (mut code, mut tests) = split_tests(c, changes);
+    code.retain(|path, kind| {
+        if !path.ends_with(".rs") { return true; }
+        let read = |root: &Path| -> Option<String> {
+            let file = workspace::check_target(root, path).ok()?;
+            match fs::read_to_string(file) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+                Err(_) => None,
+            }
+        };
+        let unchanged = read(source).zip(read(stage)).is_some_and(|(a,b)| rust_test_section(&a) == rust_test_section(&b));
+        if !unchanged { tests.insert(path.clone(), *kind); }
+        unchanged
+    });
+    (code, tests)
+}
+
 pub fn in_scope(c: &Contract, rel: &str) -> Result<(), String> {
     if c.is_protected(rel) {
         return Err(format!("{rel} is protected"));
@@ -721,6 +750,14 @@ fn pump<R: Read + Send + 'static>(mut from: R, into: Arc<Mutex<Vec<u8>>>) -> Arc
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_test_edits_are_separate_from_code() {
+        let section = super::rust_test_section;
+        assert_eq!(section("fn x() {}"), "");
+        assert_eq!(section("old #[cfg(test)] mod tests {}"), section("new #[cfg(test)] mod tests {}"));
+        assert_ne!(section("#[tokio::test] fn x(){assert!(false)}"), section("#[tokio::test] fn x(){}"));
+        assert_ne!(section("# [ cfg ( test ) ] mod tests {}"), "");
+    }
     #[test]
     fn failed_tests_are_named_for_cargo_pytest_and_node_only() {
         let cargo = "running 3 tests\ntest a::adds ... FAILED\ntest a::ok ... ok\ntest old ... FAILED\n\n---- a::adds stdout ----\n\nthread 'a::adds' (7) panicked at src/lib.rs:12:9:\nassertion failed\n---- old stdout ----\nthread 'old' panicked at 'boom, twice', src/old.rs:3:5\n";

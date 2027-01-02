@@ -363,6 +363,53 @@ impl Report {
         }
     }
 
+    pub fn truncated(&self) -> bool {
+        self.cut
+    }
+
+    pub fn relationships(&mut self, path: &str, text: &str, name: &str, calls_only: bool) {
+        let Some(lang) = std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(Lang::of) else {
+            self.unknown += 1;
+            return;
+        };
+        if self.cut || !text.contains(name) { return; }
+        let code = blanked(text, lang);
+        let items = tokens(&code, lang);
+        let test = path.split(['/', '.', '_', '-']).any(|part| matches!(part, "test" | "tests" | "spec"));
+        let mut hits = items.iter().enumerate().filter(|(_, t)| t.text == name).peekable();
+        let mut source = text.lines().enumerate();
+        // Group by line before applying the result cap. A reference can precede a call on the same line.
+        while let Some(&(_, first)) = hits.peek() {
+            let number = first.line;
+            let mut kinds = Vec::new();
+            while let Some((i, _)) = hits.next_if(|(_, t)| t.line == number) {
+                let next = |n: usize| items.get(i + n).map(|t| t.text);
+                let kind = if defines(&items, i, lang) {
+                    "definition"
+                } else if next(1) == Some("(")
+                    || (lang == Lang::Js && next(1) == Some("?") && next(2) == Some(".") && next(3) == Some("(")) {
+                    "possible call"
+                } else {
+                    "reference"
+                };
+                if (!calls_only || kind == "possible call") && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            if kinds.is_empty() { continue; }
+            let Some((_, line)) = source.find(|(n, _)| *n + 1 == number) else { break };
+            let label = if test { "test " } else { "" };
+            let shown: String = line.trim().chars().take(MAX_HIT_CHARS).collect();
+            let hit = format!("{path}:{number}: [{label}{}] {shown}", kinds.join(", "));
+            self.bytes += hit.len() + 1;
+            if self.hits.len() == self.max_hits || self.bytes > MAX_HIT_BYTES {
+                self.cut = true;
+                break;
+            }
+            self.hits.push(hit);
+        }
+    }
+
     pub fn finish(mut self) -> String {
         if self.hits.is_empty() {
             self.hits.push("no matches".into());
@@ -441,6 +488,30 @@ export default area; // USE
     }
 
     const FIXTURE: [(Lang, &str); 3] = [(Lang::Rust, RUST), (Lang::Python, PYTHON), (Lang::Js, JS)];
+
+    #[test]
+    fn caller_filter_runs_before_limits_and_keeps_mixed_lines() {
+        let mut report = Report::new(1);
+        report.relationships("a.py", "def run(): pass\ncallback = run", "run", true);
+        report.relationships("b.ts", "const saved = run; run?.();\nrun()", "run", true);
+        let out = report.finish();
+        assert!(out.starts_with("b.ts:1: [possible call]"), "{out}");
+        assert!(out.contains("more matches omitted"));
+        let mut report = Report::new(2);
+        report.relationships("a.rs", "fn run() { run(); }", "run", false);
+        assert!(report.finish().contains("[definition, possible call]"));
+    }
+
+    #[test]
+    fn relationships_label_real_calls_and_skip_non_code() {
+        let mut report = Report::new(10);
+        report.relationships("src/a.rs", "fn alpha() {}", "alpha", false);
+        report.relationships("tests/b.rs", "// alpha()\nfn exercise() { alpha(); }", "alpha", false);
+        let result = report.finish();
+        assert!(result.contains("src/a.rs:1: [definition]"));
+        assert!(result.contains("tests/b.rs:2: [test possible call]"));
+        assert!(!result.contains("tests/b.rs:1:"));
+    }
 
     #[test]
     fn definitions_and_uses_in_three_languages_skip_comments_and_strings() {

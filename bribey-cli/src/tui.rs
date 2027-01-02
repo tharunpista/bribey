@@ -28,36 +28,29 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::context::Summary;
-use crate::memory;
 use crate::{agent, find, shown_model, switch_target, Totals, TIMEOUT};
 
 #[path = "sessions.rs"]
 pub(crate) mod sessions;
 #[path = "coding.rs"]
 mod coding;
-pub(crate) use coding::{detected_checks, editable, rustup_env};
+pub(crate) use coding::{detected_checks, editable, launch_project, rustup_env};
 #[path = "clipboard.rs"]
 mod clipboard;
 
 pub(crate) type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Slash commands, shown while the input starts with "/".
-const COMMANDS: &[(&str, &str)] = &[
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/model", "pick a model: /model, /model NUMBER or /model NAME; add `keep` to keep the conversation"),
-    // context.rs's intro test expects a `/models - every model` row.
-    ("/models", "every model of the current route; same as /model"),
     ("/connect", "every agent and whether it is ready; sign in or add one"),
+    ("/project", "set the folder Bribey works in: /project PATH"),
+    ("/mode", "what runs without asking: /mode or /mode NAME; Shift+Tab cycles"),
+    ("/undo", "reverse the file changes of the last turn"),
+    ("/resume", "reopen a saved conversation; /resume log lists logged sessions"),
     ("/copy", "copy the whole conversation to the clipboard"),
-    ("/resume", "reopen a saved conversation"),
-    ("/memory", "show saved memory (read only)"),
     ("/clear", "start a new conversation"),
-    ("/project", "set the folder /task works in: /project PATH"),
-    ("/task", "run a coding task in the project, then review the diff: /task TEXT"),
-    ("/check", "set the command that verifies a task: /check ARGV"),
-    ("/mode", "what a task may do without asking: /mode or /mode NAME; Shift+Tab cycles"),
-    ("/undo", "restore the files an applied task replaced: /undo RUN_ID"),
     ("/help", "this list"),
-    ("/exit", "quit"),
 ];
 
 /// Local files that are not chat models.
@@ -65,8 +58,6 @@ const NOT_CHAT: &[&str] = &["mmproj", "asr", "kokoro", "whisper", "dflash", "dsp
 
 enum Who {
     You,
-    /// Text Bribey shows in the model's place (a task's diff).
-    Model,
     /// A model's answer, with the route that gave it.
     Reply(String),
     Note,
@@ -82,6 +73,7 @@ enum Msg {
     Note(String),
     /// The task list changed. Stored on arrival, so it outlives an interrupted or failed turn.
     Plan(String),
+    Work(crate::work::Work),
     /// A tool changed the permission mode. Stored on arrival, like `Plan`.
     Mode(Mode),
     /// A tool call that needs a yes or no. Dropping the sender is a no.
@@ -134,9 +126,11 @@ pub(crate) struct App {
     browse: Option<usize>,
     session: Option<PathBuf>,
     title: String,
-    code: coding::Coding,
-    /// Handed to the harness when a task starts.
+    project: PathBuf,
+    /// What runs without asking.
     mode: Mode,
+    /// The mode picked while a turn runs, until that turn takes it.
+    switched: Arc<std::sync::Mutex<Option<Mode>>>,
 }
 
 pub(crate) struct Choice {
@@ -178,7 +172,6 @@ pub fn run(provider: &str) -> Result<(), String> {
     let result = event_loop(&mut terminal, &mut app);
     // Wait for the worker: exiting at once would orphan a CLI child, which runs in its own process group.
     stop_turn(&mut app, Duration::from_secs(2));
-    coding::stop(&mut app);
     leave_screen(&mut terminal).map_err(|e| e.to_string())?;
     result
 }
@@ -222,7 +215,6 @@ fn event_loop(terminal: &mut Term, app: &mut App) -> Result<(), String> {
     loop {
         terminal.draw(|f| draw(f, app)).map_err(|e| e.to_string())?;
         poll_turn(app);
-        coding::poll(app);
 
         if !event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
             continue;
@@ -305,8 +297,6 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
         KeyCode::Char('c') if ctrl => {
             if app.turn.is_some() {
                 interrupt(app);
-            } else if app.code.running() {
-                coding::cancel(app);
             } else if app.input.is_empty() {
                 app.quit = true;
             } else {
@@ -317,8 +307,6 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
         KeyCode::Esc => {
             if app.turn.is_some() {
                 interrupt(app);
-            } else if app.code.running() {
-                coding::cancel(app);
             } else {
                 app.input.clear();
                 app.browse = None;
@@ -343,15 +331,6 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
                 answer_question(app, &raw);
                 return Ok(());
             }
-            if app.code.asking() && !raw.starts_with('/') {
-                coding::reply(app, &raw);
-                return Ok(());
-            }
-            // The apply prompt reads the input untrimmed: only an exact "y" applies.
-            if app.code.reviewing() && !raw.starts_with('/') {
-                coding::answer(app, &raw);
-                return Ok(());
-            }
             let line = raw.trim().to_string();
             if line.is_empty() {
                 return Ok(());
@@ -361,13 +340,11 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
             }
             if line.starts_with('/') {
                 run_command(terminal, app, &line);
-            } else if app.code.running() {
-                app.note("a task is running (Esc cancels it); message not sent");
-                app.input = line;
             } else if app.turn.is_some() {
                 app.note(&format!("queued, sent after the current answer: {line}"));
                 app.queue.push_back(line);
             } else {
+                ask_for_key(terminal, app);
                 start_turn(app, line);
             }
         }
@@ -378,7 +355,7 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> io::Result<(
 
 /// Only an exact `y` allows the tool call. Anything else typed is a no, and a message is kept for later.
 fn answer_question(app: &mut App, raw: &str) {
-    let yes = raw == "y";
+    let yes = matches!(raw.to_ascii_lowercase().as_str(), "y" | "yes");
     match app.turn.as_mut().and_then(|t| t.ask.take()) {
         Some(Reply::Allow(reply)) => {
             let _ = reply.send(yes);
@@ -397,9 +374,10 @@ fn answer_question(app: &mut App, raw: &str) {
         }
         None => {}
     }
-    app.note(if yes { "allowed" } else { "not allowed" });
+    app.note(if yes { "allowed" } else { "not allowed (type y or yes to allow)" });
     let line = raw.trim();
-    if !matches!(line, "" | "y" | "n") {
+    // A yes or no word sent on as a message would only make the model ask again.
+    if !matches!(line.to_ascii_lowercase().as_str(), "" | "y" | "n" | "yes" | "no") {
         app.note(&format!("queued, sent after the current answer: {line}"));
         app.queue.push_back(line.to_string());
     }
@@ -416,6 +394,7 @@ fn stop_turn(app: &mut App, limit: Duration) {
     while let Ok(msg) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
         match msg {
             Msg::Plan(plan) => app.summary.todo = plan,
+            Msg::Work(work) => app.summary.work = work,
             Msg::Mode(mode) => app.mode = mode,
             Msg::Done(_) => break,
             _ => {}
@@ -426,7 +405,7 @@ fn stop_turn(app: &mut App, limit: Duration) {
 
 /// A turn without an answer still saves its task list, for `/resume`.
 fn save_unanswered(app: &mut App) {
-    if app.session.is_some() || !app.summary.todo.is_empty() {
+    if app.session.is_some() || !app.summary.todo.is_empty() || !app.summary.work.is_empty() {
         save_session(app);
     }
 }
@@ -472,6 +451,7 @@ fn poll_turn(app: &mut App) {
         match turn.rx.try_recv() {
             Ok(Msg::Note(text)) => app.note(&text),
             Ok(Msg::Plan(plan)) => app.summary.todo = plan,
+            Ok(Msg::Work(work)) => app.summary.work = work,
             Ok(Msg::Mode(mode)) => app.mode = mode,
             Ok(Msg::Ask(question, reply)) => {
                 app.note(&format!("{question}\nallow? type y and Enter; anything else is no"));
@@ -515,23 +495,9 @@ fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
         Some((c, a)) => (c, a.trim()),
         None => (line, ""),
     };
-    // One command under two names; `/models` is the one the task guard in coding.rs knows.
-    let cmd = if cmd == "/model" { "/models" } else { cmd };
     app.menu = None;
-    // A refused second /task must not change the mode of the run already starting.
-    if cmd == "/task" && !app.code.running() {
-        permission::set_mode(app.mode);
-    }
-    // Two open y/n questions must never exist at once: these ask their own.
-    if cmd == "/task" && app.turn.is_some() {
-        app.note(&format!("{cmd} waits until the current answer finishes (Esc interrupts it)"));
-        return;
-    }
-    if coding::command(app, cmd, arg) {
-        return;
-    }
-    // Commands that replace the conversation or the route wait until the pending answer is done or interrupted.
-    if app.turn.is_some() && matches!(cmd, "/clear" | "/resume" | "/models" | "/connect") {
+    // These replace the conversation, the route or the files, so they wait for the pending answer.
+    if app.turn.is_some() && matches!(cmd, "/clear" | "/resume" | "/model" | "/connect" | "/project" | "/undo") {
         app.note(&format!("{cmd} waits until the current answer finishes (Esc interrupts it)"));
         return;
     }
@@ -553,22 +519,12 @@ fn run_command(terminal: &mut Term, app: &mut App, line: &str) {
             app.note("new conversation");
         }
         "/copy" => copy_command(terminal, app),
-        "/models" => model_command(terminal, app, arg),
+        "/model" => model_command(terminal, app, arg),
         "/connect" => connect_command(terminal, app, arg),
         "/resume" => resume_command(app, arg),
-        "/memory" => match memory::home().map(|h| memory::describe(&h)) {
-            Some(Ok(lines)) => lines.iter().for_each(|l| app.note(l)),
-            Some(Err(e)) => app.note(&e),
-            None => app.note("no memory folder: neither BRIBEY_HOME nor HOME is set"),
-        },
         "/mode" => mode_command(app, arg),
-        "/undo" if app.code.running() => app.note("a task is running (Esc cancels it); nothing undone"),
-        "/undo" if arg.is_empty() => app.note("usage: /undo RUN_ID (the folder name under runs/)"),
-        "/undo" => match bribey_harness::changes::undo(std::path::Path::new("runs"), arg) {
-            Ok(files) if files.is_empty() => app.note("nothing to restore: the files are already as before the run"),
-            Ok(files) => app.note(&format!("restored: {}", files.join(", "))),
-            Err(e) => app.note(&e),
-        },
+        "/project" => coding::set_project(app, arg),
+        "/undo" => app.note(&undo_last(&app.project)),
         other => app.note(&format!("unknown command {other}; /help lists them")),
     }
 }
@@ -578,7 +534,7 @@ fn copied(app: &App) -> clipboard::Copied {
         let speaker = match &e.who {
             Who::You => "You",
             Who::Reply(route) => route,
-            Who::Model | Who::Note => "Bribey",
+            Who::Note => "Bribey",
         };
         (speaker, e.text.as_str())
     }))
@@ -599,6 +555,16 @@ fn copy_command(terminal: &mut Term, app: &mut App) {
     ));
 }
 
+/// `/undo`: reverses the last turn that changed files in `project`.
+pub(crate) fn undo_last(project: &std::path::Path) -> String {
+    let slot = bribey_harness::tools::ChatTools::undo_id(project);
+    match permission::home().map(|h| bribey_harness::changes::undo(&h.join("undo"), &slot)) {
+        Some(Ok(files)) if !files.is_empty() => format!("restored: {}", files.join(", ")),
+        Some(Err(e)) if !e.contains("no undo data") => e,
+        _ => "nothing to undo".into(),
+    }
+}
+
 /// `/mode` shows the current mode and the choices; `/mode NAME` switches.
 fn mode_command(app: &mut App, arg: &str) {
     if arg.is_empty() {
@@ -616,11 +582,8 @@ fn mode_command(app: &mut App, arg: &str) {
 
 fn set_mode(app: &mut App, mode: Mode) {
     app.mode = mode;
-    let when = match (app.code.running(), app.turn.is_some()) {
-        (true, _) => " (from the next task)",
-        (_, true) => " (from the next message)",
-        _ => "",
-    };
+    *app.switched.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
+    let when = if app.turn.is_some() { " (from the next tool call)" } else { "" };
     app.note(&format!("mode: {}{when}", mode.name()));
 }
 
@@ -797,6 +760,14 @@ pub(crate) fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+/// A route that needs a key and has none opens the hidden prompt itself, before anything is sent.
+fn ask_for_key(terminal: &mut Term, app: &mut App) {
+    let p = &app.profile;
+    if p.access == bribey_providers::Access::Api && !p.key_env.is_empty() && !bribey_providers::keys::available(&p.key_env) {
+        connect_command(terminal, app, &p.name.clone());
+    }
+}
+
 /// `/connect NAME`: subscriptions run the vendor's own sign-in in this terminal (its email code flow);
 /// API routes run `bribey key set NAME`, which asks for the key in a hidden prompt. Either way the screen
 /// comes back afterwards and the route is checked again.
@@ -850,6 +821,13 @@ fn connect_command(terminal: &mut Term, app: &mut App, arg: &str) {
         bribey_providers::Access::Local => Err("local routes need no sign-in; use /model to load a file".into()),
     };
     match outcome {
+        Ok(()) if p.access == bribey_providers::Access::Api => {
+            app.note(&format!("{}: key saved; checking the connection...", p.name));
+            let _ = terminal.draw(|f| draw(f, app));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let checked = bribey_providers::probe::probe(&p, p.chosen_model().unwrap_or(&p.model), std::time::Duration::from_secs(30), now);
+            app.note(&format!("{}: connection {}", p.name, checked.label()));
+        }
         Ok(()) => app.note(&format!("{} done", p.name)),
         Err(e) => app.note(&format!("{}: {e}", p.name)),
     }
@@ -905,7 +883,18 @@ fn resume_command(app: &mut App, arg: &str) {
     if let Some(w) = warning {
         app.note(&format!("saved conversations: {w}"));
     }
+    if let Some(n) = arg.strip_prefix("log") {
+        resume_log(app, n.trim());
+        return;
+    }
     if arg.is_empty() {
+        if let Some(home) = permission::home() {
+            // Shown to the person only, so local records are included.
+            let past = bribey_core::events::summary(&bribey_core::events::project_dir(&home, &app.project), false, crate::context::PAST_CAP);
+            if !past.is_empty() {
+                app.note(past.trim());
+            }
+        }
         if sessions.is_empty() {
             app.note("no saved conversations yet");
             return;
@@ -933,6 +922,27 @@ fn resume_command(app: &mut App, arg: &str) {
     app.session = Some(path.clone());
     app.note("resumed; new messages continue this conversation");
     restore_route(app, v, Profile::ready);
+}
+
+/// `/resume log [N]`: a session from the event log, for one that left no saved conversation.
+fn resume_log(app: &mut App, arg: &str) {
+    let Some(home) = permission::home() else { return };
+    let dir = bribey_core::events::project_dir(&home, &app.project);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort_by(|a, b| b.cmp(a));
+    files.truncate(10);
+    let cloud = !crate::memory::on_this_machine(&app.profile);
+    if let Some(path) = arg.parse::<usize>().ok().and_then(|n| files.get(n.checked_sub(1)?)) {
+        load_conversation(app, &crate::learned::from_log(path, cloud));
+        app.session = None;
+        app.note("restored from the event log: requests and first lines of answers only");
+        return;
+    }
+    app.note("logged sessions (open one with /resume log NUMBER):");
+    for (i, path) in files.iter().enumerate() {
+        let v = crate::learned::from_log(path, cloud);
+        app.note(&format!("  {:>2}  {}", i + 1, v["title"].as_str().unwrap_or("").chars().take(60).collect::<String>()));
+    }
 }
 
 /// Replaces the transcript, history and summary with the saved ones.
@@ -988,15 +998,18 @@ fn start_turn(app: &mut App, text: String) {
     }
     app.entries.push(Entry { who: Who::You, text: text.clone() });
     let (tx, rx) = mpsc::channel();
+    let question = text.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let (mode, root) = (app.mode, app.project.clone());
     let profile = app.profile.clone();
     let shown = app.shown.clone();
     let history = app.history.clone();
     let mut summary = app.summary.clone();
-    let question = text.clone();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    let (mode, root) = (app.mode, project_dir(app));
-    let checks = coding::chat_checks(&app.code);
+    let checks = coding::detected_checks(&app.project);
+    // A new cell per turn, so an interrupted worker cannot take the next turn's switch.
+    app.switched = Default::default();
+    let switched = app.switched.clone();
     std::thread::spawn(move || {
         let mut model = ProviderModel::new(profile, TIMEOUT);
         model.cancel = Some(flag.clone());
@@ -1012,24 +1025,18 @@ fn start_turn(app: &mut App, text: String) {
         let mut plan = |p: &str| {
             let _ = tx.send(Msg::Plan(p.to_string()));
         };
+        let mut work = |w: &crate::work::Work| {
+            let _ = tx.send(Msg::Work(w.clone()));
+        };
         let mut set_mode = |m| {
             let _ = tx.send(Msg::Mode(m));
         };
-        let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan, mode: &mut set_mode };
+        let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut note, plan: &mut plan, work: &mut work, mode: &mut set_mode, switched: &mut || switched.lock().unwrap_or_else(|e| e.into_inner()).take() };
         let (asked, took) = agent::turn(&mut model, &history, &mut summary, &text, mode, &root, checks, &mut ui, &flag);
         let result = asked.reply.map(|reply| (reply, took, shown, model.served_by.clone()));
         let _ = tx.send(Msg::Done(Box::new(Answer { result, notes: asked.notes, spent: asked.spent, summary })));
     });
     app.turn = Some(Turn { rx, ask: None, question, cancel });
-}
-
-/// The folder `/project` chose, which the status line shows with the home folder as `~`.
-fn project_dir(app: &App) -> PathBuf {
-    let label = app.code.project_label();
-    match (label.strip_prefix('~'), bribey_providers::keys::user_home()) {
-        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(label),
-    }
 }
 
 fn finish_turn(app: &mut App, answer: Answer, question: &str) {
@@ -1087,8 +1094,9 @@ impl App {
             browse: None,
             session: None,
             title: String::new(),
-            code: coding::Coding::default(),
+            project: coding::launch_project(),
             mode: Mode::default(),
+            switched: Default::default(),
         }
     }
 
@@ -1169,7 +1177,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 let mark = if i == 0 { "> " } else { "  " };
                 Line::from(vec![Span::styled(mark, Style::default().add_modifier(Modifier::BOLD)), Span::raw(l.to_string())])
             })),
-            Who::Model | Who::Reply(_) => {
+            Who::Reply(_) => {
                 for l in e.text.lines() {
                     lines.push(Line::raw(l.to_string()));
                 }
@@ -1240,12 +1248,10 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let left = format!("{} · {} · {} · {}", app.mode.name(), app.profile.name, app.shown, app.code.project_label());
+    let left = format!("{} · {} · {} · {}", app.mode.name(), app.profile.name, app.shown, coding::project_label(&app.project));
     let left = format!("{left} · {}", app.totals.cost.line());
     let right = if app.input.starts_with('/') {
         "Enter runs · Esc clears".to_string()
-    } else if app.code.running() {
-        "task running… Esc cancels".to_string()
     } else if app.turn.is_some() {
         let queued = if app.queue.is_empty() { String::new() } else { format!(" · {} queued", app.queue.len()) };
         format!("working… Esc interrupts{queued}")
@@ -1259,9 +1265,6 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Reply::Text(_) => " answer? ",
         };
         spans.insert(0, Span::styled(label, Style::default().add_modifier(Modifier::BOLD)));
-    }
-    if app.code.reviewing() {
-        spans.insert(0, Span::styled(" apply? y/n ", Style::default().add_modifier(Modifier::BOLD)));
     }
     let line = Line::from(spans);
     f.render_widget(Paragraph::new(line), area);
@@ -1290,8 +1293,9 @@ mod resume_tests {
             browse: None,
             session: None,
             title: String::new(),
-            code: Default::default(),
+            project: coding::launch_project(),
             mode: Default::default(),
+            switched: Default::default(),
         }
     }
 
@@ -1342,8 +1346,12 @@ mod resume_tests {
         a.turn = Some(Turn { rx, ask: None, question: "q".into(), cancel: Default::default() });
         // Unread when Esc is pressed.
         tx.send(Msg::Plan("[~] one\n0 of 1 done".into())).unwrap();
+        let mut read = crate::work::Work::default();
+        read.record(std::path::Path::new("/"), None, "read", &serde_json::json!({"path": "seen.txt"}), &Ok("x".into()), false);
+        tx.send(Msg::Work(read.clone())).unwrap();
         interrupt(&mut a);
         assert_eq!((a.summary.todo.as_str(), resumed().as_str()), ("[~] one\n0 of 1 done", "[~] one\n0 of 1 done"));
+        assert_eq!(a.summary.work, read);
         let summary = Summary { todo: "[x] one\n1 of 1 done".into(), ..Default::default() };
         finish_turn(&mut a, Answer { result: Err("down".into()), notes: vec![], spent: vec![], summary }, "q");
         assert_eq!(resumed(), "[x] one\n1 of 1 done");
@@ -1351,8 +1359,8 @@ mod resume_tests {
     }
 
     #[test]
-    fn a_tool_question_is_allowed_only_by_an_exact_y() {
-        for (typed, allowed) in [("y", true), (" y", false), ("yes", false), ("", false)] {
+    fn a_tool_question_is_allowed_only_by_y_or_yes() {
+        for (typed, allowed) in [("y", true), ("Yes", true), (" y", false), ("yes but", false), ("no", false), ("", false)] {
             let (mut t, mut a) = (term(), app(claude(), "fable"));
             let (tx, rx) = mpsc::channel();
             let (reply, answer) = mpsc::channel();
@@ -1363,6 +1371,20 @@ mod resume_tests {
             press(&mut t, &mut a, KeyCode::Enter);
             assert_eq!(answer.try_recv(), Ok(allowed), "{typed:?}");
         }
+        // A typed "no" is not sent on as a message, which would make the model ask again.
+        let (mut t, mut a) = (term(), app(claude(), "fable"));
+        let (tx, rx) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        tx.send(Msg::Ask("ls?".into(), reply)).unwrap();
+        a.turn = Some(Turn { rx, ask: None, question: "q".into(), cancel: Default::default() });
+        poll_turn(&mut a);
+        a.input = "No".into();
+        press(&mut t, &mut a, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Ok(false));
+        assert!(a.queue.is_empty());
+        // A mode picked now is waiting for the turn's next tool call.
+        set_mode(&mut a, Mode::DontAsk);
+        assert_eq!(a.switched.lock().unwrap().take(), Some(Mode::DontAsk));
         // Interrupting answers no, whether or not the question was shown yet.
         let mut a = app(claude(), "fable");
         let (tx, rx) = mpsc::channel();
@@ -1414,7 +1436,7 @@ mod resume_tests {
         let dir = std::env::temp_dir().join(format!("bribey-summary-{}", std::process::id()));
         let mut a = app(find("gguf").unwrap(), "current");
         a.session = Some(dir.join("1.json"));
-        let summary = Summary { text: "notes".into(), covered: 2, todo: "[ ] a\n0 of 1 done".into() };
+        let summary = Summary { text: "notes".into(), covered: 2, todo: "[ ] a\n0 of 1 done".into(), ..Default::default() };
         let reply = bribey_core::Reply { text: "a".into(), tool_call: None, cached_prompt_tokens: None, prompt_tokens: None, completion_tokens: None, cost_usd: None };
         a.history.push(Message { role: Role::Assistant, content: "yo".into() });
         let result = Ok((reply, Duration::ZERO, "current".into(), None));
@@ -1468,7 +1490,8 @@ mod resume_tests {
         let viewport = ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24));
         let mut term = Terminal::with_options(CrosstermBackend::new(io::stdout()), ratatui::TerminalOptions { viewport }).unwrap();
         run_command(&mut term, &mut app, "/undo");
-        assert!(app.entries.last().unwrap().text.starts_with("usage: /undo"));
+        assert_eq!(app.entries.last().unwrap().text, "nothing to undo");
+        assert_eq!(COMMANDS.len(), 9);
     }
 
     fn term() -> Term {
@@ -1517,7 +1540,7 @@ mod resume_tests {
         assert!(a.entries.last().unwrap().text.contains("opus (new conversation)"));
 
         a.history.push(Message { role: Role::User, content: "hi".into() });
-        run_command(&mut t, &mut a, "/models sonnet keep");
+        run_command(&mut t, &mut a, "/model sonnet keep");
         assert_eq!((a.shown.as_str(), a.history.len()), ("sonnet", 1));
 
         run_command(&mut t, &mut a, "/model");

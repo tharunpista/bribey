@@ -212,3 +212,62 @@ fn a_protected_line_cut_by_the_head_limit_with_no_newline_is_not_shown() {
     assert!(!all.contains("SECRET"), "{all}");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn interrupted_edits_restore_in_fresh_stage_and_refuse_drift() {
+    struct Disk(PathBuf);
+    impl bribey_harness::checkpoint::Store for Disk {
+        fn load(&self) -> Result<Option<Value>, String> {
+            Ok(fs::read(&self.0).ok().map(|bytes| serde_json::from_slice(&bytes).unwrap()))
+        }
+        fn save(&self, state: &Value) -> Result<(), String> {
+            fs::write(&self.0, state.to_string()).map_err(|e| e.to_string())
+        }
+    }
+    let (mut task, root) = spec("restore", "grep -q new x.txt");
+    let run = |task: &TaskSpec, model: &mut Script| {
+        bribey_harness::run::run_task_limited(task, model, &[], &mut DenyAll, None, None, None, Some(Box::new(Disk(root.join("state")))))
+    };
+    task.limits.max_steps = 1;
+    let mut first = Script::new(&[r#"{"tool":"edit","args":{"path":"x.txt","old":"old","new":"new"}}"#]);
+    assert!(!run(&task, &mut first).unwrap().outcome.is_success());
+    task.run_id = "second".into();
+    task.limits.max_steps = 4;
+    let mut second = Script::new(&[FINISH]);
+    let report = run(&task, &mut second).unwrap();
+    assert_eq!(report.outcome, Outcome::Done);
+    assert_eq!(report.fresh_pass, Some(true));
+    assert_eq!(fs::read_to_string(task.source.join("x.txt")).unwrap(), "old\n");
+    fs::write(task.source.join("x.txt"), "drift").unwrap();
+    assert!(run(&task, &mut second).err().unwrap().contains("mismatch"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_read_suggests_only_visible_paths() {
+    let (mut task, root) = spec("locate", "true");
+    fs::create_dir(task.source.join("private")).unwrap();
+    fs::write(task.source.join("private/x.txt"), "hidden").unwrap();
+    task.contract.protected.push("private".into());
+    task.limits.max_steps = 2;
+    let mut model = Script::new(&[r#"{"tool":"read","args":{"path":"wrong/x.txt"}}"#, FINISH]);
+    run_task(&task, &mut model, &[], &mut DenyAll).unwrap();
+    let msg = model.last_result();
+    assert!(msg.contains("matches") && msg.contains("x.txt") && !msg.contains("private"), "{msg}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn weakening_an_inline_rust_test_cannot_prove_the_fix() {
+    let (mut spec, root) = spec("inline", "grep -q 'assert!(true)' lib.rs");
+    spec.contract.allowed = vec!["lib.rs".into()];
+    spec.apply = true;
+    let original = "#[cfg(test)] mod tests { #[test] fn contract() { assert!(false); } }";
+    fs::write(spec.source.join("lib.rs"), original).unwrap();
+    let mut model = Script::new(&[r#"{"tool":"edit","args":{"path":"lib.rs","old":"assert!(false)","new":"assert!(true)"}}"#, FINISH]);
+    let report = run_task(&spec, &mut model, &[], &mut DenyAll).unwrap();
+    assert!(report.tests_required && report.test_changes.contains_key("lib.rs"), "{:?}", report.outcome);
+    assert!(!report.outcome.is_success());
+    assert_eq!(fs::read_to_string(spec.source.join("lib.rs")).unwrap(), original);
+    fs::remove_dir_all(root).unwrap();
+}

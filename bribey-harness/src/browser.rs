@@ -5,6 +5,10 @@
 //! runtime passes them to children, with only those two pipe ends inherited, and the browser runs in a job object that
 //! is killed when its last handle closes. The browser is NOT in the file sandbox. Its network is cut to localhost and
 //! 127.0.0.1 by pointing every other address at a proxy that does not exist.
+//!
+//! `browser_web` is a second browser next to it, never the same one: a visible window on the public internet with
+//! Bribey's own profile, which is kept. It has its own approval (`Action::Web` to open, `Action::App` to act) and cannot
+//! open files. Nothing above changes for `browser_*`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -13,8 +17,13 @@ use bribey_core::ToolSpec;
 use serde_json::{json, Value};
 
 #[cfg(any(target_os = "linux", windows))]
-use crate::permission::Action;
-use crate::permission::Policy;
+use crate::permission::{Action, Confirm, Risk};
+use crate::desktop::no_secret;
+#[cfg(any(target_os = "linux", windows))]
+use crate::desktop::{describe, line, numbered, pick, typed, Control};
+#[cfg(any(target_os = "linux", windows))]
+use crate::permission::password_label;
+use crate::permission::{Asker, Policy};
 use crate::workspace::safe_rel;
 
 pub const NAMES: [&str; 6] = ["browser_open", "browser_text", "browser_screenshot", "browser_key", "browser_eval", "browser_inspect"];
@@ -51,6 +60,49 @@ pub fn specs() -> Vec<ToolSpec> {
         spec("browser_inspect", "Check the open page without pixels. JSON: title, url, text_length, console_errors [{level,text}], failed_requests [{url,status}] (status 0: no response), element_count, canvas {width,height,nonblank_pixels: alpha above 0} or null.", json!({}), &[]),
         spec("browser_eval", "Read a value from the open page with JavaScript; returns JSON (at most 2000 bytes). No network, cookie or storage writes (a text check, not a sandbox).", json!({"js": text}), &["js"]),
     ]
+}
+
+pub fn web_spec() -> ToolSpec {
+    let text = json!({"type": "string"});
+    ToolSpec {
+        name: "browser_web".into(),
+        description: "Use any website in a visible browser window with Bribey's own profile (not the user's logins; the user can sign in there). action: open a url; read lists the page's text and controls by number (find: only controls whose label has this text); click, type (replaces the field's text; picks an option by its text) and key (Enter, Escape, Tab, arrows...) act on control, a number from the last list. Each returns the page as it is now: check it before you go on.".into(),
+        schema: json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "read", "click", "type", "key"]}, "url": text, "find": text, "control": {"type": "integer"}, "text": text, "key": text}, "required": ["action"]}),
+    }
+}
+
+/// A web address `browser_web` and `open` may be given.
+pub(crate) fn public_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| format!("bad url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("only http:// and https:// addresses can be opened".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("addresses with a user name or password are not opened".into());
+    }
+    no_secret(raw)?;
+    Ok(url)
+}
+
+/// An address on this computer or the local network, where a page can reach routers and development servers.
+// shortcut: judged by name, so a public name that resolves to a local address passes; check the address if that matters.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => !name.trim_end_matches('.').contains('.') || [".local", ".localhost", ".internal", ".lan", ".home"].iter().any(|end| name.ends_with(end)),
+        _ => true,
+    }
+}
+
+/// One `browser_web` call. `home` is Bribey's own folder, which holds the profile.
+pub(crate) fn web(ask: &mut Asker, home: Option<&Path>, args: &Value) -> Result<String, String> {
+    #[cfg(any(target_os = "linux", windows))]
+    return imp::web(ask, &home.ok_or("no Bribey home folder for the browser profile")?.join("browser-profile"), args);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (ask, home, args);
+        Err("the web browser is not supported yet on this system".into())
+    }
 }
 
 /// The URL as the browser gets it, if it may be shown. Also run on the page's own address before it is read, since
@@ -293,9 +345,9 @@ fn attempt(
     };
     let mut permit = || {
         *logged = true;
-        let question = crate::tools::visible_text(&format!("run a headless browser (not sandboxed): {target}?"));
-        let mut ask = || approve(&question) && !cancel.load(std::sync::atomic::Ordering::SeqCst);
-        policy.authorize(Action::Shell, &target, &in_log, false, &mut ask)
+        let question = format!("run a headless browser (not sandboxed): {target}?");
+        // It runs outside the sandbox, so no mode or allow rule starts it unasked.
+        policy.permit(Action::Shell, &target, &in_log, Risk::Always, Some(Confirm { question: &question, approve: &mut *approve, cancel }))
     };
     imp::run(op, root, &|url| allowed(url, root, policy), &mut permit, cancel)
 }
@@ -346,6 +398,15 @@ mod imp {
         .collect()
     }
 
+    /// The visible browser: its own kept profile, no proxy, and never the desktop's keyring.
+    fn web_switches(dir: &Path) -> Vec<String> {
+        ["--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-sync"]
+            .into_iter()
+            .map(String::from)
+            .chain([format!("--user-data-dir={}", dir.display())])
+            .collect()
+    }
+
     fn unique(prefix: &str) -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -385,6 +446,13 @@ mod imp {
         id: u64,
         target: Option<String>,
         seen: Seen,
+        /// The profile is kept: the visible browser's.
+        keep: bool,
+        /// The user approved a local address as the last one opened.
+        local_ok: bool,
+        /// The script world that holds the numbered elements, out of the page's reach, and the controls in it.
+        world: Value,
+        controls: Vec<Control>,
     }
 
     const MAX_ENTRIES: usize = 20;
@@ -454,17 +522,29 @@ mod imp {
 
     impl Drop for Session {
         fn drop(&mut self) {
+            if self.keep {
+                // Let it save its profile; it closes the pipe when done.
+                let until = Instant::now() + Duration::from_secs(3);
+                let _ = self.write(None, "Browser.close", json!({}));
+                while Instant::now() < until && !matches!(self.rx.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Disconnected)) {}
+            }
             self.proc.kill();
-            let _ = fs::remove_dir_all(&self.dir);
+            if !self.keep {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
         }
     }
 
     impl Session {
-        fn start(bin: &Path, root: &Path, cancel: &AtomicBool) -> Result<Session, String> {
+        /// `profile` starts the visible browser on that folder; without it, the headless one on a new folder.
+        fn start(bin: &Path, root: &Path, profile: Option<&Path>, cancel: &AtomicBool) -> Result<Session, String> {
             let fail = |e: std::io::Error| format!("cannot start the browser: {e}");
-            let dir = std::env::temp_dir().join(unique("bribey-browser"));
-            create_private_dir(&dir).map_err(fail)?;
-            let (proc, tx, rx) = os::launch(bin, &dir).map_err(fail)?;
+            let dir = profile.map_or_else(|| std::env::temp_dir().join(unique("bribey-browser")), Path::to_path_buf);
+            if profile.is_none() || !dir.is_dir() {
+                create_private_dir(&dir).map_err(fail)?;
+            }
+            let switches = if profile.is_some() { web_switches(&dir) } else { switches(&dir) };
+            let (proc, tx, rx) = os::launch(bin, &dir, &switches).map_err(fail)?;
             let (send, receive) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(rx);
@@ -480,7 +560,7 @@ mod imp {
                     }
                 }
             });
-            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, target: None, seen: Seen::default() };
+            let mut s = Session { proc, dir, root: root.into(), tx, rx: receive, id: 0, target: None, seen: Seen::default(), keep: profile.is_some(), local_ok: false, world: Value::Null, controls: Vec::new() };
             // A tab of our own: the startup one may not be there yet.
             let page = s.send("Target.createTarget", json!({"url": "about:blank"}), TIMEOUT, cancel)?;
             let attached = s.send("Target.attachToTarget", json!({"targetId": page["targetId"], "flatten": true}), TIMEOUT, cancel)?;
@@ -658,6 +738,92 @@ mod imp {
             Ok(page.to_string())
         }
 
+        /// The address of the page, if `browser_web` may show it.
+        fn web_here(&mut self, denied: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<(String, Value), String> {
+            let tree = self.send("Page.getFrameTree", json!({}), TIMEOUT, cancel)?;
+            let frame = &tree["frameTree"]["frame"];
+            let url = frame["url"].as_str().unwrap_or_default().to_string();
+            if !(url.starts_with("https://") || url.starts_with("http://")) || denied(&url) {
+                return Err("refused: the page is now at an address that may not be read; open another url".into());
+            }
+            if !self.local_ok && url::Url::parse(&url).map_or(true, |u| local(&u)) {
+                return Err("refused: the page moved to an address on this computer or network; open that url if the user wants it".into());
+            }
+            Ok((url, frame["id"].clone()))
+        }
+
+        fn in_world(&mut self, js: &str, cancel: &AtomicBool) -> Result<Value, String> {
+            let params = json!({"expression": js, "contextId": self.world, "returnByValue": true, "userGesture": true, "timeout": 5000});
+            let out = self.send("Runtime.evaluate", params, TIMEOUT, cancel)?;
+            if out.get("exceptionDetails").is_some() {
+                return Err("the page could not be read; read it again".into());
+            }
+            Ok(out["result"]["value"].clone())
+        }
+
+        /// Waits for a page that is loading, but shows a slow one as it is.
+        fn settle(&mut self, cancel: &AtomicBool) -> Result<(), String> {
+            let until = Instant::now() + TIMEOUT;
+            loop {
+                std::thread::sleep(Duration::from_millis(400));
+                match self.evaluate("document.readyState", cancel) {
+                    Ok(state) if state == "complete" => return Ok(()),
+                    // The script's page can go away under it.
+                    Err(e) if gone(&e) || e == "cancelled" => return Err(e),
+                    _ if Instant::now() > until => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+
+        fn web_read(&mut self, find: &str, denied: &dyn Fn(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+            self.controls.clear();
+            let (_, frame) = self.web_here(denied, cancel)?;
+            let world = self.send("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "bribey"}), TIMEOUT, cancel)?;
+            self.world = world["executionContextId"].clone();
+            self.in_world(include_str!("browser_page.js"), cancel)?;
+            let page = self.in_world(&format!("bribey.read({}, {})", json!(find), crate::desktop::MAX_CONTROLS), cancel)?;
+            // Checked after the read too: the page can move in between.
+            let (url, _) = self.web_here(denied, cancel)?;
+            let controls: Vec<Control> = serde_json::from_value(page["controls"].clone()).map_err(|_| "the page could not be read; read it again")?;
+            self.controls = controls.into_iter().map(|mut c| {
+                c.secret |= c.role.ends_with("field") && password_label(&c.label);
+                c.tidy()
+            }).collect();
+            let text = cut(crate::tools::visible_text(page["text"].as_str().unwrap_or_default()), 3000);
+            let more = if page["more"] == true { "[more controls not shown: read again with find]\n" } else { "" };
+            // Long lists are cut by the tool's own limit, so the controls come first.
+            Ok(format!("{} ({})\ncontrols:\n{}{more}text:\n{text}", line(page["title"].as_str().unwrap_or_default(), 200), line(&url, 300), numbered(&self.controls)))
+        }
+
+        fn web_act(&mut self, action: &str, i: usize, args: &Value, cancel: &AtomicBool) -> Result<(), String> {
+            let c = self.controls[i].clone();
+            let text = args["text"].as_str().unwrap_or_default();
+            let call = format!("bribey.act({i}, {}, {})", json!(action), json!(text));
+            let was = self.in_world(&format!("bribey.control({i})"), cancel).unwrap_or_default();
+            let now = serde_json::from_value::<Control>(was).map(Control::tidy).ok();
+            if now.is_none_or(|now| !now.same(&c)) {
+                return Err("that control changed since it was read; read the page again".into());
+            }
+            match self.in_world(&call, cancel)?.as_str() {
+                Some("done") => Ok(()),
+                Some("focused") if action == "key" => self.press(&key(args["key"].as_str().unwrap_or_default())?, 50, cancel),
+                Some("focused") if text.is_empty() => self.press(&key("Backspace")?, 50, cancel),
+                Some("focused") => self.send("Input.insertText", json!({"text": text}), TIMEOUT, cancel).map(drop),
+                _ => Err("this control does not take that action".into()),
+            }
+        }
+
+        fn press(&mut self, k: &Key, ms: u64, cancel: &AtomicBool) -> Result<(), String> {
+            let event = |kind: &str, text: &str| json!({"type": kind, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "text": text});
+            self.send("Input.dispatchKeyEvent", event("keyDown", &k.text), TIMEOUT, cancel)?;
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until && !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+            }
+            self.send("Input.dispatchKeyEvent", event("keyUp", ""), TIMEOUT, cancel).map(drop)
+        }
+
         fn act(&mut self, op: &Op, allowed: &dyn Fn(&str) -> Result<String, String>, cancel: &AtomicBool) -> Result<String, String> {
             match op {
                 Op::Open(url) => {
@@ -666,13 +832,7 @@ mod imp {
                     Ok(out)
                 }
                 Op::Key(k, ms) => {
-                    let event = |kind: &str, text: &str| json!({"type": kind, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "text": text});
-                    self.send("Input.dispatchKeyEvent", event("keyDown", &k.text), TIMEOUT, cancel)?;
-                    let until = Instant::now() + Duration::from_millis(*ms);
-                    while Instant::now() < until && !cancel.load(Ordering::SeqCst) {
-                        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
-                    }
-                    self.send("Input.dispatchKeyEvent", event("keyUp", ""), TIMEOUT, cancel)?;
+                    self.press(k, *ms, cancel)?;
                     Ok(format!("held {} for {ms} ms", k.code))
                 }
                 // The address is checked on both sides of the read: the page can move between them.
@@ -758,15 +918,91 @@ mod imp {
         };
         permit()?;
         if let Some(bin) = bin {
-            *slot = Some(Session::start(&bin, root, cancel)?);
+            *slot = Some(Session::start(&bin, root, None, cancel)?);
         }
         let session = slot.as_mut().ok_or(NO_PAGE)?;
         let out = session.act(&op, allowed, cancel);
         // A hung or dead browser is not reused.
-        if out.as_ref().is_err_and(|e| e.contains("did not answer") || e.contains("browser closed") || e.contains("is gone")) {
+        if out.as_ref().is_err_and(|e| gone(e)) {
             *slot = None;
         }
         out
+    }
+
+    /// The last: the user closed the tab.
+    fn gone(e: &str) -> bool {
+        ["did not answer", "browser closed", "is gone", "Session with given id not found"].iter().any(|why| e.contains(why))
+    }
+
+    /// The visible browser, kept between turns next to the headless one.
+    static WEB: Mutex<Option<Session>> = Mutex::new(None);
+
+    pub(super) fn web(ask: &mut Asker, profile: &Path, args: &Value) -> Result<String, String> {
+        let action = args["action"].as_str().ok_or("missing string argument 'action'")?;
+        let (policy, cancel) = (ask.policy, ask.cancel);
+        // A page that a rule denies is not read, however the browser got there.
+        let denied = |url: &str| policy.denies(Action::Web, url);
+        let mut slot = WEB.lock().unwrap_or_else(|e| e.into_inner());
+        if action == "open" {
+            let url = public_url(args["url"].as_str().ok_or("missing string argument 'url'")?)?;
+            let bin = if slot.is_none() { Some(os::find()?) } else { None };
+            // The first page also takes the browser off the local network guard, so that is always asked once.
+            let start = if bin.is_some() { "start Bribey's own browser with internet access, " } else { "" };
+            ask.permit(Action::Web, url.as_str(), if bin.is_some() || local(&url) { Risk::Always } else { Risk::Routine }, &format!("{start}open {url} and send the page's text to the model?"))?;
+            if let Some(bin) = bin {
+                let session = Session::start(&bin, Path::new(""), Some(profile), cancel);
+                *slot = Some(session.map_err(|e| if gone(&e) { "the browser did not start; its profile is in use by another Bribey, or by one that is just closing. Close that one or try again".into() } else { e })?);
+            }
+            let session = slot.as_mut().ok_or(NO_WEB)?;
+            session.local_ok = local(&url);
+            let out = (|| {
+                let went = session.send("Page.navigate", json!({"url": url.as_str()}), Duration::from_secs(30), cancel)?;
+                if let Some(why) = went["errorText"].as_str() {
+                    return Err(format!("the page did not load: {why}"));
+                }
+                session.settle(cancel)?;
+                session.web_read("", &denied, cancel)
+            })();
+            return finish(&mut slot, out);
+        }
+        if !matches!(action, "read" | "click" | "type" | "key") {
+            return Err("action must be open, read, click, type or key".into());
+        }
+        let session = slot.as_mut().ok_or(NO_WEB)?;
+        let out = (|| {
+            let (url, _) = session.web_here(&denied, cancel)?;
+            let at = url.split(['?', '#']).next().unwrap_or_default().to_string();
+            if action == "read" {
+                ask.permit(Action::App, &format!("read {at}"), Risk::Routine, &format!("read {at} and send its text to the model?"))?;
+                return session.web_read(args["find"].as_str().unwrap_or_default(), &denied, cancel);
+            }
+            let (i, control) = pick(&session.controls, args)?;
+            let name = args["key"].as_str().unwrap_or_default();
+            match action {
+                "type" => drop(typed(args)?),
+                "key" => drop(key(name)?),
+                _ => {}
+            }
+            let (target, shown) = describe(action, control, args);
+            let risk = if control.confirm(action, name) { Risk::Always } else { Risk::Routine };
+            ask.permit(Action::App, &format!("{target} on {at}"), risk, &format!("{shown} on {at} and send the new page to the model?"))?;
+            session.web_act(action, i, args, cancel)?;
+            session.settle(cancel)?;
+            Ok(format!("done: {target}\n{}", session.web_read("", &denied, cancel)?))
+        })();
+        finish(&mut slot, out)
+    }
+
+    const NO_WEB: &str = "no page is open; call browser_web with action open first";
+
+    fn finish(slot: &mut Option<Session>, out: Result<String, String>) -> Result<String, String> {
+        match out {
+            Err(e) if gone(&e) => {
+                *slot = None;
+                Err("the browser window was closed; call browser_web with action open again".into())
+            }
+            out => out,
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -777,8 +1013,6 @@ mod imp {
         use std::os::unix::process::CommandExt;
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
-
-        use super::switches;
 
         pub(in crate::browser::imp) fn find() -> Result<PathBuf, String> {
             const BRAVE: &str = "/opt/brave.com/brave/brave";
@@ -819,16 +1053,17 @@ mod imp {
         }
 
         /// Starts the browser with its pipe as descriptors 3 and 4. Returns the browser, the write end and the read end.
-        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path) -> io::Result<(Proc, fs::File, fs::File)> {
+        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
             let (child_in, tx) = pipe()?;
             let (rx, child_out) = pipe()?;
             let (a, b) = (child_in.as_raw_fd(), child_out.as_raw_fd());
             let mut command = Command::new(bin);
             command
-                .args(switches(dir))
+                .args(switches)
                 // No provider keys or tokens for the browser.
                 .env_clear()
-                .envs(["PATH", "LANG", "LC_ALL"].iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v))))
+                // The rest only says where the screen is.
+                .envs(["PATH", "LANG", "LC_ALL", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"].iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v))))
                 .env("HOME", dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -873,8 +1108,6 @@ mod imp {
             WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
             LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
         };
-
-        use super::switches;
 
         /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST: the child inherits only the handles listed, not every inheritable one.
         const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
@@ -1067,9 +1300,9 @@ mod imp {
         }
 
         /// The browser, suspended, with only the two pipe ends inherited. Returns its process and first thread.
-        fn create_suspended(program: &Path, dir: &Path, read: HANDLE, write: HANDLE) -> io::Result<(OwnedHandle, OwnedHandle)> {
+        fn create_suspended(program: &Path, dir: &Path, switches: &[String], read: HANDLE, write: HANDLE) -> io::Result<(OwnedHandle, OwnedHandle)> {
             let application: Vec<u16> = program.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let mut line = command_line(program, &switches(dir));
+            let mut line = command_line(program, switches);
             let mut crt = crt_block(read, write);
             let mut attributes = Attributes::new(&[read, write])?;
             // SAFETY: zeroed is a valid value for this plain struct.
@@ -1110,11 +1343,11 @@ mod imp {
 
         /// Starts the browser in a new job with the pipe as its descriptors 3 and 4. Returns the browser, the write end
         /// and the read end. The job is assigned while the browser is still suspended, so it never runs outside it.
-        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path) -> io::Result<(Proc, fs::File, fs::File)> {
+        pub(in crate::browser::imp) fn launch(bin: &Path, dir: &Path, switches: &[String]) -> io::Result<(Proc, fs::File, fs::File)> {
             let (child_in, tx) = pipe()?;
             let (rx, child_out) = pipe()?;
             let job = job()?;
-            let (process, thread) = create_suspended(bin, dir, child_in.as_raw_handle(), child_out.as_raw_handle())?;
+            let (process, thread) = create_suspended(bin, dir, switches, child_in.as_raw_handle(), child_out.as_raw_handle())?;
             // From here on the job owns the browser: a failure below drops it and the job kills it.
             let proc = Proc { job, process };
             // SAFETY: both handles are open; the browser is still suspended.

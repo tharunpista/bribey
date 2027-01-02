@@ -21,11 +21,19 @@ struct Cache {
 
 impl Cache {
     fn new() -> Self {
-        Self { keys: BTreeMap::new(), last_used: Instant::now(), locked: false }
+        Self {
+            keys: BTreeMap::new(),
+            last_used: Instant::now(),
+            locked: false,
+        }
     }
 
     fn unlock(&mut self, map: BTreeMap<String, SecretString>, now: Instant) {
-        *self = Self { keys: map, last_used: now, locked: false };
+        *self = Self {
+            keys: map,
+            last_used: now,
+            locked: false,
+        };
     }
 
     fn lock(&mut self) {
@@ -51,13 +59,17 @@ impl Cache {
 /// A poisoned mutex is still used, so that locking can never silently skip the wipe.
 fn cache() -> MutexGuard<'static, Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache::new())).lock().unwrap_or_else(PoisonError::into_inner)
+    CACHE
+        .get_or_init(|| Mutex::new(Cache::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A pasted key often ends in \r or spaces; a key with other control characters is refused.
 fn clean(v: &str) -> Option<SecretString> {
     let t = v.trim();
-    (!t.is_empty() && t.chars().all(|c| c.is_ascii_graphic())).then(|| SecretString::new(t.to_string()))
+    (!t.is_empty() && t.chars().all(|c| c.is_ascii_graphic()))
+        .then(|| SecretString::new(t.to_string()))
 }
 
 /// Puts the decrypted vault contents in memory for this process only.
@@ -76,7 +88,8 @@ pub fn lookup_secret(name: &str) -> Option<SecretString> {
     let now = Instant::now();
     cache().expire(now);
     let env = std::env::var(name).ok().map(SecretString::new);
-    env.and_then(|v| clean(v.expose())).or_else(|| cache().get(name, now))
+    env.and_then(|v| clean(v.expose()))
+        .or_else(|| cache().get(name, now))
 }
 
 /// `lookup_secret` as a plain `String`, which is NOT wiped on drop. Only for callers that must hand the
@@ -87,16 +100,36 @@ pub fn lookup(name: &str) -> Option<String> {
 
 /// What to tell the user when `lookup` finds nothing for `name`.
 pub fn missing_hint(name: &str) -> String {
-    if cache().locked && stored_names().iter().any(|n| n == name) {
-        "the key vault is locked (by request or after 30 idle minutes): restart bribey to unlock it again".into()
+    if stored_names().iter().any(|n| n == name) && !vault_key_unlocked(name) {
+        "the key is stored in the encrypted vault, but this process has not unlocked it; run from a terminal or set BRIBEY_VAULT_PASSPHRASE".into()
     } else {
         format!("run `bribey key set {name}`")
     }
 }
 
+/// Whether this process can retrieve the stored key now. Does not return or log the key.
+pub fn usable(name: &str) -> bool {
+    lookup_secret(name).is_some()
+}
+
+fn vault_key_unlocked(name: &str) -> bool {
+    let now = Instant::now();
+    let mut state = cache();
+    state.expire(now);
+    state.keys.contains_key(name)
+}
+
 /// The user's home folder: `HOME`, and on Windows `USERPROFILE` when `HOME` is unset.
 pub fn user_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE") } else { None }).map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
+        .map(PathBuf::from)
 }
 
 /// The per-user settings folder: `%APPDATA%\bribey` on Windows, `~/.config/bribey` on Linux and macOS. macOS keeps
@@ -111,7 +144,9 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// `$BRIBEY_HOME`, else `config_dir()`.
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("BRIBEY_HOME").map(PathBuf::from).or_else(config_dir)
+    std::env::var_os("BRIBEY_HOME")
+        .map(PathBuf::from)
+        .or_else(config_dir)
 }
 
 fn index_path() -> Option<PathBuf> {
@@ -122,22 +157,31 @@ fn index_path() -> Option<PathBuf> {
 pub fn stored_names() -> Vec<String> {
     index_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// Rewrites the names-only index. Holds names, never values.
 pub fn write_index(names: &[String]) -> std::io::Result<()> {
-    let Some(path) = index_path() else { return Ok(()) };
+    let Some(path) = index_path() else {
+        return Ok(());
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(path, names.join("\n") + "\n")
 }
 
-/// True when a key is available from the environment or the vault index.
+/// True when a key name exists in the environment or vault index. Use usable before a request.
 pub fn available(name: &str) -> bool {
-    std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false) || stored_names().iter().any(|n| n == name)
+    std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
+        || stored_names().iter().any(|n| n == name)
 }
 
 #[cfg(test)]

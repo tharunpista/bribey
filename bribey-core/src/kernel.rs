@@ -282,8 +282,7 @@ pub fn run(
     let mut report = Report::default();
     // Index in `messages` of every tool result. The full history is kept; only the view sent to the model is cut.
     let mut observation_at: Vec<usize> = Vec::new();
-    let mut last_request = (String::new(), String::new());
-    let mut repeats = 0;
+    let mut runtime = crate::runtime::Runtime::default();
     let mut specs: Vec<ToolSpec> = tools
         .iter()
         .filter(|t| t.offered())
@@ -294,23 +293,11 @@ pub fn run(
         description: FINISH_DESCRIPTION.into(),
         schema: finish_schema(),
     });
-    let schema_len: u64 = specs
-        .iter()
-        .map(|t| (t.name.len() + t.description.len() + t.schema.to_string().len()) as u64)
-        .sum();
-    // Providers with native tools receive the schemas separately; listing them in the text too costs bytes every call.
-    let tools_block: String = if model.supports_tools() {
+    let schema_len = crate::protocol::schema_bytes(&specs) as u64;
+    let tools_block = if model.supports_tools() {
         String::new()
     } else {
-        // `finish` is the last spec and gets its own line.
-        let lines: String = specs[..specs.len() - 1]
-            .iter()
-            .map(|t| {
-                let args = t.schema["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>().join(", "));
-                format!("- {} ({}): {}\n", t.name, args.unwrap_or_default(), t.description)
-            })
-            .collect();
-        format!("Tools:\n{lines}- finish (status, message): {FINISH_DESCRIPTION}\n")
+        format!("Tools:\n{}\n", crate::protocol::signatures(&specs))
     };
     // Notes are large: they go once, in the user message, not again in the system text.
     let task = goal.split_once(&format!("\n\n{NOTES_HEADING}:\n")).map_or(goal, |(task, _)| task);
@@ -327,6 +314,7 @@ pub fn run(
         Message { role: Role::User, content: goal.to_string() },
     ];
 
+    let _ = crate::events::emit("request", serde_json::json!({"text": task}));
     ACTIVE.store(true, Ordering::SeqCst);
     loop {
         if cancelled(&limits) {
@@ -371,7 +359,7 @@ pub fn run(
             }));
         }
 
-        let reply = match model.complete(&view, &specs, max_output) {
+        let reply = match crate::events::model_call(model, &view, &specs, max_output) {
             Ok(r) => r,
             Err(e) => {
                 trace_result(&mut report, "error", 0, trace_error(&format!("{:?}: {}", e.kind, e.message), &Value::Null));
@@ -446,9 +434,7 @@ pub fn run(
             report.outcome = Some(Outcome::Cancelled);
             break;
         }
-        let request = (name.clone(), args.to_string());
-        repeats = if request == last_request { repeats + 1 } else { 1 };
-        last_request = request;
+        let repeats = runtime.track(&name, &args);
         // A repeated `finish` is judged after the verifier, which has its own limit for failed checks.
         if repeats >= MAX_REPEATS && name != "finish" {
             let why = format!("repeated action: {}", name.chars().take(64).collect::<String>());
@@ -479,7 +465,14 @@ pub fn run(
                     continue;
                 }
             }
-            match verify(&args) {
+            let verdict = verify(&args);
+            let _ = crate::events::emit("check", match &verdict {
+                Outcome::NotDone(why) | Outcome::Blocked(why) | Outcome::Conflict(why) | Outcome::Error(why) => {
+                    serde_json::json!({"ok": false, "detail": crate::events::first_line(why)})
+                }
+                other => serde_json::json!({"ok": other.is_success()}),
+            });
+            match verdict {
                 // A failed check is shown to the model so it can repair the work. The run goes on while budgets last.
                 Outcome::NotDone(why) if why != NO_REPAIR && why != STOP_REFUSED && !why.starts_with(CHECK_DENIED) => {
                     trace_result(&mut report, "error", why.len(), trace_error(&why, &args));
@@ -487,7 +480,7 @@ pub fn run(
                         line["detail"] = why.as_str().into();
                     }
                     if why.starts_with(HOOK_BLOCKED) {
-                        (repeats, last_request) = (0, Default::default());
+                        runtime = Default::default();
                     }
                     if repeats >= MAX_REPEATS {
                         report.outcome = Some(Outcome::NotDone("repeated action: finish".into()));
@@ -517,23 +510,28 @@ pub fn run(
                 }
             }
         }
-        let observation = match tools.iter_mut().find(|t| t.name() == name) {
-            None => {
-                report.tool_errors = report.tool_errors.saturating_add(1);
-                trace_result(&mut report, "error", 0, "unknown tool".into());
-                format!("Unknown tool: {name}")
+        crate::events::tool_call(&name, &args);
+        let reply = crate::runtime::Runtime::execute(&name, &args, |tool, input| {
+            if cancelled(&limits) { return Err("cancelled".into()); }
+            tools.iter_mut().find(|t| t.name() == tool)
+                .ok_or_else(|| format!("Unknown tool: {tool}"))?.run(input)
+        });
+        crate::events::tool_result(&name, &args, &reply.result);
+        let observation = match &reply.result {
+            Ok(out) => {
+                trace_result(&mut report, "ok", out.len(), String::new());
+                reply.message()
             }
-            Some(tool) => match tool.run(&args) {
-                Ok(out) => {
-                    trace_result(&mut report, "ok", out.len(), String::new());
-                    out
+            Err(e) => {
+                report.tool_errors = report.tool_errors.saturating_add(1);
+                if e.starts_with("Unknown tool: ") {
+                    trace_result(&mut report, "error", 0, "unknown tool".into());
+                    e.clone()
+                } else {
+                    trace_result(&mut report, error_kind(e), e.len(), trace_error(e, &args));
+                    reply.message()
                 }
-                Err(e) => {
-                    trace_result(&mut report, error_kind(&e), e.len(), trace_error(&e, &args));
-                    report.tool_errors = report.tool_errors.saturating_add(1);
-                    format!("Tool error: {e}")
-                }
-            },
+            }
         };
         let observation = clip(observation, limits.max_observation_bytes);
         report.tool_output_bytes = report.tool_output_bytes.saturating_add(observation.len() as u64);
@@ -541,6 +539,8 @@ pub fn run(
         messages.push(Message { role: Role::User, content: observation });
     }
     ACTIVE.store(false, Ordering::SeqCst);
+    let said = report.message.as_deref().map(crate::events::first_line);
+    let _ = crate::events::emit("answer", serde_json::json!({"outcome": format!("{:?}", report.outcome), "text": said}));
     report
 }
 

@@ -124,7 +124,16 @@ impl Profile {
         self.vision && matches!(self.wire, Wire::OpenAi | Wire::Anthropic)
     }
 
-    /// Presence check only. Never makes a network call, except a TCP connect for local routes.
+    /// What a call itself needs. A local server is only connected to: its answer to the call says the rest, and asking
+    /// for its model list before every call would cost a request.
+    fn callable(&self) -> Result<(), String> {
+        if !self.unverified && self.access == Access::Local && self.wire != Wire::Gguf {
+            return reachable(&self.url);
+        }
+        self.ready().map(|_| ())
+    }
+
+    /// Presence check only. The one network use is a local route: a TCP connect and its model list.
     pub fn ready(&self) -> Result<String, String> {
         if self.unverified {
             return Err(format!("`{}` is not verified on this machine; see the hint for the next step", self.name));
@@ -134,14 +143,20 @@ impl Profile {
                 token_from_cmd(&self.token_cmd).map(|_| format!("token from `{}`", self.token_cmd.join(" ")))
             }
             Access::Api => {
-                if keys::available(&self.key_env) {
-                    Ok("key available (environment or vault)".into())
+                if keys::usable(&self.key_env) {
+                    Ok("key available to this process (environment or unlocked vault)".into())
+                } else if keys::available(&self.key_env) {
+                    Err(format!("key is stored but unavailable to this process: {}", keys::missing_hint(&self.key_env)))
                 } else {
                     Err(format!("no key: run `bribey key set {}` (or export {})", self.key_env, self.key_env))
                 }
             }
             Access::Local if self.wire == Wire::Gguf => self.gguf_ready(),
-            Access::Local => reachable(&self.url).map(|_| format!("local server answers at {}", self.url)),
+            // Another web server on the port accepts connections too: a model server lists its models.
+            Access::Local => reachable(&self.url).and_then(|_| match self.list_models() {
+                Ok(ids) if !ids.is_empty() => Ok(format!("local server answers at {}", self.url)),
+                _ => Err(format!("{} answers but lists no models: it is not a model server, or none is loaded", self.url)),
+            }),
             Access::Subscription => match self.wire {
                 Wire::ClaudeCli | Wire::CodexCli => self.signed_in(),
                 _ => self.generic_ready(),
@@ -150,7 +165,7 @@ impl Profile {
     }
 }
 
-/// Ready only when the server's host and port accept a connection now. Checking the config alone was not enough.
+/// The server's host and port accept a connection now. A cheap first check: `ready` then asks for the model list.
 fn reachable(url: &str) -> Result<(), String> {
     let hostport = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
     let addr = hostport
@@ -261,8 +276,10 @@ impl Profile {
         let label = asked.unwrap_or("CLI default (not pinned)");
         // `model = name` is the catalog's placeholder for "whatever the local server loaded".
         let asked = asked.filter(|a| !(self.access == Access::Local && *a == self.name));
+        // A GGUF route adds where the weights run after the model's name.
+        let name = |s: &str| if self.wire == Wire::Gguf { s.split(" on ").next().unwrap_or(s).to_string() } else { s.to_string() };
         match served_by {
-            Some(s) if asked.is_some_and(|a| !same_model(self.wire, a, s)) => format!("requested {label}, served by {s} (mismatch)"),
+            Some(s) if asked.is_some_and(|a| !same_model(self.wire, a, &name(s))) => format!("requested {label}, served by {s} (mismatch)"),
             Some(s) => format!("requested {label}, served by {s}"),
             None => format!("requested {label}, served by: not reported by {}", self.name),
         }
@@ -323,7 +340,11 @@ impl Profile {
             return Err("this build has no in-process local runtime (llama.cpp was not found when Bribey was built)".into());
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        Ok(format!("{name}, loaded in-process"))
+        let device = if self.n_gpu_layers == 0 { "CPU requested" }
+            else if direct::gpu_available() { "GPU detected, placement checked at load" }
+            else if self.n_gpu_layers == -2 { return Err("GPU required but llama.cpp detected no GPU. Check device access and CUDA libraries.".into()); }
+            else { "CPU fallback, no GPU detected" };
+        Ok(format!("{name}, {device}"))
     }
 
     pub fn bin_path(&self) -> String {
@@ -364,6 +385,9 @@ impl Profile {
         }
         let out = run_bounded(&bin, args, "", STATUS_TIMEOUT, None).map_err(|f| f.msg)?;
         if login_ok(self.wire, out.ok, &out.stdout, &out.stderr) {
+            if self.wire == Wire::CodexCli && out.stderr.contains("Read-only file system") {
+                return Err("Codex is signed in but reports a read-only filesystem. Check that its signed-in state directory is writable before using this route.".into());
+            }
             Ok(format!("signed in to the `{bin}` CLI"))
         } else {
             Err(format!("`{bin}` is installed but not signed in"))
@@ -479,6 +503,7 @@ fn run_bounded_argv(argv: &[String], timeout: Duration) -> Result<bool, String> 
     let bin = bin_path.display().to_string();
     let mut command = Command::new(program::spawn_name(&bin));
     scrub_env(&mut command);
+    command.current_dir(empty_dir().map_err(|e| e.to_string())?);
     let mut child = command
         .args(args)
         .stdin(Stdio::null())
@@ -516,15 +541,21 @@ pub fn default_profiles() -> Vec<Profile> {
 
 /// Turn a provider reply into text + counts. Missing usage stays `None`.
 /// A reply with a tool call may have `"content": null`; that is text "".
+/// A reply the server cut short says so.
+fn marked(text: &str, cut: bool) -> String {
+    let note = if cut { "\n[cut off: the reply hit the length limit]" } else { "" };
+    format!("{}{note}", text.trim())
+}
+
 pub fn parse_openai(d: &Value) -> Result<Reply, ModelError> {
     let tool_call = parse_tool_call(d);
     let text = match d["choices"][0]["message"]["content"].as_str() {
         Some(t) => t,
-        None if tool_call.is_some() => "",
+        None if tool_call.is_some() || d["choices"][0]["finish_reason"] == "length" => "",
         None => return Err(ModelError::other(format!("unexpected reply: {}", short(d)))),
     };
     Ok(Reply {
-        text: text.trim().to_string(),
+        text: marked(text, d["choices"][0]["finish_reason"] == "length"),
         tool_call,
         cached_prompt_tokens: None,
         prompt_tokens: d["usage"]["prompt_tokens"].as_u64(),
@@ -535,10 +566,12 @@ pub fn parse_openai(d: &Value) -> Result<Reply, ModelError> {
 
 /// Anthropic reply: the first `tool_use` block, if any.
 pub fn parse_anthropic_tool(d: &Value) -> Option<ToolCall> {
-    let block = d["content"].as_array()?.iter().find(|b| b["type"] == "tool_use")?;
-    Some(ToolCall {
-        name: block["name"].as_str()?.to_string(),
-        args: block.get("input").cloned().unwrap_or_else(|| json!({})),
+    anthropic_calls(d).next()
+}
+
+fn anthropic_calls(d: &Value) -> impl Iterator<Item = ToolCall> + '_ {
+    d["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use").filter_map(|b| {
+        Some(ToolCall { name: b["name"].as_str()?.to_string(), args: b.get("input").cloned().unwrap_or_else(|| json!({})) })
     })
 }
 
@@ -560,7 +593,7 @@ pub fn parse_anthropic(d: &Value) -> Result<Reply, ModelError> {
         .filter_map(|b| b["text"].as_str())
         .collect();
     Ok(Reply {
-        text: text.trim().to_string(),
+        text: marked(&text, d["stop_reason"] == "max_tokens"),
         tool_call: parse_anthropic_tool(d),
         cached_prompt_tokens: None,
         prompt_tokens: d["usage"]["input_tokens"].as_u64(),
@@ -641,11 +674,20 @@ pub fn openai_body(model: &str, messages: Vec<Value>, max_tokens: u32, json_acti
 
 /// Read the first structured tool call from an OpenAI-style reply, if any.
 pub fn parse_tool_call(d: &Value) -> Option<ToolCall> {
-    let call = d["choices"][0]["message"]["tool_calls"].as_array()?.first()?;
-    let name = call["function"]["name"].as_str()?.to_string();
-    let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
-    let args = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-    Some(ToolCall { name, args })
+    openai_calls(d).next()
+}
+
+fn openai_calls(d: &Value) -> impl Iterator<Item = ToolCall> + '_ {
+    d["choices"][0]["message"]["tool_calls"].as_array().into_iter().flatten().filter_map(|call| {
+        let name = call["function"]["name"].as_str()?.to_string();
+        let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+        // Not valid JSON: a string of why, which `Runtime::execute` hands back to the model instead of running the tool.
+        let args = match raw.trim() {
+            "" => json!({}),
+            raw => serde_json::from_str(raw).unwrap_or_else(|e| Value::String(format!("the arguments were not valid JSON ({e}), perhaps cut off; send the call again, in smaller parts if long"))),
+        };
+        Some(ToolCall { name, args })
+    })
 }
 
 /// A model list request slower than this is reported as timed out.
@@ -672,6 +714,25 @@ fn cancelled() -> Failure {
     Failure::other("cancelled")
 }
 
+
+/// Vendor CLIs start in an empty folder of their own, never in the project or Bribey's folders.
+fn empty_dir() -> std::io::Result<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("bribey-cli-{}-{nanos:x}", std::process::id()))
+    });
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    // Calls run side by side, so one of them finding it there is fine.
+    match builder.create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    Ok(dir.clone())
+}
 
 /// Kills the child and, when it leads its own process group, everything it started.
 /// Kills `pid` and what it started. Unix: the process group `pid` leads. Windows: `taskkill /T`, which finds
@@ -717,6 +778,7 @@ fn run_bounded(program: &str, args: &[&str], input: &str, timeout: Duration, can
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
     }
+    command.current_dir(empty_dir().map_err(|e| Failure::other(e.to_string()))?);
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -783,8 +845,10 @@ fn collect(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The last 300 characters: a CLI's real error is at the end, after any banner.
 fn tail(s: &str) -> String {
-    s.chars().take(300).collect()
+    let n = s.chars().count();
+    s.chars().skip(n.saturating_sub(300)).collect()
 }
 
 pub struct ProviderModel {
@@ -797,6 +861,8 @@ pub struct ProviderModel {
     pub retry: Retry,
     /// The model that actually answered, when the reply says so (claude CLI, HTTP APIs). None otherwise.
     pub served_by: Option<String>,
+    /// Structured calls of the last reply after its first.
+    more: Vec<ToolCall>,
     /// Set to true from any thread to stop the call in flight: the connection is closed, the CLI's process group is
     /// killed, or local generation returns. Share the same flag with `Limits::cancel`.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -847,12 +913,12 @@ fn pump(mut from: TcpStream, mut to: TcpStream, cancel: &AtomicBool, close_both:
 
 impl ProviderModel {
     pub fn new(profile: Profile, timeout: Duration) -> Self {
-        Self { profile, timeout, json_actions: false, retry: Retry::default(), served_by: None, cancel: None }
+        Self { profile, timeout, json_actions: false, retry: Retry::default(), served_by: None, more: Vec::new(), cancel: None }
     }
 
     /// For the task runner: every reply must be one JSON action.
     pub fn for_actions(profile: Profile, timeout: Duration) -> Self {
-        Self { profile, timeout, json_actions: true, retry: Retry::default(), served_by: None, cancel: None }
+        Self { profile, timeout, json_actions: true, retry: Retry::default(), served_by: None, more: Vec::new(), cancel: None }
     }
 
     /// One HTTP attempt. Errors are categorised so the caller knows whether to retry.
@@ -920,20 +986,36 @@ impl ProviderModel {
     }
 
     /// Subscription CLI call, bounded by the profile timeout. A non-zero exit is an error.
-    fn run_cli(&self, program: &str, args: &[&str], input: &str) -> Result<String, Failure> {
+    /// Stdout and stderr of a CLI that exited 0.
+    fn run_cli(&self, program: &str, args: &[&str], input: &str) -> Result<(String, String), Failure> {
         let out = run_bounded(program, args, input, self.timeout, self.cancel.as_deref())?;
         if !out.ok {
-            return Err(Failure::other(format!("{program} exited {}: {}", out.status, tail(out.stderr.trim()))));
+            // Some CLIs report their real error on stdout, not stderr.
+            let err = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
+            return Err(Failure::other(format!("{program} exited {}: {}", out.status, tail(err))));
         }
-        Ok(out.stdout)
+        Ok((out.stdout, out.stderr))
     }
 }
 
-const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message.";
+const AGY_PREFACE: &str = "You are only a text model behind another program. You have no tools of your own in this session: never run commands, read or write files, or call any built-in tool, because they are disabled and the reply would be lost. The program runs tools for you.\n\n";
+
+const BARE_SYSTEM: &str = "You are a model behind a program. Follow the instructions in the message. You cannot invoke any tool or function yourself, and any tool list of your own (an advisor, for example) is unrelated: ignore it. The tools listed in the message are real and are run by the program: to use one, write its JSON object as your plain text reply, and the program sends you the result. Never say a listed tool is unavailable, or that you cannot read, write or run something it can do.";
+
+fn check_cli_messages(wire: Wire, messages: &[Message]) -> Result<(), ModelError> {
+    if matches!(wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {
+        let loaded = secret_scan::loaded_secrets();
+        if messages.iter().any(|m| secret_scan::scan(&m.content, &loaded).is_some()) {
+            return Err(ModelError::other("refusing to send a possible credential to a CLI provider"));
+        }
+    }
+    Ok(())
+}
 
 impl Model for ProviderModel {
     fn supports_tools(&self) -> bool {
-        matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic)
+        // In-process models: the Qwen family's own tool format is written and read here; others get the text protocol.
+        matches!(self.profile.wire, Wire::OpenAi | Wire::Anthropic) || (self.profile.wire == Wire::Gguf && self.profile.model.to_lowercase().contains("qwen"))
     }
 
     fn accepts_images(&self) -> bool {
@@ -948,11 +1030,17 @@ impl Model for ProviderModel {
         self.served_by.clone()
     }
 
+    fn more_calls(&mut self) -> Vec<ToolCall> {
+        std::mem::take(&mut self.more)
+    }
+
     fn complete(&mut self, messages: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Result<Reply, ModelError> {
+        self.more.clear();
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
         }
-        self.profile.ready().map_err(ModelError::other)?;
+        check_cli_messages(self.profile.wire, messages)?;
+        self.profile.callable().map_err(ModelError::other)?;
         // The readiness check can run a status command for seconds.
         if is_set(self.cancel.as_deref()) {
             return Err(cancelled().into());
@@ -961,18 +1049,18 @@ impl Model for ProviderModel {
         let max_tokens = p.max_output_tokens.map_or(max_tokens, |cap| cap.min(max_tokens));
         match p.wire {
             Wire::OpenAi => {
-                let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
+                let msgs = wire_messages(&p, messages, !tools.is_empty());
                 let mut headers = Vec::new();
                 headers.extend(p.auth_headers()?);
                 let body = openai_body(&p.model, msgs, max_tokens, self.json_actions, tools, p.reasoning_effort.as_deref());
                 let d = self.http_post(&endpoint(&p.url, "/chat/completions"), &body, &headers)?;
                 self.served_by = d["model"].as_str().map(String::from);
+                self.more = openai_calls(&d).skip(1).collect();
                 Ok(parse_openai(&d)?)
             }
             Wire::Anthropic => {
                 let system: String = messages.iter().filter(|m| m.role == Role::System).map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
-                let turns: Vec<Value> = messages.iter().filter(|m| m.role != Role::System)
-                    .map(|m| json!({"role": role_name(m.role), "content": content(&p, m)})).collect();
+                let turns: Vec<Value> = wire_messages(&p, messages, !tools.is_empty()).into_iter().filter(|m| m["role"] != "system").collect();
                 let mut body = json!({"model": p.model, "max_tokens": max_tokens, "messages": turns});
                 if !system.is_empty() {
                     body["system"] = json!(system);
@@ -984,6 +1072,7 @@ impl Model for ProviderModel {
                 headers.push(("anthropic-version", "2023-06-01".into()));
                 let d = self.http_post(&format!("{}/messages", p.url.trim_end_matches('/')), &body, &headers)?;
                 self.served_by = d["model"].as_str().map(String::from);
+                self.more = anthropic_calls(&d).skip(1).collect();
                 Ok(parse_anthropic(&d)?)
             }
             Wire::ClaudeCli => {
@@ -992,20 +1081,33 @@ impl Model for ProviderModel {
                 if let Some(m) = p.chosen_model() {
                     args.extend(["--model", m]);
                 }
-                let out = self.run_cli(&p.cli(), &args, &flatten(messages))?;
+                let (out, _) = self.run_cli(&p.cli(), &args, &flatten(messages))?;
                 let v: Value = serde_json::from_str(&out).map_err(|_| ModelError::other("claude output was not JSON"))?;
+                if v["is_error"].as_bool() == Some(true) {
+                    return Err(ModelError::other(format!("claude reported an error: {}", tail(v["result"].as_str().unwrap_or("no message")))));
+                }
                 // modelUsage names the model that really ran; record it so the interface can show it.
                 self.served_by = main_model(&v);
-                Ok(parse_claude_cli(&v))
+                let reply = parse_claude_cli(&v);
+                if reply.text.is_empty() {
+                    return Err(ModelError::other("claude returned no answer"));
+                }
+                Ok(reply)
             }
             Wire::Gguf => {
                 let path = catalog::expand_home(&p.model_path).display().to_string();
-                let msgs: Vec<(&str, &str)> = messages.iter().map(|m| (role_name(m.role), m.content.as_str())).collect();
-                let a = direct::chat(&path, p.n_gpu_layers, p.n_ctx, &msgs, max_tokens as i32, self.cancel.as_deref())?;
+                let turns = qwen_messages(messages, tools);
+                let msgs: Vec<(&str, &str)> = turns.iter().map(|(role, text)| (role_name(*role), text.as_str())).collect();
+                let thinking = p.reasoning_effort.as_deref().is_some_and(|e| e != "none");
+                let a = direct::chat(&path, p.n_gpu_layers, p.n_ctx, &msgs, max_tokens as i32, thinking, self.timeout, self.cancel.as_deref())?;
+                self.served_by = Some(format!("{} on {}", p.model, a.device));
+                let (text, mut calls) = tagged_reply(a.text, tools);
+                let tool_call = (!calls.is_empty()).then(|| calls.remove(0));
+                self.more = calls;
                 Ok(Reply {
-                    text: a.text,
-                    tool_call: None,
-                    cached_prompt_tokens: None,
+                    text,
+                    tool_call,
+                    cached_prompt_tokens: (a.reused_tokens > 0).then_some(a.reused_tokens),
                     prompt_tokens: Some(a.prompt_tokens),
                     completion_tokens: Some(a.completion_tokens),
                     cost_usd: None,
@@ -1013,15 +1115,25 @@ impl Model for ProviderModel {
             }
             Wire::GenericCli => {
                 // Argv only: the prompt is one argument, never a shell string. Token counts are not reported.
-                let prompt = flatten(messages);
+                let mut prompt = flatten(messages);
+                if p.is_agy() {
+                    prompt.insert_str(0, AGY_PREFACE);
+                }
                 let mut args: Vec<String> = p.args.iter().map(|a| a.replace("{prompt}", &prompt)).collect();
+                if p.is_agy() {
+                    // Its own tools stay off: in print mode they are denied and the answer is lost.
+                    args.insert(0, "--sandbox".to_string());
+                }
                 // Only Antigravity's model flag is known; other generic CLIs keep their default.
                 if let Some(m) = p.chosen_model().filter(|_| p.is_agy()) {
                     // First: a flag after the prompt may be ignored.
                     args.splice(0..0, ["--model".to_string(), m.to_string()]);
                 }
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let out = self.run_cli(&p.bin_path(), &refs, "")?;
+                let (out, err) = self.run_cli(&p.bin_path(), &refs, "")?;
+                if out.trim().is_empty() {
+                    return Err(ModelError::other(format!("{} exited 0 but gave no answer: {}", p.bin_path(), tail(&err))));
+                }
                 Ok(text_reply(out.trim()))
             }
             Wire::CodexCli => {
@@ -1040,13 +1152,100 @@ impl Model for ProviderModel {
                 }
                 args.push("-");
                 let result = self.run_cli(&p.cli(), &args, &flatten(messages));
-                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let text = std::fs::read_to_string(&file);
                 let _ = std::fs::remove_dir_all(&dir);
-                result?;
+                result.map_err(|e| if e.msg.contains("Read-only file system") {
+                    Failure::new(e.kind, "Codex cannot initialize its writable state. Use a writable signed-in Codex profile and check the CLI state directory.")
+                } else { e })?;
+                let text = text.map_err(|_| ModelError::other("codex exited 0 but wrote no answer file"))?;
+                if text.trim().is_empty() {
+                    return Err(ModelError::other("codex exited 0 but gave no answer"));
+                }
                 Ok(text_reply(text.trim()))
             }
         }
     }
+}
+
+/// The history as an HTTP wire takes it. The chat loop keeps a call as an assistant message holding only
+/// `{"tool", "args"}` and its result as the user message after it; with tools offered, each such pair is sent as a
+/// real call and result joined by an id.
+fn wire_messages(p: &Profile, messages: &[Message], tools: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(m) = messages.get(i) {
+        let call = (tools && m.role == Role::Assistant).then(|| past_call(&m.content)).flatten();
+        let result = messages.get(i + 1).filter(|r| r.role == Role::User);
+        let (Some((name, args)), Some(result)) = (call, result) else {
+            out.push(json!({"role": role_name(m.role), "content": content(p, m)}));
+            i += 1;
+            continue;
+        };
+        // Nine letters and digits: the strictest server (Mistral) takes only that.
+        let id = format!("call{i:05}");
+        // A result that names pictures goes as the text, with the pictures in a message after it.
+        let shown = content(p, result);
+        let pictures = (!shown.is_string()).then_some(shown);
+        let result = json!(result.content);
+        if p.wire == Wire::Anthropic {
+            out.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": args}]}));
+            // The chat loop starts a failed call's result this way.
+            let failed = result.as_str().is_some_and(|r| r.starts_with("Tool error:"));
+            out.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result, "is_error": failed}]}));
+        } else {
+            out.push(json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}));
+            out.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+        }
+        out.extend(pictures.map(|c| json!({"role": "user", "content": c})));
+        i += 2;
+    }
+    out
+}
+
+/// The history as a Qwen chat template lays out tool use: the schemas after the system text, past calls as
+/// `<tool_call>` blocks and their results in `<tool_response>`.
+fn qwen_messages(messages: &[Message], tools: &[ToolSpec]) -> Vec<(Role, String)> {
+    let mut out: Vec<(Role, String)> = messages.iter().map(|m| (m.role, m.content.clone())).collect();
+    if tools.is_empty() {
+        return out;
+    }
+    for i in 0..out.len() {
+        let Some((name, args)) = (out[i].0 == Role::Assistant).then(|| past_call(&out[i].1)).flatten() else { continue };
+        let parameters: String = args.as_object().into_iter().flatten()
+            .map(|(k, v)| format!("<parameter={k}>\n{}\n</parameter>\n", v.as_str().map_or_else(|| v.to_string(), String::from)))
+            .collect();
+        out[i].1 = format!("<tool_call>\n<function={name}>\n{parameters}</function>\n</tool_call>");
+        if let Some(result) = out.get_mut(i + 1).filter(|r| r.0 == Role::User) {
+            result.1 = format!("<tool_response>\n{}\n</tool_response>", result.1);
+        }
+    }
+    let schemas: String = tools.iter().map(|t| format!("\n{}", json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))).collect();
+    let help = format!("\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>{schemas}\n</tools>\n\nTo call a function reply in this format, one block per call, with nothing after the last block:\n<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>");
+    match out.first_mut().filter(|m| m.0 == Role::System) {
+        Some(system) => system.1.push_str(&help),
+        None => out.insert(0, (Role::System, help)),
+    }
+    out
+}
+
+/// Splits an in-process reply into its prose and its calls. Calls must end the reply, outside any code fence.
+fn tagged_reply(text: String, tools: &[ToolSpec]) -> (String, Vec<ToolCall>) {
+    if tools.is_empty() {
+        return (text, Vec::new());
+    }
+    let answer = text.rsplit_once("</think>").map_or(text.as_str(), |t| t.1);
+    let found = answer.find("<tool_call>").filter(|&at| answer[..at].matches("```").count().is_multiple_of(2));
+    match found.and_then(|at| Some((answer[..at].trim().to_string(), bribey_core::protocol::tagged_calls(&answer[at..], tools)?))) {
+        Some(split) => split,
+        None => (text, Vec::new()),
+    }
+}
+
+fn past_call(text: &str) -> Option<(String, Value)> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let object = v.as_object().filter(|o| o.len() == 2)?;
+    let args = object.get("args").filter(|a| a.is_object())?;
+    Some((object.get("tool")?.as_str()?.to_string(), args.clone()))
 }
 
 /// A message's content on an HTTP wire: its text, plus the images a tool result in it names.
@@ -1162,6 +1361,15 @@ mod tests {
     }
 
     #[test]
+    fn cut_replies_and_broken_arguments_are_not_hidden() {
+        let d = json!({"choices":[{"finish_reason":"length","message":{"content":null,"tool_calls":[{"function":{"name":"write","arguments":"{\"path\":\"a"}}]}}]});
+        let r = parse_openai(&d).unwrap();
+        assert!(r.text.contains("cut off") && r.tool_call.unwrap().args.as_str().unwrap().contains("not valid JSON"));
+        let d = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"half"}]});
+        assert!(parse_anthropic(&d).unwrap().text.ends_with("length limit]"));
+    }
+
+    #[test]
     fn openai_reply_reads_usage() {
         let r = parse_openai(&json!({"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}})).unwrap();
         assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(7), Some(3)));
@@ -1185,6 +1393,32 @@ mod tests {
     #[test]
     fn openai_null_content_without_a_tool_call_is_still_an_error() {
         assert!(parse_openai(&json!({"choices":[{"message":{"content":null}}]})).is_err());
+    }
+
+    #[test]
+    fn past_calls_go_out_as_calls_with_ids_and_every_call_in_a_reply_is_read() {
+        let say = |role, content: &str| Message { role, content: content.into() };
+        let history = [say(Role::User, "go"), say(Role::Assistant, r#"{"args":{"path":"a"},"tool":"read"}"#), say(Role::User, "text")];
+        let p = profile(Access::Api, Wire::OpenAi);
+        let sent = wire_messages(&p, &history, true);
+        assert_eq!((sent[1]["tool_calls"][0]["id"].as_str(), sent[2]["role"].as_str(), sent[2]["tool_call_id"].as_str()), (Some("call00001"), Some("tool"), Some("call00001")));
+        assert_eq!(wire_messages(&p, &history, false)[1]["role"], "assistant");
+        assert!(wire_messages(&p, &history, false)[1]["tool_calls"].is_null());
+        let sent = wire_messages(&profile(Access::Api, Wire::Anthropic), &history, true);
+        assert_eq!((sent[1]["content"][0]["type"].as_str(), sent[2]["content"][0]["tool_use_id"].as_str()), (Some("tool_use"), Some("call00001")));
+        let two = json!({"content": [{"type": "tool_use", "name": "read", "input": {}}, {"type": "tool_use", "name": "list", "input": {}}]});
+        assert_eq!(anthropic_calls(&two).count(), 2);
+    }
+
+    #[test]
+    fn an_in_process_qwen_gets_its_own_tool_format_both_ways() {
+        let say = |role, content: &str| Message { role, content: content.into() };
+        let tools = [ToolSpec { name: "read".into(), description: "d".into(), schema: json!({"properties": {"path": {"type": "string"}}}) }];
+        let history = [say(Role::System, "s"), say(Role::Assistant, r#"{"tool":"read","args":{"path":"a"}}"#), say(Role::User, "body")];
+        let sent = qwen_messages(&history, &tools);
+        assert!(sent[0].1.contains("<tools>") && sent[1].1.contains("<function=read>\n<parameter=path>\na\n") && sent[2].1 == "<tool_response>\nbody\n</tool_response>", "{sent:?}");
+        let (text, calls) = tagged_reply(format!("<think>x</think>Look.{}", sent[1].1), &tools);
+        assert_eq!((text.as_str(), calls.len(), calls[0].args["path"].as_str()), ("Look.", 1, Some("a")));
     }
 
     #[test]
@@ -1301,6 +1535,7 @@ mod tests {
     #[test]
     fn bounded_cli_kills_a_child_that_outlives_the_timeout() {
         let started = Instant::now();
+        assert!(run_bounded("pwd", &[], "", Duration::from_secs(5), None).ok().unwrap().stdout.contains("bribey-cli-"));
         let err = run_bounded("sleep", &["5"], "", Duration::from_millis(200), None).err().expect("timeout");
         assert_eq!(err.kind, ErrorKind::Timeout);
         assert!(started.elapsed() < Duration::from_secs(4));
@@ -1379,6 +1614,15 @@ mod cancel_tests {
             name: "t".into(), access, wire, model: "m".into(), url, key_env: String::new(), auth_header: String::new(),
             token_cmd: vec![], model_path: String::new(), n_gpu_layers: 0, n_ctx: 0, bin, args: vec![], login: vec![],
             auth_file: String::new(), status: vec![], hint: String::new(), unverified: false, reasoning_effort: None, max_output_tokens: None, vision: false,
+        }
+    }
+
+    #[test]
+    fn cli_secret_guard_runs_before_provider_startup() {
+        for wire in [Wire::ClaudeCli, Wire::CodexCli, Wire::GenericCli] {
+            let message = Message { role: Role::User, content: "-----BEGIN PRIVATE KEY-----".into() };
+            let err = check_cli_messages(wire, &[message]).unwrap_err();
+            assert!(err.message.contains("possible credential") && !err.message.contains("BEGIN"));
         }
     }
 

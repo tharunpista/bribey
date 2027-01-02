@@ -56,15 +56,6 @@ pub(crate) fn write(path: &Path, body: &str) -> Result<(), String> {
     done.map_err(at(path))
 }
 
-/// Appends one JSON line to a 0600 log. One write call, so two processes do not interleave.
-pub(crate) fn append(path: &Path, line: &serde_json::Value) -> Result<(), String> {
-    private_dir(path.parent().ok_or("session path has no folder")?)?;
-    let mut file = private_file().append(true).create(true).open(path).map_err(at(path))?;
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(at(path))?;
-    file.write_all(format!("{line}\n").as_bytes()).and_then(|()| file.sync_data()).map_err(at(path))
-}
-
 /// Saved conversations, newest first. Files that do not parse are skipped. Also tightens the permissions of
 /// transcripts written by older versions; a failure there comes back as a warning next to the list.
 pub(super) fn list(dir: &Path) -> (Vec<(PathBuf, serde_json::Value)>, Option<String>) {

@@ -44,6 +44,24 @@ pub fn doctor() -> Result<(), String> {
             line("WARN", bin, "not on PATH (only needed for checks or the subscription providers)");
         }
     }
+    #[cfg(target_os = "linux")]
+    if bribey_providers::direct::available() {
+        if bribey_providers::direct::gpu_available() {
+            line("OK", "local GPU", "llama.cpp detected a GPU. Actual offload is checked at model load.");
+        } else if std::path::Path::new("/proc/driver/nvidia/gpus").exists() && !std::path::Path::new("/dev/nvidiactl").exists() {
+            line("WARN", "local GPU", "NVIDIA driver information visible but /dev/nvidiactl missing. Run Bribey with GPU device access.");
+        } else {
+            line("WARN", "local GPU", "llama.cpp found no GPU. Check driver access and CUDA runtime libraries.");
+        }
+    }
+    match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(_) => line("OK", "loopback", "TCP bind allowed. External access is unverified."),
+        Err(e) => line("WARN", "loopback", &format!("cannot bind local TCP socket ({e})")),
+    }
+    match bribey_harness::search::status() {
+        Ok(detail) => line("OK", "web search", &detail),
+        Err(detail) => line("WARN", "web search", &detail),
+    }
     for p in default_profiles() {
         match p.ready() {
             Ok(why) => line("OK", &format!("provider {}", p.name), &why),

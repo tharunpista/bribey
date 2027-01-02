@@ -40,7 +40,8 @@ struct Entry {
     auth_header: String,
     #[serde(default)]
     model_path: String,
-    #[serde(default)]
+    /// -1 (the default) fits the model to free VRAM, 0 keeps it on the CPU.
+    #[serde(default = "fit_gpu")]
     n_gpu_layers: i32,
     #[serde(default)]
     n_ctx: i32,
@@ -98,6 +99,10 @@ pub fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+fn fit_gpu() -> i32 {
+    -1
+}
+
 fn parse(text: &str) -> Result<Vec<Profile>, String> {
     let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
     file.provider.into_iter().map(to_profile).collect()
@@ -137,7 +142,7 @@ fn to_profile(e: Entry) -> Result<Profile, String> {
         auth_header: e.auth_header,
         model_path: e.model_path,
         n_gpu_layers: e.n_gpu_layers,
-        n_ctx: if e.n_ctx > 0 { e.n_ctx } else { 8192 },
+        n_ctx: if e.n_ctx > 0 { e.n_ctx } else { 16384 },
         token_cmd: e.token_cmd,
         hint: e.hint,
         unverified: e.unverified,
@@ -150,6 +155,12 @@ fn to_profile(e: Entry) -> Result<Profile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_that_omits_gpu_layers_fits_the_gpu() {
+        let p = parse("[[provider]]\nname = \"m\"\naccess = \"local\"\nwire = \"gguf\"\n").unwrap();
+        assert_eq!(p[0].n_gpu_layers, -1);
+    }
 
     #[test]
     fn builtin_covers_api_local_and_subscription_routes() {

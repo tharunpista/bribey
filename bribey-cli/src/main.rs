@@ -20,7 +20,9 @@ mod context;
 mod diagnostics;
 mod connect;
 mod keys_cmd;
+mod learned;
 mod memory;
+mod work;
 mod tui;
 mod run_cmd;
 
@@ -199,7 +201,7 @@ async fn setup_async() -> Result<(), String> {
         }
     }
     println!("(sign-in state is checked live; a subscription route is ready only when its CLI reports a signed-in account)");
-    println!("{ready} route(s) ready. Pick one with `bribey run --provider NAME` or `/use NAME` in chat.");
+    println!("{ready} route(s) ready. Pick one with `bribey run --provider NAME` or `/model NAME` in chat.");
     Ok(())
 }
 
@@ -281,7 +283,7 @@ pub(crate) fn switch_target(name: &str) -> Result<Profile, String> {
 
 fn switch_with(name: &str, ready: impl Fn(&Profile) -> Result<String, String>) -> Result<Profile, String> {
     if name.is_empty() {
-        return Err("usage: /use NAME".into());
+        return Err("usage: /model NAME".into());
     }
     let p = find(name)?;
     ready(&p).map_err(|why| format!("cannot use {}: {why}", p.name))?;
@@ -313,8 +315,9 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
     if let Some(shell) = bribey_harness::winshell::status() {
         println!("{}", shell.map_or_else(|e| e, String::from));
     }
-    println!("type a message to ask; /use NAME switches route, /models lists them, /help for more, /exit to quit");
+    println!("type a message; /model NAME switches route, /model lists them, /help for more, /exit to quit");
     let stdin = io::stdin();
+    let mut failed_turn = false;
     loop {
         print!("bribey> ");
         io::stdout().flush().ok();
@@ -329,8 +332,9 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
         }
         match line {
             "/exit" | "/quit" => break,
-            "/help" => println!("/use NAME  switch route (refused if not ready)\n/models    list routes and their state\n/clear     start a new conversation\n/mode NAME ask, accept-edits, plan or dont-ask\n/exit      quit"),
-            "/models" => cmd_models(),
+            "/help" => println!("/model NAME  switch route (refused if not ready); /model lists them\n/clear       start a new conversation\n/mode NAME   ask, accept-edits, plan or dont-ask\n/undo        reverse the last turn's file changes"),
+            "/model" => cmd_models(),
+            "/undo" => println!("{}", tui::undo_last(&tui::launch_project())),
             l if l == "/mode" || l.starts_with("/mode ") => {
                 use bribey_harness::permission::{mode, set_mode, Mode};
                 if let Some(wanted) = Mode::parse(l["/mode".len()..].trim()) {
@@ -343,8 +347,8 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                 summary = Default::default();
                 println!("conversation cleared");
             }
-            l if l.starts_with("/use ") => {
-                match switch_target(l[5..].trim()) {
+            l if l.starts_with("/model ") => {
+                match switch_target(l[7..].trim()) {
                     Ok(p) => {
                         profile = p;
                         model = ProviderModel::new(profile.clone(), TIMEOUT);
@@ -359,7 +363,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
             }
             l if l.starts_with('/') => println!("unknown command {l}"),
             text => {
-                let root = std::env::current_dir().map_err(|e| e.to_string())?;
+                let root = tui::launch_project();
                 let mut approve = |q: &str| bribey_harness::Approver::approve(&mut bribey_harness::TerminalApprover, q);
                 // End of input counts as a cancel, and so does a pipe: its next line is a message, not an answer.
                 let mut ask = |q: &str| {
@@ -371,7 +375,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                     let mut answer = String::new();
                     (io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
                 };
-                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, mode: &mut bribey_harness::permission::set_mode };
+                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, work: &mut |_| {}, mode: &mut bribey_harness::permission::set_mode, switched: &mut || None };
                 let mode = bribey_harness::permission::mode();
                 // Ctrl-C during a check stops the check; anywhere else in line mode it still quits.
                 let cancel = run_cmd::cancel_on_ctrl_c();
@@ -394,10 +398,16 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                         history.push(Message { role: Role::User, content: text.to_string() });
                         history.push(Message { role: Role::Assistant, content: reply.text });
                     }
-                    Err(e) => println!("error from {}: {e}", profile.name),
+                    Err(e) => {
+                        failed_turn = true;
+                        println!("error from {}: {e}", profile.name);
+                    }
                 }
             }
         }
+    }
+    if failed_turn {
+        return Err("chat had at least one failed turn".into());
     }
     Ok(())
 }
@@ -422,7 +432,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         return cmd_undo(&args[1..]).map(|_| 0);
     }
     // `--local` uses no key, so the vault stays locked.
-    if args.first().map(String::as_str) == Some("ceo") && args.iter().any(|a| a == "--local") {
+    if args.first().map(String::as_str) == Some("ceo") && (args.iter().any(|a| a == "--local") || ceo_cmd::maintenance(&args[1..])) {
         return ceo_cmd::run(&args[1..]);
     }
     keys_cmd::unlock_if_stored();
@@ -492,11 +502,14 @@ const USAGE: &str = "usage:
   bribey ask   [--provider NAME] TEXT
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
                --allow PATH [--allow ...] [--protect PATH ...] [--apply] [--max-steps N]
-               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--patch FILE] [--provider NAME] [--skills DIR]
+               [--allow-new-files] [--allow-read DIR]... [--allow-delete] [--checkpoint NAME] [--patch FILE] [--provider NAME] [--skills DIR]
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
                [--trace]  one line per model step (no values but a failed check's output) in runs/RUN_ID/trace.jsonl
                [--answer]  the goal is a question: finish with no change is done
                [--interactive]  read ask_user answers from stdin (on by default in a terminal)
+  bribey ceo --approve-skill NAME REVIEWER
+  bribey ceo --create rust|web|review NAME
+  bribey ceo --brief REQUEST | --status | --learn
   bribey ceo [--local] [--allow-unsandboxed-checks] REQUEST
                                the strongest ranked model plans, builds and checks on a copy; writes a patch, not your files
                                a paid model needs ceo_daily_cap_usd in SETTINGS/settings.toml; --local: GGUF only
@@ -510,9 +523,10 @@ const USAGE: &str = "usage:
   bribey stats [--ledger FILE]
   bribey --version
 
-in the session, /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what a task may do;
-rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml
-memory: saved automatically from chat; /memory lists it; notes in SETTINGS/memory/
+in the session, type the task; /undo reverses the last turn; /mode [ask|accept-edits|plan|dont-ask] or Shift+Tab sets what runs without asking;
+dont-ask allows routine actions and confirms downloads and removals.
+rules: SETTINGS/permissions.toml and DIR/.bribey/permissions.toml (a project file may only ask or deny)
+memory: saved automatically from chat; notes in SETTINGS/memory/
 SETTINGS: $BRIBEY_HOME, else ~/.config/bribey (Linux, macOS) or %APPDATA%\\bribey (Windows)
 
 platform limits (`bribey doctor` shows this machine):
@@ -570,6 +584,7 @@ fn cmd_hooks(args: &[String]) -> Result<i32, String> {
 
 /// Split a check string on spaces. No shell: quotes and pipes are not interpreted.
 fn cmd_run(args: &[String]) -> Result<i32, String> {
+    let mut checkpoint = None;
     let mut r = run_cmd::RunArgs {
         provider: "local".into(),
         workspace: PathBuf::new(),
@@ -611,14 +626,15 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--interactive" => r.interactive = true,
             "--allow-new-files" => r.allow_new_files = true,
             "--allow-read" => bribey_harness::workspace::allow_read(std::path::Path::new(it2.next().ok_or("--allow-read needs a folder")?))?,
-            "--keep-recent" => r.keep_recent = it2.next().and_then(|v| v.parse().ok()),
-            "--token-budget" => r.token_budget = it2.next().and_then(|v| v.parse().ok()),
-            "--time-limit" => r.time_limit = it2.next().and_then(|v| v.parse().ok()),
-            "--old-bytes" => r.old_bytes = it2.next().and_then(|v| v.parse().ok()),
+            "--keep-recent" => r.keep_recent = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--keep-recent needs a number")?),
+            "--token-budget" => r.token_budget = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--token-budget needs a number")?),
+            "--time-limit" => r.time_limit = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--time-limit needs seconds")?),
+            "--old-bytes" => r.old_bytes = Some(it2.next().and_then(|v| v.parse().ok()).ok_or("--old-bytes needs a number")?),
             "--allow-delete" => r.allow_delete = true,
             "--subagents" => r.subagents = it2.next().and_then(|v| v.parse().ok()).ok_or("--subagents needs a number")?,
             "--require-sandbox" => r.require_sandbox = true,
             "--allow-unsandboxed-checks" => bribey_harness::verify::allow_unsandboxed(),
+            "--checkpoint" => checkpoint = Some(it2.next().cloned().ok_or("--checkpoint needs a name")?),
             "--patch" => r.patch = Some(PathBuf::from(it2.next().cloned().ok_or("--patch needs a file")?)),
             "--max-steps" => r.max_steps = it2.next().and_then(|v| v.parse().ok()).ok_or("--max-steps needs a number")?,
             "--skills" => r.skills_dir = PathBuf::from(it2.next().cloned().ok_or("--skills needs a value")?),
@@ -628,7 +644,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     if r.workspace.as_os_str().is_empty() || r.goal.is_empty() || (r.allowed.is_empty() && !r.answer) {
         return Err(format!("run needs --workspace, --goal and at least one --allow\n{USAGE}"));
     }
-    run_cmd::run(r)
+    run_cmd::run(r, checkpoint)
 }
 
 fn main() {
@@ -653,7 +669,7 @@ mod switch_tests {
 
     #[test]
     fn empty_name_is_a_usage_error() {
-        assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /use NAME");
+        assert_eq!(switch_with("", |_| Ok(String::new())).unwrap_err(), "usage: /model NAME");
     }
 
     #[test]

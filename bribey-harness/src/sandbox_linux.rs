@@ -22,10 +22,14 @@ pub const NEEDS: &str = "Linux with Landlock ABI 3+ and seccomp";
 
 /// The command that runs `argv` confined to `root`; the caller sets its folder, environment and pipes.
 pub fn wrap(argv: &[String], root: &Path) -> io::Result<Command> {
+    wrap_guarded(argv, root, false)
+}
+
+pub(crate) fn wrap_guarded(argv: &[String], root: &Path, protect: bool) -> io::Result<Command> {
     let (program, args) = argv.split_first().ok_or_else(|| io::Error::other("empty command"))?;
     let mut command = Command::new(program);
     command.args(args);
-    confine(&mut command, root)?;
+    restrict(&mut command, root, None, protect)?;
     Ok(command)
 }
 
@@ -93,7 +97,7 @@ fn grants() -> Vec<(PathBuf, u64)> {
 
 /// A check (`tmp` set) also gets that temp folder, the browsers installed outside /usr (their own folders only, not
 /// all of /opt), and read access to the hardware list: Chromium's GPU process exits when libpci cannot read it.
-fn ruleset(root: &Path, tmp: Option<&Path>) -> io::Result<OwnedFd> {
+fn ruleset(root: &Path, tmp: Option<&Path>, protect: bool) -> io::Result<OwnedFd> {
     let abi = abi();
     // Every filesystem right this ABI knows is denied unless a rule grants it.
     let all: u64 = match abi {
@@ -125,7 +129,10 @@ fn ruleset(root: &Path, tmp: Option<&Path>) -> io::Result<OwnedFd> {
     let browsers = ["/opt/brave.com", "/opt/google/chrome", "/opt/microsoft/msedge"].map(|p| (PathBuf::from(p), RUN));
     let hardware = ["/sys/bus/pci", "/sys/devices"].map(|p| (PathBuf::from(p), READ));
     let extra = tmp.into_iter().flat_map(|t| browsers.clone().into_iter().chain(hardware.clone()).chain([(t.to_path_buf(), all)]));
-    for (path, access) in grants().into_iter().chain(extra).chain([(root, all)]) {
+    const REMOVE_DIR: u64 = 1 << 4;
+    const REMOVE_FILE: u64 = 1 << 5;
+    let project = if protect { all & !(REMOVE_DIR | REMOVE_FILE) } else { all };
+    for (path, access) in grants().into_iter().chain(extra).chain([(root, project)]) {
         let file = match OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -199,7 +206,7 @@ fn filter(arch: u32, loopback: bool) -> Vec<libc::sock_filter> {
 
 /// Confines the process `cmd` will start, and everything it starts. Any failure stops the spawn.
 pub fn confine(cmd: &mut Command, root: &Path) -> io::Result<()> {
-    restrict(cmd, root, None)
+    restrict(cmd, root, None, false)
 }
 
 /// A check's own temp folder, removed on drop. It sits directly under /tmp because Unix socket paths stop at
@@ -239,16 +246,16 @@ pub fn wrap_check(argv: &[String], root: &Path) -> io::Result<(Command, CheckTmp
     let mut command = Command::new(program);
     command.args(args);
     let tmp = CheckTmp::new()?;
-    restrict(&mut command, root, Some(tmp.path()))?;
+    restrict(&mut command, root, Some(tmp.path()), false)?;
     Ok((command, tmp))
 }
 
 // <linux/seccomp.h>: a signal must not restart a call the supervisor has already performed.
 const WAIT_KILLABLE_RECV: libc::c_ulong = 1 << 5;
 
-fn restrict(cmd: &mut Command, root: &Path, check_tmp: Option<&Path>) -> io::Result<()> {
+fn restrict(cmd: &mut Command, root: &Path, check_tmp: Option<&Path>, protect: bool) -> io::Result<()> {
     let arch = ARCH.ok_or_else(|| io::Error::other("no seccomp filter for this architecture"))?;
-    let fd = ruleset(root, check_tmp)?;
+    let fd = ruleset(root, check_tmp, protect)?;
     let mut program = filter(arch, false);
     let mut supervised = match check_tmp {
         Some(_) => Some((net::supervise()?, filter(arch, true))),

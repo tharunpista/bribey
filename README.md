@@ -109,32 +109,47 @@ In the session, `/connect` adds a model, `/model` picks one, and `/help` lists e
 
 `--check` splits its value on spaces. There is no shell, so quotes and pipes are not interpreted.
 
+## Continuing a staged edit
+
+Add `--checkpoint NAME` to a CLI run. Repeat the same command to restore its staged edits under current permissions and continue with fresh model context and budgets.
+
+```sh
+bribey run --workspace ./demo --goal 'Update the greeting' --allow src/main.rs --check 'cargo test' --checkpoint greeting
+```
+
+The checkpoint binds the project path, source snapshot, goal, provider name and task contract. A mismatch stops restoration. Choose another name to start fresh. Checks run again before success. Restoring edits can run configured post-edit linters. The journal excludes model history, shell jobs and approvals. Runs with hooks, plugins or `--apply` cannot use checkpoints.
+
+The private file `BRIBEY_HOME/checkpoints/edit-NAME.json` contains edit arguments including source text, up to 16 MiB. It remains after completion. Remove that file when the run is finished and the data is no longer needed.
+
 ## Interactive session
+
+Type the task in plain words. Bribey does it with its tools, asks in the chat (`y` or no) when the mode needs it, runs the project's own tests after it changes files and says whether they passed.
 
 | Command | What it does |
 |---|---|
+| `/model` | Lists the models and picks one by number or name. |
 | `/connect` | Adds or signs in a model. |
-| `/model` (or `/models`) | Lists the models and picks one by number or name. |
-| `/mode` | Shows or sets the permission mode. Shift+Tab cycles modes. |
-| `/project PATH` | Sets the folder `/task` works in. |
-| `/check ARGV` | Sets the command that verifies a task. |
-| `/task TEXT` | Runs a coding task and reviews the diff before applying. |
-| `/undo RUN_ID` | Restores the files an applied task replaced. |
-| `/memory` | Lists what Bribey has saved across chats. |
+| `/project PATH` | Selects the folder Bribey works in. |
+| `/mode` | Shows or sets the permission mode. Shift+Tab cycles modes, also during a turn. |
+| `/undo` | Reverses the file changes of the last turn that changed files. |
 | `/resume` | Reopens a saved conversation. |
 | `/copy` | Copies the whole conversation to the clipboard. |
 | `/clear` | Starts a new conversation. |
-| `/help`, `/exit` | Lists commands; quits. |
+| `/help` | Lists commands. Ctrl-C quits. |
+
+Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matching filenames and directories.
 
 Esc cancels the current answer or a running check.
 
+The model opens apps, web addresses, files and folders with `open`, reads and operates app windows with `desktop` (Linux, through accessibility), and uses websites with `browser_web`, a visible browser with its own profile in Bribey's settings folder. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, and for controls such as Send, Pay or Delete.
+
 ## Tools the model can call
 
-Shared by chat and coding runs (the names are the same in both):
+Chat tools depend on mode and configuration.
 
-`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
+`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `web_read`, `deep_research`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
 
-Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
+Coding runs do not offer `shell`, `fetch`, `web_search`, `web_read` or `deep_research`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
 
 In plan mode only `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `git_status`, `git_diff`, `todo`, `tool_search` and `exit_plan_mode` work, whatever the rules allow. Leaving takes `/mode` or your yes. `task` runs a read-only subagent (8 tool steps by default, at most 12) and returns only its answer, at most 4000 bytes.
 
@@ -145,13 +160,17 @@ Modes:
 - `ask` (default): reads and searches run freely; edits, writes, shell and fetch ask first.
 - `accept-edits`: edits inside the project run without a question; shell and fetch still ask.
 - `plan`: reads and searches only.
-- `dont-ask`: anything that would ask is refused instead.
+- `dont-ask`: automatically allow routine actions, including edits, overwrites, web searches and verified code-only task application. Explicit deny and ask rules still apply. Downloads, URL launches, memory deletions and recognized destructive commands require confirmation. Staged deletions still require the deletion flag and approval.
+
+Mode aliases are `default`, `acceptEdits` and `bypassPermissions` for `ask`, `accept-edits` and `dont-ask` respectively. Bribey’s dont-ask is a custom allow-by-default mode.
+
+On Linux, automatically permitted foreground and background shell commands cannot unlink files or remove directories in the project. Commands that need removal for temporary files or renaming can fail. This guard does not prevent overwriting data. Scripts launched through a shell, plugins and shell commands on other platforms still ask. Desktop apps have their own permissions after launch.
 
 A rules file lets you allow or deny specific actions and commands: `~/.config/bribey/permissions.toml` for you, and `<project>/.bribey/permissions.toml` for a project. Deny beats ask beats allow. Protected paths (`.git`, `.bribey`, secret-looking names, anything outside the project) are always denied.
 
 Every decision is written to `audit.log` with the action, target and reason, never file contents.
 
-Test files are protected separately: a change to one needs its own approval, and checks run against the original tests.
+Staged test changes need separate approval. Direct chat edits to tests ask except in `dont-ask` mode.
 
 ## Sandbox
 
@@ -171,7 +190,7 @@ Bribey never prints keys, puts them in error text, or passes them as command-lin
 ## Memory and context
 
 - Instruction files: `~/.config/bribey/BRIBEY.md` (yours), and `BRIBEY.md` or `AGENTS.md` in the project, loaded at the start and reloaded after compaction.
-- Notes the model saves through the `memory` tool are kept in `~/.config/bribey/memory/`. `/memory` lists them. Secret-looking text is refused.
+- Notes the model saves through the `memory` tool are kept in `~/.config/bribey/memory/`. Secret-looking text is refused.
 - When a conversation nears the model's context limit, older tool output is cut first, then older turns are summarised. Each compaction is logged without message text.
 
 ## Cost
@@ -215,3 +234,63 @@ The project license is not settled. Until it is, treat the whole repository unde
 ## Contributing
 
 This is a personal project. Issues and pull requests are not being accepted yet.
+
+## CEO workflow
+
+Run these from a project with the new binary on your path. A Rust profile uses Cargo tests. The web and review templates use npm test and Cargo Clippy respectively. Inspect the generated TOML before assigning work.
+
+```sh
+bribey ceo --create rust backend
+bribey ceo --brief "fix the search timeout"
+bribey ceo --local "fix the search timeout"
+bribey ceo --status
+bribey ceo --learn
+```
+
+The preview uses project markers and a fixed checklist. A real task uses the planner to write a specific goal, select an eligible specialist and assign a temporary copy of its role to the worker model. Its allowed tools, skills, cost limit and acceptance checks come from the profile. The copy expires when the run returns. The CEO produces a patch for review. Local execution requires a configured in-process GGUF model. Without `--local` the lead can be a paid provider and see the task and project context.
+
+Learning runs at the end of staged runs and CEO attempts. There is no polling timer. Project-specific markers record recognized diagnostics and verified language categories once. The prompts use fixed guidance. Raw output never becomes a reusable instruction. Named checkpoints skip injecting changing observations to keep replay stable.
+
+The CEO records a project-scoped request digest in new work events. Older logs can contain plaintext. Digests are not encryption. Specialist performance is shared across projects in a settings folder. A distinct task outcome counts once. Three consecutive distinct qualifying failures retire a role generation. The CEO reconstructs its successor from history, inheriting checks, permissions and approved skills. No user profile is deleted.
+
+Use `bribey ceo --status` to inspect the active team and project lessons. `--learn` rebuilds missing strategy drafts. Review each draft in company/library and use `bribey ceo --approve-skill NAME REVIEWER` before adding it to a profile. No service automatically approves drafts or runs online research.
+
+### Relationship search and deep research
+
+Ask “Who calls alpha?” and use `find_references` with `{"name":"alpha","relationships":true}` for labeled locations. For caller searches, use `{"name":"alpha","calls_only":true}` to filter before the result limit. This recognizes direct calls and JavaScript optional calls. Aliases, generic calls and dynamic dispatch can be missed. Rust, Python and JS/TS scanners recognize lexical definitions and possible calls. Test labels come from file paths. Same-name symbols may belong to different scopes.
+
+In interactive chat, “deep research”, “deep search”, “compare sources” or “fact check” enables up to two review prompts when web_read is offered. Supply HTTPS pages or configure search. Explicit offline and repository requests skip this workflow. Review counts distinct question strings and page URLs with passages, then matches angle-bracket citations against those pages. The answer includes the matched source list. This does not verify semantic support, independence or freshness. The evidence map lasts one turn.
+
+Run the scripted native and text route checks with `cargo test -p bribey-cli --bin bribey agent::`.
+
+### Calling search and delegation tools
+
+Native models call the named function with its arguments. Text models send one JSON object per call as shown below. If a schema is missing, tool_search loads it for the next step.
+
+```jsonl
+{"tool":"find_references","args":{"name":"alpha","path":"src","calls_only":true}}
+{"tool":"find_symbol","args":{"name":"alpha","path":"src/a.rs"}}
+{"tool":"grep","args":{"pattern":"alpha(","literal":true,"context":2}}
+{"tool":"glob","args":{"pattern":"**/*.rs","here":true,"preview":false}}
+{"tool":"tool_search","args":{"query":"who calls this function"}}
+{"tool":"web_search","args":{"query":"Rust socket timeout","max_results":5}}
+{"tool":"web_read","args":{"question":"What is the socket timeout?","urls":["https://doc.rust-lang.org/std/net/struct.TcpStream.html"]}}
+{"tool":"deep_research","args":{"question":"What is the socket timeout default?","follow_up":"What happens with a zero timeout?"}}
+{"tool":"task","args":{"prompt":"Locate the timeout implementation","cite_files":true,"max_steps":5}}
+```
+
+Web search requires an HTTPS endpoint in the providers file under `[search]` with `url` and optional `key_env`. Both reading tools accept explicit HTTPS URLs without a search endpoint. Deep research checks each question separately using the same supplied URLs if present. The model synthesizes the passages. Delegated file citations need independent review.
+
+### Offline research and device selection
+
+Run `bribey doctor` to see search configuration and provider readiness. To use saved public pages, set `BRIBEY_WEB_ARCHIVE` to an absolute path to a JSON array (maximum 8 MiB). For example:
+
+```json
+[{"url":"https://example.org/guide","title":"Guide","content":"Saved text of the guide."}]
+```
+
+Use `BRIBEY_WEB_ARCHIVE=/absolute/path/pages.json bribey chat --provider NAME` with a working route. The three research tools use only saved pages in this mode. Other tools and remote model providers may still use the network. Saved material may be sent to the model after authorization. Unset the variable for live search.
+
+The built-in qwen4-local profile requires GPU offload. In a GGUF provider entry, `n_gpu_layers = -2` requires some GPU placement, `-1` fits available VRAM with CPU fallback, and `0` requests CPU. Partial placement can still use system memory and CPU. A detected device does not guarantee enough free memory.
+
+Run `python3 scripts/research_smoke.py` after building the debug CLI to exercise Qwen4 against Python's installed socket and subprocess docstrings. The URLs identify the corresponding library documentation. No pages are downloaded. The test checks the execution log, source list and expected answer terms. Use `--cpu` only to run with a temporary CPU profile.

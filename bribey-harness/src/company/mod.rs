@@ -5,6 +5,7 @@
 
 pub mod ceo;
 pub mod library;
+pub mod learning;
 pub mod router;
 pub mod specialists;
 pub mod work;

@@ -116,7 +116,11 @@ fn temp_inside(root: &Path) -> io::Result<PathBuf> {
 /// Windows opt-in (`winshell`), which confines nothing; `--allow-unsandboxed-checks` does not apply here.
 // shortcut: on Unix a child that calls setsid outlives the group kill (still confined); use a cgroup if that matters.
 pub fn run(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<ShellOutput, String> {
-    let mut command = command(argv, root)?;
+    run_guarded(argv, root, timeout, cancel, false)
+}
+
+pub(crate) fn run_guarded(argv: &[String], root: &Path, timeout: Duration, cancel: &AtomicBool, protect: bool) -> Result<ShellOutput, String> {
+    let mut command = command(argv, root, protect)?;
     let program = &argv[0];
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -184,7 +188,7 @@ fn host_opt_in() -> bool {
 }
 
 /// The confined command, ready to `spawn`: output piped, environment cleared.
-pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
+pub(crate) fn command(argv: &[String], root: &Path, protect: bool) -> Result<Command, String> {
     shell_ready()?;
     let program = argv.first().ok_or("empty command")?;
     let fail = |e: io::Error| format!("cannot sandbox: {e}");
@@ -199,7 +203,11 @@ pub(crate) fn command(argv: &[String], root: &Path) -> Result<Command, String> {
         host.args(&argv[1..]);
         host
     } else {
-        wrap(argv, root).map_err(fail)?
+        #[cfg(target_os = "linux")]
+        let wrapped = wrap_guarded(argv, root, protect);
+        #[cfg(not(target_os = "linux"))]
+        let wrapped = if protect { return Err("deletion guard unavailable".into()) } else { wrap(argv, root) };
+        wrapped.map_err(fail)?
     };
     command.current_dir(dir).env_clear();
     for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
