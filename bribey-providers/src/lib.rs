@@ -16,6 +16,7 @@ use bribey_core::{Message, Model, ModelError, Reply, Role, ToolCall, ToolSpec};
 pub mod asr;
 pub mod catalog;
 pub mod direct;
+pub mod embed;
 pub mod image;
 pub mod keys;
 pub mod probe;

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bribey_core::events;
 use bribey_core::model::{Message, Role};
 use bribey_harness::permission::{self, Action, Confirm, Mode, Policy, Risk};
+use bribey_harness::retrieve::{Doc, date, keywords, words};
 use serde_json::{Value, json};
 
 use crate::context::head;
@@ -18,28 +19,16 @@ use crate::tui::sessions;
 const ENTRIES: usize = 40;
 const TEXT_BYTES: usize = 300;
 const SHOWN: usize = 5;
-const STOP: [&str; 41] = ["worked", "after", "failed", "the", "and", "for", "you", "that", "this", "with", "not", "don", "never", "always", "use", "from", "now",
-    "please", "instead", "actually", "wrong", "stop", "remember", "what", "how", "can", "are", "was", "but", "all", "any", "when",
-    "then", "should", "would", "will", "have", "has", "its", "said", "just"];
+/// Words most corrections and saved commands have: they do not tell one from another. As `words` gives them ("alway").
+const COMMON: [&str; 17] = ["worked", "after", "failed", "don", "never", "alway", "use", "instead", "actually", "wrong", "stop", "remember", "all", "any",
+    "said", "no", "from"];
 
-fn words(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|w| w.chars().count() >= 3 && !STOP.contains(&w.as_str())).collect()
+fn telling(text: &str) -> BTreeSet<String> {
+    words(text).into_iter().filter(|w| !COMMON.contains(&w.as_str())).collect()
 }
-
 fn file(home: &Path, root: Option<&Path>) -> PathBuf {
     let name = root.map(|r| events::project_dir(home, r)).and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
     home.join("learned").join(format!("{}.md", name.as_deref().unwrap_or("global")))
-}
-
-/// `YYYY-MM-DD` of a Unix time (UTC).
-pub(crate) fn date(secs: u64) -> String {
-    let z = secs as i64 / 86_400 + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{month:02}-{:02}", yoe + era * 400 + i64::from(month <= 2), doy - (153 * mp + 2) / 5 + 1)
 }
 
 /// The lesson's own words: what follows the `(source)` tag of an entry line.
@@ -61,7 +50,7 @@ fn add(home: &Path, root: Option<&Path>, source: &str, local: bool, text: &str) 
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     // The context a correction was said in does not make two lessons the same.
-    let said = |t: &str| words(t.split(" [said after").next().unwrap_or(t));
+    let said = |t: &str| telling(t.split(" [said after").next().unwrap_or(t));
     let new = said(&text);
     let same = |line: &str| {
         let other = said(body(line));
@@ -153,26 +142,37 @@ pub(crate) fn procedure(home: &Path, root: &Path, question: &str, found: &str, l
     Some(add(home, Some(root), "procedure", local, &text).unwrap_or_else(|e| e))
 }
 
-/// The lessons that bear on `question`: by shared words, plus the global ones.
-pub(crate) fn relevant(home: &Path, root: &Path, question: &str, cloud: bool) -> String {
-    let asked = words(question);
-    let mut scored: Vec<(usize, String)> = Vec::new();
+/// The lessons this route may see, newest first, each with whether it is a global one.
+fn lessons(home: &Path, root: &Path, cloud: bool) -> Vec<(bool, String)> {
+    let mut found = Vec::new();
     for (global, path) in [(true, file(home, None)), (false, file(home, Some(root)))] {
         for line in std::fs::read_to_string(path).unwrap_or_default().lines().filter(|l| l.starts_with("- ")) {
             let local = line.split_once(") ").is_some_and(|(tag, _)| tag.ends_with(", local"));
-            let score = words(body(line)).intersection(&asked).count() + usize::from(global);
-            if score > 0 && !(cloud && local) && memory::secret(line).is_none() {
-                scored.push((score, head(line, TEXT_BYTES + 40).to_string()));
+            if !(cloud && local) && memory::secret(line).is_none() {
+                found.push((global, head(line, TEXT_BYTES + 40).to_string()));
             }
         }
     }
-    if scored.is_empty() {
+    found.reverse();
+    found
+}
+
+/// The lessons as documents for `find` by meaning.
+pub(crate) fn docs(home: &Path, root: &Path, cloud: bool) -> Vec<Doc> {
+    lessons(home, root, cloud).into_iter().map(|(_, text)| Doc { name: "lesson from the user".into(), text, read: None }).collect()
+}
+
+/// The lessons that bear on `question`: by shared words, then the global ones.
+// shortcut: words only, since this runs before every message; `find` with meaning also matches them by sense.
+pub(crate) fn relevant(home: &Path, root: &Path, question: &str, cloud: bool) -> String {
+    let all = lessons(home, root, cloud);
+    let asked = telling(question).into_iter().collect::<Vec<_>>().join(" ");
+    let mut shown = keywords(&asked, &all.iter().map(|l| body(&l.1).to_string()).collect::<Vec<_>>());
+    shown.extend((0..all.len()).filter(|i| all[*i].0 && !shown.contains(i)).collect::<Vec<_>>());
+    if shown.is_empty() {
         return String::new();
     }
-    // Reversed first, so among equals the newest (last in the file) comes first.
-    scored.reverse();
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    let lines: Vec<String> = scored.into_iter().take(SHOWN).map(|s| s.1).collect();
+    let lines: Vec<&str> = shown.into_iter().take(SHOWN).map(|i| all[i].1.as_str()).collect();
     format!("[What the user taught you before; follow it unless this message says otherwise]\n{}\n\n", lines.join("\n"))
 }
 
@@ -222,7 +222,8 @@ mod tests {
         assert!(said.starts_with("remembered in "), "{said}");
         let found = relevant(&home, &root, "install the chart packages", true);
         assert!(found.contains("with pnpm"), "{found}");
-        assert_eq!(relevant(&home, &root, "rename this variable", true), "", "irrelevant");
+        assert_eq!(relevant(&home, &root, "rename this variable, always use snake case", true), "", "irrelevant");
+        assert!(docs(&home, &root, true)[0].text.contains("with pnpm"));
         let said = correction(&home, &root, &[], "never install packages with pnpm", false).unwrap();
         assert!(said.contains("replaces: always install"), "{said}");
         let text = std::fs::read_to_string(file(&home, Some(&root))).unwrap();
@@ -235,6 +236,7 @@ mod tests {
         assert_eq!(relevant(&home, &root, "install packages", false), "", "deleted stays deleted");
         correction(&home, &root, &[], "always answer in French in all projects", true).unwrap();
         assert!(relevant(&home, &d, "anything", false).contains("French") && relevant(&home, &d, "anything", true).is_empty());
+        assert!(docs(&home, &d, false).len() == 1 && docs(&home, &d, true).is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -76,6 +76,10 @@ pub(crate) fn turn(
         Ok(mut tools) => {
             tools.set_checks(checks);
             tools.search_home(user_home.clone());
+            if let Some(home) = bribey.as_deref() {
+                let local = memory::on_this_machine(&profile);
+                tools.set_notes(memory::docs(home, !local).into_iter().chain(learned::docs(home, root, !local)).collect(), local);
+            }
             let asked = converse(model, &profile, &intro, history, summary, question, (Some(&mut tools), bribey.as_deref()), ui, cancel);
             match tools.keep_undo() {
                 Ok(files) if !files.is_empty() => {
@@ -439,7 +443,9 @@ fn converse_within(
             } else if runtime.track(&name, &args) >= 3 {
                 return Ok(stopped(&format!("repeated failure: {name}. {}", observation.message())));
             }
-            fetched |= OUTSIDE.contains(&name.as_str()) && result.is_ok();
+            // `find` also returns web passages kept from earlier.
+            let kept_web = tools.as_deref_mut().is_some_and(ChatTools::took_web);
+            fetched |= (kept_web || OUTSIDE.contains(&name.as_str())) && result.is_ok();
             match tools::todo(&args) {
                 // From the arguments: the result may be cut for a small model.
                 Ok(list) if name == "todo" && result.is_ok() => {
@@ -788,6 +794,9 @@ mod tests {
         std::fs::create_dir_all(base.join("home")).unwrap();
         std::fs::write(base.join("home/permissions.toml"), rules).unwrap();
         let mut tools = ChatTools::new(&root, mode, Some(&base.join("home"))).unwrap();
+        if name == "kept-web" {
+            tools.keep_web(&"https://a.example/".parse().unwrap(), "News", &["the page says hello".into()]);
+        }
         let mut model = Fake { script: script.iter().map(|(n, a)| (n.to_string(), a.clone())).collect(), native, seen: vec![], offered: vec![] };
         let mut profile = bribey_providers::default_profiles().into_iter().find(|p| p.wire == Wire::Gguf).unwrap();
         (profile.n_ctx, profile.max_output_tokens) = (n_ctx, None);
@@ -1096,6 +1105,16 @@ mod tests {
         assert!(remember(&home, &save, false, (true, false), &mut |_| true).is_ok());
         assert!(remember(&home, &json!({"action": "read", "name": "x"}), false, (true, false), &mut |_| false).is_ok());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn kept_web_text_counts_as_a_page_read_now() {
+        let save = ("memory", json!({"action": "save", "name": "x", "description": "d", "type": "user", "content": "c"}));
+        let asked = json!({"pattern": "what did the page say", "meaning": true});
+        for (kept, tool, args) in [(true, "find", asked.clone()), (true, "glob", asked.clone()), (true, "find", json!({"pattern": "page say"})), (false, "find", asked)] {
+            let r = run(if kept { "kept-web" } else { "no-web" }, true, "", Say::No, &[(tool, args), save.clone(), done()]);
+            assert_eq!(r.questions.iter().any(|q| q.contains("a web page was read")), kept, "{tool}: {:?}", r.questions);
+        }
     }
 
     #[test]

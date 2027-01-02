@@ -25,6 +25,7 @@ use url::Url;
 
 use super::{object, Call, Def};
 use crate::permission::{Action, Asker, Confirm, Risk};
+use crate::retrieve::{self, Doc};
 
 const PUBLIC: &str = "https://search.parallel.ai/mcp";
 const MAX_QUERY_CHARS: usize = 500;
@@ -94,6 +95,7 @@ fn run(call: &mut Call, args: &Value, endpoint: Result<Endpoint, String>, fetch:
             let (at, text, date) = read(call, &url, fetch, &question, &mut None)?;
             let source = format!("\nSource: {at} (date: {})\n", date.as_deref().unwrap_or("not stated"));
             let found = query.map(|q| passages(&text, &words(q))).unwrap_or_default();
+            call.chat.keep_web(&at, "", &found);
             match query {
                 Some(_) if !found.is_empty() => format!("{source}{}", quoted(&found)),
                 Some(_) => format!("{source}No passage shares words with the query; the page itself:\n{text}"),
@@ -154,14 +156,19 @@ fn search_and_read(call: &mut Call, query: &str, endpoint: Endpoint, fetch: Fetc
     let found = search(&endpoint, query);
     let (decision, count) = found.as_ref().map_or(("failed", 0), |hits| ("done", hits.len()));
     call.chat.policy.record("web", &format!("{logged}, {count} results"), decision, "web search")?;
-    let mut hits = found.map_err(|e| {
+    let asked = words(query);
+    let earlier = read_before(call, &asked);
+    let found = found.map_err(|e| {
         if endpoint.public {
             format!("{e}. No search endpoint is configured, so the free public service {host} was used. Tell the user: set url under [search] in the providers file for a search of their own. A known page can still be read with url")
         } else {
             e
         }
-    })?;
-    let asked = words(query);
+    });
+    let mut hits = match found {
+        Err(e) if !earlier.is_empty() => return Ok(format!("The search failed now: {e}\nOnly passages read on an earlier day or turn are shown; say so.\n{}", shown(&earlier, ""))),
+        found => found?,
+    };
     hits.retain(|h| !call.chat.policy.denies(Action::Web, h.url.as_str()));
     hits.sort_by_key(|h| rank(&h.url, &asked));
     hits.truncate(if endpoint.public { SOURCES } else { PAGES });
@@ -170,6 +177,7 @@ fn search_and_read(call: &mut Call, query: &str, endpoint: Endpoint, fetch: Fetc
     let (started, mut answer) = (Instant::now(), None);
     let (mut out, mut failed) = (String::new(), String::new());
     for mut hit in hits {
+        let mut page_read = true;
         if !endpoint.public {
             let page = if started.elapsed() < DEADLINE { read(call, &hit.url, fetch, &question, &mut answer) } else { Err("out of time".into()) };
             if call.cancel.load(Ordering::SeqCst) {
@@ -184,12 +192,17 @@ fn search_and_read(call: &mut Call, query: &str, endpoint: Endpoint, fetch: Fetc
                     (hit.url, hit.date) = (at, date.or(hit.date));
                 }
                 // The search's own snippet is still worth showing.
-                Err(e) => failed.push_str(&format!("\nNot read, only the search's snippet is shown: {}: {e}\n", hit.url)),
+                Err(e) => {
+                    page_read = false;
+                    failed.push_str(&format!("\nNot read, only the search's snippet is shown: {}: {e}\n", hit.url));
+                }
             }
         }
         let mut found = passages(&hit.text, &asked);
         if found.is_empty() {
             found = blocks(&hit.text).into_iter().take(1).collect();
+        } else if page_read {
+            call.chat.keep_web(&hit.url, &hit.title, &found);
         }
         out.push_str(&format!("\nSource: {} (date: {})\n{}\n{}", hit.url, hit.date.as_deref().unwrap_or("not stated"), hit.title, quoted(&found)));
     }
@@ -197,7 +210,22 @@ fn search_and_read(call: &mut Call, query: &str, endpoint: Endpoint, fetch: Fetc
         out.push_str("\nNothing was found for this query; try other words.\n");
     }
     let by = if endpoint.public { format!("Searched with {host}, a free public service: no search endpoint is configured.\n") } else { String::new() };
-    Ok(format!("{by}{out}{failed}"))
+    let earlier = shown(&earlier, &out);
+    Ok(format!("{by}{out}{failed}{earlier}"))
+}
+
+/// For a model on this machine: passages kept from earlier reads that share words with the query and are still fresh.
+fn read_before(call: &Call, asked: &BTreeSet<String>) -> Vec<Doc> {
+    let Some(home) = call.chat.home().filter(|_| call.chat.local) else { return Vec::new() };
+    let kept = retrieve::web_docs(&home, &call.chat.root(), true).into_iter();
+    let usable = kept.filter(|d| d.read.is_some_and(|at| retrieve::fresh(at, retrieve::now())) && !call.chat.policy.denies(Action::Web, &d.name));
+    usable.filter_map(|d| Some(Doc { text: passages(&d.text, asked).into_iter().next()?, ..d })).take(PER_SOURCE).collect()
+}
+
+/// `earlier` without the pages that `out` already names.
+fn shown(earlier: &[Doc], out: &str) -> String {
+    let new = earlier.iter().filter(|d| !out.contains(&d.name));
+    new.map(|d| format!("\nSource: {} ({}; newer sources win)\n> {}\n", d.name, retrieve::age(d.read.unwrap_or(0), retrieve::now()), d.text)).collect()
 }
 
 /// Errors never quote the file, which could hold a key.
@@ -594,6 +622,25 @@ seconds.</p><p>Unrelated &lt;words&gt; about gardening.</p></body></html>";
             assert!(f.asked.len() == 1 && f.asked[0].contains("free public service") && f.fetched.is_empty(), "{:?}", f.asked);
             let sent = seen.try_recv().unwrap();
             assert!(sent.starts_with("POST ") && sent.contains("\"search_queries\":[\"why zebra stripes\"]"), "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_local_model_also_gets_fresh_passages_read_before() {
+        let body = |url: &str| ok(&json!({"result": {"structuredContent": {"results": [{"url": url, "title": "T", "excerpts": ["zebra stripes deter flies"]}]}}}).to_string());
+        for local in [true, false] {
+            let mut f = fixture(if local { "again" } else { "again-cloud" }, Mode::Ask, "");
+            f.tools.set_notes(Vec::new(), local);
+            let (root, home) = (f.tools.root(), f.dir.join("home"));
+            let old = Url::parse("https://old.example/").unwrap();
+            retrieve::keep_web(&home, &root, &old, "Old", &["zebra stripes in 2020".into()], local, retrieve::now() - 40 * 86_400);
+            f.call(json!({"query": "zebra stripes"}), public(&server(body("https://a.example/1")).0), true).unwrap();
+            let out = f.call(json!({"query": "zebra stripes"}), public(&server(body("https://b.example/2")).0), true).unwrap();
+            assert!(out.contains("Source: https://b.example/2 (date") && !out.contains("old.example"), "{out}");
+            assert_eq!(out.contains("Source: https://a.example/1 (web text, read 20"), local, "{out}");
+            let down = server("HTTP/1.1 500 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).0;
+            let out = f.call(json!({"query": "zebra stripes"}), public(&down), true);
+            assert_eq!(out.is_ok_and(|o| o.contains("The search failed now: the search endpoint answered HTTP 500") && o.contains("zebra stripes deter flies")), local);
         }
     }
 

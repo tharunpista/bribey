@@ -11,6 +11,7 @@ use std::time::UNIX_EPOCH;
 use bribey_core::events;
 use bribey_core::model::ToolSpec;
 use bribey_harness::permission;
+use bribey_harness::retrieve::Doc;
 use bribey_providers::{Access, Profile, Wire, secret_scan};
 use serde_json::{Value, json};
 
@@ -238,6 +239,13 @@ pub(crate) fn block(home: Option<&Path>, cloud: bool, cap: usize) -> String {
         out.push_str(&line);
     }
     if out.is_empty() { out } else { format!("\n{HEADER}{out}\n") }
+}
+
+/// The notes as documents for `find` by meaning. For a cloud route, notes from local routes are left out.
+pub(crate) fn docs(home: &Path, cloud: bool) -> Vec<Doc> {
+    let notes = list(home).unwrap_or_default().into_iter().filter(|n| !(cloud && n.local));
+    let docs = notes.map(|n| Doc { name: format!("memory note {}", n.name), text: format!("# {}\n{}", n.description, n.body), read: None });
+    docs.filter(|d| secret(&d.text).is_none()).collect()
 }
 
 pub(crate) fn spec() -> ToolSpec {
@@ -491,6 +499,7 @@ mod tests {
         fs::write(h.join("memory/MEMORY.md"), "- [Home address](home.md) - lives in Pune\n").unwrap();
         assert_eq!(block(Some(&h), false, 1000).matches("Pune").count(), 1);
         assert!(block(Some(&h), false, 1000).contains("Pune") && !block(Some(&h), true, 1000).contains("Pune"));
+        assert!(docs(&h, false)[0].text.contains("Pune") && docs(&h, true).is_empty());
         for action in ["read", "update", "delete"] {
             assert!(tool(&h, &json!({"action": action, "name": "home"}), false).unwrap_err().contains("no note"));
         }

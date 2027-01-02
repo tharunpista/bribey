@@ -479,6 +479,11 @@ impl Policy {
         matches!(decide(self.mode, &self.rules, Action::Read, rel), Decision::Allow(_))
     }
 
+    /// `may_read` for a file in a folder outside the project that the user let the chat open.
+    pub(crate) fn may_open(&self, full: &Path) -> bool {
+        self.openable(full).is_ok() && matches!(ruled(self.mode, &self.rules, Action::Read, &full.to_string_lossy()), Decision::Allow(_))
+    }
+
     pub(crate) fn denies(&self, action: Action, target: &str) -> bool {
         matches!(decide(self.mode, &self.rules, action, target), Decision::Deny(_))
     }

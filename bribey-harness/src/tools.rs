@@ -963,11 +963,16 @@ pub struct ChatTools {
     /// Why there is no check to run.
     no_check: String,
     /// A subagent's tools: read only, whatever the mode says.
-    subagent: bool,
+    pub(crate) subagent: bool,
     /// Where the last script ended.
     pub(crate) cwd: Option<PathBuf>,
     /// The user's home folder, searched by name when `glob` finds nothing in the project. Only the interactive chat sets it.
     pub(crate) search_home: Option<PathBuf>,
+    /// What the chat itself knows, for `find` by meaning: only what its route may see.
+    pub(crate) notes: Vec<crate::retrieve::Doc>,
+    /// The chat's model runs on this machine.
+    pub(crate) local: bool,
+    pub(crate) web_shown: bool,
     /// The trusted plugins of this project and user.
     plugins: Rc<Plugins>,
 }
@@ -1172,11 +1177,34 @@ impl ChatTools {
         let outputs = home.map(|h| h.join("outputs"));
         let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
-        Ok(ChatTools { before: None, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, search_home: None, plugins, cwd: None })
+        Ok(ChatTools { before: None, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, search_home: None, notes: Vec::new(), local: false, web_shown: false, plugins, cwd: None })
     }
 
     pub fn search_home(&mut self, home: Option<PathBuf>) {
         self.search_home = home;
+    }
+
+    /// Notes and lessons `find` may also search, already without what this route must not see.
+    pub fn set_notes(&mut self, notes: Vec<crate::retrieve::Doc>, local: bool) {
+        (self.notes, self.local) = (notes, local);
+    }
+
+    /// Bribey's settings folder.
+    pub(crate) fn home(&self) -> Option<PathBuf> {
+        self.outputs.as_ref()?.parent().map(Path::to_path_buf)
+    }
+
+    /// Keeps passages a web search or page gave as an answer, for later questions in this project. Call it with what
+    /// the model was shown, not with whole pages.
+    pub fn keep_web(&self, url: &url::Url, title: &str, passages: &[String]) {
+        if let Some(home) = self.home() {
+            crate::retrieve::keep_web(&home, &self.root(), url, title, passages, self.local, crate::retrieve::now());
+        }
+    }
+
+    /// Whether a result since the last call held kept web text, which is as untrusted as a fresh page.
+    pub fn took_web(&mut self) -> bool {
+        std::mem::take(&mut self.web_shown)
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -1246,6 +1274,9 @@ impl ChatTools {
             subagent: true,
             cwd: None,
             search_home: None,
+            notes: Vec::new(),
+            local: false,
+            web_shown: false,
             // Not in `READ_ONLY`, so a subagent could not call them.
             plugins: Default::default(),
         }

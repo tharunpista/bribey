@@ -11,7 +11,7 @@ const CONTENT_TIME: Duration = Duration::from_secs(1);
 const HOME_TIME: Duration = Duration::from_secs(2);
 const FILLER: [&str; 22] = ["a", "an", "the", "file", "files", "open", "find", "show", "me", "my", "of", "for", "to", "in", "on", "about", "with", "that", "is", "it", "please", "where"];
 /// Folders of the home search that hold no documents of the user's own.
-const SKIP: [&str; 8] = ["node_modules", "target", "cache", "Cache", "caches", "__pycache__", "venv", "snap"];
+pub(crate) const SKIP: [&str; 8] = ["node_modules", "target", "cache", "Cache", "caches", "__pycache__", "venv", "snap"];
 
 pub(crate) struct Hit {
     pub path: String,

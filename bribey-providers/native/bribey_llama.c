@@ -377,3 +377,80 @@ void bribey_free(void *hp) {
     free(h->state);
     free(h);
 }
+
+/* Text embeddings, apart from the chat model: another model, its own context, nothing shared but the backends. */
+typedef struct { struct llama_model *model; struct llama_context *ctx; } bribey_embed_h;
+
+/* A passage is a few hundred tokens; a longer input is cut here. */
+#define BRIBEY_EMBED_CTX 2048
+
+void bribey_embed_free(void *hp) {
+    bribey_embed_h *h = (bribey_embed_h *)hp;
+    if (!h) return;
+    llama_free(h->ctx);
+    llama_model_free(h->model);
+    free(h);
+}
+
+/* `gpu`: only on the GPU, and only with room for twice the weights and 1 GiB more, so it never crowds a chat model. */
+void *bribey_embed_load(const char *path, int gpu, char *err, int errlen) {
+    static ggml_backend_dev_t no_device[1] = { NULL };
+    bribey_backend_init();
+    struct llama_model_params mp = llama_model_default_params();
+    if (gpu) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        size_t free_mem = 0, total = 0;
+        FILE *f = dev ? fopen(path, "rb") : NULL;
+        long size = f && fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        if (f) fclose(f);
+        if (dev) ggml_backend_dev_memory(dev, &free_mem, &total);
+        if (size <= 0 || free_mem < 2 * (size_t)size + (1u << 30)) { set_err(err, errlen, "no room on the GPU"); return NULL; }
+        mp.n_gpu_layers = 999;
+    } else {
+        mp.n_gpu_layers = 0;
+        mp.devices = no_device;
+    }
+    bribey_embed_h *h = calloc(1, sizeof *h);
+    if (!h) { set_err(err, errlen, "out of memory"); return NULL; }
+    h->model = llama_model_load_from_file(path, mp);
+    if (!h->model) { free(h); set_err(err, errlen, "llama.cpp could not load the embedding model"); return NULL; }
+    struct llama_context_params cp = llama_context_default_params();
+    /* The pooling type stays the model file's own. Pooling needs the whole input in one physical batch. */
+    cp.embeddings = true;
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = BRIBEY_EMBED_CTX;
+    cp.offload_kqv = cp.op_offload = gpu != 0;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    cp.n_threads = cp.n_threads_batch = cpus > 16 ? 8 : cpus > 1 ? (int)(cpus / 2) : 1;
+    h->ctx = llama_init_from_model(h->model, cp);
+    if (!h->ctx || llama_pooling_type(h->ctx) == LLAMA_POOLING_TYPE_NONE) {
+        if (h->ctx) llama_free(h->ctx);
+        llama_model_free(h->model);
+        free(h);
+        set_err(err, errlen, "this model file does not give one vector per text");
+        return NULL;
+    }
+    return h;
+}
+
+/* The first `dim` numbers of the vector of `text`. Returns 0 on success. */
+int bribey_embed(void *hp, const char *text, float *out, int dim) {
+    bribey_embed_h *h = (bribey_embed_h *)hp;
+    const struct llama_vocab *vocab = llama_model_get_vocab(h->model);
+    if (dim > llama_model_n_embd_out(h->model)) return 1;
+    int len = (int)strlen(text), cap = len + 8;
+    llama_token *toks = malloc(sizeof *toks * (size_t)cap);
+    if (!toks) return 1;
+    /* File text is never read as special tokens. */
+    int n = llama_tokenize(vocab, text, len, toks, cap, true, false);
+    if (n > BRIBEY_EMBED_CTX) n = BRIBEY_EMBED_CTX;
+    int rc = 1;
+    if (n > 0) {
+        llama_memory_clear(llama_get_memory(h->ctx), true);
+        if (llama_decode(h->ctx, llama_batch_get_one(toks, n)) == 0) {
+            const float *v = llama_get_embeddings_seq(h->ctx, 0);
+            if (v) { memcpy(out, v, sizeof *out * (size_t)dim); rc = 0; }
+        }
+    }
+    free(toks);
+    return rc;
+}

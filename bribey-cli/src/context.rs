@@ -50,7 +50,7 @@ pub(crate) fn intro(p: &Profile, dir: &Path, user_home: Option<&Path>, bribey_ho
         "Today is {}. What you learned in training is older than that. For anything that changes (versions, prices, news, \
          who holds a role, what exists now) look it up with the web tool before answering, put the current year in the \
          search, and say the date of the source. If you cannot look it up, say your answer may be out of date.",
-        crate::learned::date(now)
+        bribey_harness::retrieve::date(now)
     );
     format!("{INSTRUCTIONS}\n\nSlash commands:{}\n{today}\n{RULES}\n{user}{project}{memory}{past}", commands())
 }
