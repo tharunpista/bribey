@@ -84,6 +84,16 @@ CL = `openclaw/src/agents`.
 - **Write** (`OC/plugin/write.ts`, `CL/sessions/tools/write.ts`): create or overwrite with parents, and send
   the model to edit for partial changes. We keep the `overwrite` flag and its question.
 
+## open, desktop, browser as built
+
+- **open**: address, path, then apps by exact name or id, by kind (the user's default browser, editor...), by words;
+  settings panels; then files by name in the home folder. A running app is raised instead of started again.
+  Chromium and Electron apps are started with `--force-renderer-accessibility`.
+- **desktop**: (a) AT-SPI controls, (b) the program's GTK actions and media player methods, numbered in the same list,
+  (c) a picture of the one window and clicks or keys at a place in it. The X server is held from the focus check to the
+  last key, so they cannot land elsewhere. Needs X11 or Xwayland for (c) and for key combinations.
+- **browser**: one tool, two browsers that are never mixed: headless for the project and localhost, visible for the web.
+
 Not done in this step: the coding run still uses the old tools; `git_status`, `git_diff` and `run_check`
 stay separate (plan mode, `ask` and subagents have no shell).
 

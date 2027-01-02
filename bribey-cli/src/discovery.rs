@@ -6,41 +6,11 @@ use std::collections::{BTreeSet, HashSet};
 
 /// Tools whose schema is sent only once a turn asks for them: name, the words that ask, what `tool_search` says of it.
 /// Every other tool is always sent.
-pub(super) const DEFERRED: [(&str, &str, &str); 19] = [
+pub(super) const DEFERRED: [(&str, &str, &str); 11] = [
     (
         "web_read",
         "web internet online search url http https latest news docs website",
         "search and read the web: relevant passages with address and date",
-    ),
-    (
-        "browser_open",
-        "browser page webpage html game screenshot render",
-        "open a local page in a headless browser",
-    ),
-    (
-        "browser_text",
-        "browser page webpage html game screenshot render",
-        "visible text of the open page",
-    ),
-    (
-        "browser_screenshot",
-        "browser page webpage html game screenshot render",
-        "save a picture of the open page",
-    ),
-    (
-        "browser_key",
-        "browser page webpage html game screenshot render",
-        "press a key on the open page",
-    ),
-    (
-        "browser_eval",
-        "browser page webpage html game screenshot render",
-        "read a value from the open page",
-    ),
-    (
-        "browser_inspect",
-        "browser page webpage html game screenshot render console error",
-        "errors, failed requests and canvas of the open page",
     ),
     ("enter_plan_mode", "plan", "plan before changing anything"),
     (
@@ -49,19 +19,9 @@ pub(super) const DEFERRED: [(&str, &str, &str); 19] = [
         "a read-only subagent for research",
     ),
     (
-        "open",
-        "open launch start app application browser program website file folder",
-        "open an app, web address, file or folder",
-    ),
-    (
-        "desktop",
-        "desktop window windows app application screen click press button open launch",
-        "read and operate the windows of any app",
-    ),
-    (
-        "browser_web",
-        "browser website site web online page internet url http https www com click login form",
-        "use any website in a visible browser",
+        "browser",
+        "browser website site web online page webpage html game render screenshot console url http https www com login form",
+        "read a page in a real browser, or check one you built",
     ),
     (
         "web_search",

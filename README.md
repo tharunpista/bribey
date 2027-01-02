@@ -141,13 +141,13 @@ Agents can use `glob` with `{"pattern":"*","focus":"login form"}` to rank matchi
 
 Esc cancels the current answer or a running check.
 
-The model opens apps, web addresses, files and folders with `open`, reads and operates app windows with `desktop` (Linux, through accessibility), and uses websites with `browser_web`, a visible browser with its own profile in Bribey's settings folder. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, and for controls such as Send, Pay or Delete.
+The model opens apps, settings panels, web addresses, files and folders with `open` (an app that is already open is brought to the front), operates the windows of any program with `desktop` (Linux), and reads websites or checks a page it built with `browser`, which has its own profile in Bribey's settings folder. `desktop` uses a program's accessibility controls and its own D-Bus commands. Key combinations, and clicks at a place in a screenshot for programs without controls, need an X11 session (or Xwayland) and are sent only while that window has the keyboard; the screenshot needs a model that takes images. Password dialogs, administrator programs and terminals are never operated. All three work outside the command sandbox and are off in plan mode. In dont-ask mode they run without a question, except to start that browser, to open files that can run code, for controls such as Send, Pay or Delete, and for keys and clicks whose meaning is not known.
 
 ## Tools the model can call
 
 Shared by chat and coding runs (the names are the same in both):
 
-`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
+`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `open`, `desktop`, `browser`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
 
 Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
 

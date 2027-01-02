@@ -35,7 +35,11 @@ globalThis.bribey = (() => {
         if (list.length >= max) { more = true; break; }
         list.push(el);
       }
-      return {title: document.title, text: (document.body?.innerText || '').slice(0, 4000), controls: list.map(control), more};
+      return {title: document.title, controls: list.map(control), more};
+    },
+    text: (from, max) => {
+      const all = document.body?.innerText || '';
+      return {text: all.slice(from, from + max), total: all.length};
     },
     act: (i, action, text) => {
       const el = list[i];

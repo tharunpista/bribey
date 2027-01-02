@@ -171,9 +171,6 @@ pub fn registry() -> Vec<ToolSpec> {
         spec("finish", bribey_core::kernel::FINISH_DESCRIPTION, bribey_core::kernel::finish_schema()["properties"].clone(), &[]),
         spec("ask_user", "Ask the user one question instead of guessing; the answer comes from the user. question: at most 300 characters. choices: optional, at most 4 of at most 80 characters.", json!({"question": text, "choices": {"type": "array", "items": {"type": "string"}}}), &["question"]),
         spec("todo", "Your task list for multi-step work. Each call replaces the whole list. items: [{text, status: pending|doing|done}].", json!({"items": {"type": "array", "items": {"type": "object", "properties": {"text": text, "status": {"type": "string", "enum": ["pending", "doing", "done"]}}, "required": ["text", "status"]}}}), &["items"]),
-        spec("open", "Open something on the user's computer with its default program. target: words from an installed app's name, an https:// address (in the user's own browser; to use a website yourself take browser_web), or a file or folder path. If several apps match you get the list.", json!({"target": text}), &["target"]),
-        crate::desktop::spec(),
-        crate::browser::web_spec(),
         spec("enter_plan_mode", "Plan first: only read tools until the user lets you leave. plan: short, at most 4000 bytes.", json!({"plan": text}), &["plan"]),
         spec("exit_plan_mode", "Ask the user to leave plan mode. Give your plan first; call this only when the user wants it carried out.", json!({}), &[]),
         spec("task", "Give a read-only subagent one research job; returns only its answer. It sees nothing but prompt. max_steps: 1 to 12.", json!({"prompt": text, "max_steps": int}), &["prompt"]),
@@ -181,7 +178,10 @@ pub fn registry() -> Vec<ToolSpec> {
 }
 
 /// Names that were replaced, each with the one to use now.
-pub const RENAMED: [(&str, &str); 4] = [("search", "grep"), ("create_file", "write"), ("list_dir", "list"), ("open_app", "open")];
+pub const RENAMED: [(&str, &str); 11] = [
+    ("search", "grep"), ("create_file", "write"), ("list_dir", "list"), ("open_app", "open"), ("browser_web", "browser"), ("browser_open", "browser"), ("browser_text", "browser"),
+    ("browser_screenshot", "browser"), ("browser_key", "browser"), ("browser_eval", "browser"), ("browser_inspect", "browser"),
+];
 
 /// Why a call by this name cannot run here; None when the context has the tool.
 pub fn refusal(name: &str, context: Context) -> Option<String> {
@@ -191,7 +191,7 @@ pub fn refusal(name: &str, context: Context) -> Option<String> {
     match (context, name) {
         (Context::Chat, "finish") => Some(format!("{name} is only available in a coding run")),
         // A command could read the task's protected files in the staged copy.
-        (Context::Task, "shell" | "shell_output" | "shell_stop" | "fetch" | "web_search" | "web_read" | "open" | "desktop" | "browser_web") => Some(format!("{name} is not available in a coding run")),
+        (Context::Task, "shell" | "shell_output" | "shell_stop" | "fetch" | "web_search" | "web_read" | "open" | "desktop" | "browser") => Some(format!("{name} is not available in a coding run")),
         (Context::Task, "enter_plan_mode" | "exit_plan_mode" | "task") => Some(format!("{name} is not available in a coding run")),
         _ => None,
     }
@@ -1042,7 +1042,7 @@ pub fn default_tools(env: Shared) -> Vec<Box<dyn Tool>> {
         Box::new(TodoTool),
         Box::new(AskUserTool(None)),
     ];
-    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search", "web_read", "open", "desktop", "browser_web", "enter_plan_mode", "exit_plan_mode", "task"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
+    for name in ["shell", "shell_output", "shell_stop", "fetch", "web_search", "web_read", "open", "desktop", "browser", "enter_plan_mode", "exit_plan_mode", "task"].into_iter().chain(RENAMED.map(|(old, _)| old)) {
         tools.push(Box::new(Refused(name)));
     }
     tools
@@ -1061,7 +1061,7 @@ pub struct ChatTools {
     /// Most shell output returned whole.
     pub(crate) max_shell: usize,
     /// Where long shell output is saved.
-    outputs: Option<PathBuf>,
+    pub(crate) outputs: Option<PathBuf>,
     /// Why there is no check to run.
     no_check: String,
     /// A subagent's tools: read only, whatever the mode says.
@@ -1358,7 +1358,7 @@ impl ChatTools {
 
     /// `specs` plus the tools of the trusted plugins.
     pub fn all_specs(&self) -> Vec<ToolSpec> {
-        Self::specs().into_iter().chain(crate::browser::specs()).chain(self.plugins.tools().map(|t| t.spec.clone())).collect()
+        Self::specs().into_iter().chain(self.plugins.tools().map(|t| t.spec.clone())).collect()
     }
 
     fn plugin(&self, name: &str) -> Option<PluginTool> {
@@ -1625,9 +1625,6 @@ impl ChatTools {
             let _ = self.original_tests();
         }
         let out = self.call(name, args, approve, cancel);
-        if crate::browser::NAMES.contains(&name) {
-            crate::browser::log(&self.env.borrow().root, name, args, &out);
-        }
         if !self.logged {
             let known = self.all_specs().iter().any(|s| s.name == name);
             let (action, target, why) = if known { (name, "", "bad arguments") } else { ("unknown", name, "no such tool") };
@@ -1933,12 +1930,6 @@ impl ChatTools {
                 self.permit(Action::Web, url.as_str(), Risk::Transfer, &format!("fetch {url}?"), approve, cancel)?;
                 fetch(&url)
             }
-            "open" => self.open(arg(args, "target")?.trim(), approve, cancel),
-            "desktop" | "browser_web" => {
-                let home = self.outputs.as_ref().and_then(|o| o.parent());
-                let mut ask = Asker { policy: &self.policy, logged: &mut self.logged, approve, cancel };
-                if name == "desktop" { crate::desktop::call(&mut ask, args, cancel) } else { crate::browser::web(&mut ask, home, args) }
-            }
             "web_read" => {
                 self.logged = true;
                 crate::web_read::run(&self.policy, args, approve, cancel, &fetch)
@@ -1946,10 +1937,6 @@ impl ChatTools {
             "web_search" => {
                 self.logged = true;
                 crate::search::run(&self.policy, args, approve, cancel)
-            }
-            other if crate::browser::NAMES.contains(&other) => {
-                let vision = self.env.borrow().vision;
-                crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), vision, other, args, approve, cancel)
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -3202,6 +3189,3 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 }
-
-#[path = "navigation.rs"]
-mod navigation;

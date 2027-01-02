@@ -447,7 +447,7 @@ fn converse_within(
                     (ui.note)(&format!("plan mode on; /mode leaves it. The plan:\n{}", tools::visible_text(args["plan"].as_str().unwrap_or(""))));
                 }
             }
-            fetched |= matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser_web" | "desktop") && result.is_ok();
+            fetched |= matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser" | "desktop") && result.is_ok();
             match tools::todo(&args) {
                 // From the arguments: the result may be cut for a small model.
                 Ok(list) if name == "todo" && result.is_ok() => {
@@ -464,7 +464,7 @@ fn converse_within(
                 _ => (ui.note)(&line(&name, &args, result.as_ref().err())),
             }
             // The user is told where it is; the model gets it only by reading it.
-            if let (true, Ok(out)) = (name == "browser_screenshot", &result) {
+            if let (true, Ok(out)) = (name == "browser" && args["action"] == "screenshot", &result) {
                 (ui.note)(&format!("screenshot for you: {}", serde_json::from_str::<Value>(out).ok().and_then(|v| v["path"].as_str().map(String::from)).unwrap_or_default()));
             }
             let result = match result {
@@ -733,7 +733,7 @@ mod tests {
         for native in [true, false] {
             let calls = [
                 ("desktop", json!({"action": "windows"})),
-                ("browser_web", json!({"action": "open", "url": "https://example.com"})),
+                ("browser", json!({"action": "open", "url": "https://example.com"})),
                 ("open", json!({"target": "https://example.com"})),
                 ("desktop", json!({"action": "click", "control": 1})),
                 done(),

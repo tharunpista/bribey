@@ -64,15 +64,15 @@ fn saved(out: &str) -> &Path {
 }
 
 #[test]
-fn the_chat_offers_the_six_and_not_the_names_they_replaced() {
+fn the_chat_offers_the_nine_and_not_the_names_they_replaced() {
     let names: Vec<String> = ChatTools::specs().into_iter().map(|s| s.name).collect();
-    assert_eq!(names[..6], ["read", "find", "grep", "edit", "write", "shell"]);
-    for gone in ["list", "glob", "multi_edit", "shell_output", "shell_stop"] {
+    assert_eq!(names[..9], ["read", "find", "grep", "edit", "write", "shell", "open", "desktop", "browser"]);
+    for gone in ["list", "glob", "multi_edit", "shell_output", "shell_stop", "browser_web", "browser_open"] {
         assert!(!names.iter().any(|n| n == gone), "{gone}");
     }
     let mut p = project("plan", "");
     p.tools.set_mode(Mode::Plan);
-    for (name, may) in [("read", true), ("find", true), ("grep", true), ("glob", true), ("list", true), ("edit", false), ("write", false), ("shell", false)] {
+    for (name, may) in [("read", true), ("find", true), ("grep", true), ("glob", true), ("list", true), ("edit", false), ("write", false), ("shell", false), ("open", false), ("desktop", false), ("browser", false)] {
         assert_eq!(p.tools.allows(name), may, "{name}");
     }
 }

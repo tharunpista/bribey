@@ -87,14 +87,14 @@ pub fn read(path: &str, bytes: &[u8], vision: bool) -> Result<String, String> {
     let colours = pixels.as_deref().map(dominant);
     let facts = json!({"width": width, "height": height, "dominant_colours": colours});
     if !vision {
-        return fail("IMAGE_NOT_SUPPORTED", "this model cannot see images; use width, height, dominant_colours, or browser_inspect for a page", facts);
+        return fail("IMAGE_NOT_SUPPORTED", "this model cannot see images; use width, height, dominant_colours, or browser with action inspect for a page", facts);
     }
     let mut sent = bytes.to_vec();
     if sent.len() > MAX_BYTES || width.max(height) > MAX_SIDE {
         let Some(pixels) = pixels else {
             return fail("IMAGE_TOO_LARGE", "save a PNG, or an image under 1 MB, and read that", facts);
         };
-        sent = shrink(&pixels, width, height);
+        sent = shrink(&pixels, width, height, 2, MAX_SIDE).0;
     }
     let mut out = facts;
     out["image_id"] = json!(attach(media_type, &sent));
@@ -241,10 +241,9 @@ fn dominant(rgba: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// A smaller PNG, by averaging blocks, until it fits the limits.
-fn shrink(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+/// A PNG with sides 1/factor as long, by averaging blocks, and that factor: the first one from `factor` on that fits the limits.
+pub fn shrink(rgba: &[u8], width: u32, height: u32, mut factor: usize, max_side: u32) -> (Vec<u8>, usize) {
     let (w, h) = (width as usize, height as usize);
-    let mut factor = 2;
     loop {
         let (nw, nh) = (w.div_ceil(factor), h.div_ceil(factor));
         let mut out = Vec::with_capacity(nw * nh * 4);
@@ -263,8 +262,8 @@ fn shrink(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
             }
         }
         let png = encode_png(&out, nw as u32, nh as u32);
-        if (png.len() <= MAX_BYTES && nw.max(nh) <= MAX_SIDE as usize) || nw.max(nh) == 1 {
-            return png;
+        if (png.len() <= MAX_BYTES && nw.max(nh) <= max_side as usize) || nw.max(nh) == 1 {
+            return (png, factor);
         }
         factor += 1;
     }
