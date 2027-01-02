@@ -511,7 +511,7 @@ mod tests {
                 let one = Instant::now();
                 let (by_words, by_meaning, _) = rank(question);
                 slowest = slowest.max(one.elapsed());
-                let places = [&by_words, &by_meaning, &fuse(&by_words, &by_meaning)].map(|r| r.iter().position(|i| right(i)).map(|p| p + 1));
+                let places = [&by_words, &by_meaning, &fuse(&by_words, &by_meaning)].map(|r| r.iter().position(&right).map(|p| p + 1));
                 for (n, place) in places.iter().enumerate() {
                     at5[n] += usize::from(place.is_some_and(|p| p <= HITS));
                     at1[n] += usize::from(place == &Some(1));

@@ -74,6 +74,7 @@ pub struct Answer {
 /// `n_gpu_layers` below zero fits the model to free VRAM. Setting `cancel` stops loading, prompt reading or generation
 /// with a "cancelled" error; `timeout` (loading included) with a timeout error.
 #[cfg(bribey_direct_llama)]
+#[allow(clippy::too_many_arguments)]
 pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)], max_tokens: i32, thinking: bool, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Answer, ModelError> {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int};
@@ -158,6 +159,7 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
 }
 
 #[cfg(not(bribey_direct_llama))]
+#[allow(clippy::too_many_arguments)]
 pub fn chat(_path: &str, _n_gpu_layers: i32, _n_ctx: i32, _messages: &[(&str, &str)], _max_tokens: i32, _thinking: bool, _timeout: Duration, _cancel: Option<&AtomicBool>) -> Result<Answer, ModelError> {
     Err(ModelError::other("this build has no in-process local runtime (llama.cpp was not found when Bribey was built)"))
 }

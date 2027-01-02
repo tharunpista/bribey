@@ -629,10 +629,8 @@ fn claude_stream(out: &str) -> (Option<Value>, Vec<ToolCall>) {
             for block in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                 // One message can arrive as several events; a later message is the CLI's model trying again.
                 let id = v["message"]["id"].to_string();
-                if *first.get_or_insert_with(|| id.clone()) == id {
-                    if let Some(name) = block["name"].as_str() {
-                        calls.push(ToolCall { name: name.to_string(), args: block["input"].clone() });
-                    }
+                if *first.get_or_insert_with(|| id.clone()) == id && let Some(name) = block["name"].as_str() {
+                    calls.push(ToolCall { name: name.to_string(), args: block["input"].clone() });
                 }
             }
         } else if v["type"] == "result" || v["result"].is_string() {
@@ -759,6 +757,7 @@ fn empty_dir() -> std::io::Result<std::path::PathBuf> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         std::env::temp_dir().join(format!("bribey-cli-{}-{nanos:x}", std::process::id()))
     });
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1305,7 +1304,7 @@ fn tagged_reply(text: String, tools: &[ToolSpec]) -> (String, Vec<ToolCall>) {
         return (text, Vec::new());
     }
     let answer = text.rsplit_once("</think>").map_or(text.as_str(), |t| t.1);
-    let found = answer.find("<tool_call>").filter(|&at| answer[..at].matches("```").count() % 2 == 0);
+    let found = answer.find("<tool_call>").filter(|&at| answer[..at].matches("```").count().is_multiple_of(2));
     match found.and_then(|at| Some((answer[..at].trim().to_string(), bribey_core::protocol::tagged_calls(&answer[at..], tools)?))) {
         Some(split) => split,
         None => (text, Vec::new()),

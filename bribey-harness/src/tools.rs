@@ -984,9 +984,9 @@ pub const SHELL_BYTES: usize = 16 * 1024;
 /// Room for the exit line and the marker around shell output.
 pub const SHELL_FRAME: usize = 450;
 const CHECK_LINES: usize = 40;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const SHELL_HEAD: usize = 2048;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const SHELL_TAIL: usize = 4096;
 const MAX_HITS: usize = 50;
 const MAX_GREP_BYTES: u64 = 1024 * 1024;

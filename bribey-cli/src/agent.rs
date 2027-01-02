@@ -161,11 +161,10 @@ fn converse_within(
     task_steps: Option<u32>,
     ask_only: bool,
 ) -> Asked {
-    if matches!(profile.wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli) {
-        if let Some(home) = permission::home() {
+    if matches!(profile.wire, Wire::ClaudeCli | Wire::CodexCli | Wire::GenericCli)
+        && let Some(home) = permission::home() {
             permission::route_audit(&home, &profile.name);
         }
-    }
     let max_steps = task_steps.unwrap_or(MAX_STEPS);
     let mut specs = tools.as_deref().map_or_else(Vec::new, ChatTools::all_specs);
     specs.extend(notebook.map(|_| memory::spec()));
@@ -521,11 +520,10 @@ fn converse_within(
     });
     summary.todo = plan;
     summary.work = work;
-    if let (Some(found), Some(home), Some(root), None) = (&tracker.found, notebook, &root, task_steps) {
-        if let Some(said) = learned::procedure(home, root, question, found, local, &mut *ui.approve) {
+    if let (Some(found), Some(home), Some(root), None) = (&tracker.found, notebook, &root, task_steps)
+        && let Some(said) = learned::procedure(home, root, question, found, local, &mut *ui.approve) {
             (ui.note)(&said);
         }
-    }
     asked
 }
 
@@ -1058,7 +1056,7 @@ mod tests {
     #[cfg_attr(not(target_os = "linux"), ignore = "needs the Linux sandbox")]
     fn a_command_that_keeps_failing_ends_the_turn_unless_something_changed() {
         let check = ("shell", json!({"command": "grep -q gamma src/a.rs"}));
-        let r = run("fails", true, "", Say::Yes, &[check.clone()]);
+        let r = run("fails", true, "", Say::Yes, std::slice::from_ref(&check));
         assert!(r.answer().contains("repeated failure: shell") && r.model.seen.len() == 3, "{}", r.answer());
         assert!(r.last_result().starts_with("This same call has now failed twice"), "{}", r.last_result());
         let edit = |old: &str, new: &str| ("edit", json!({"path": "src/a.rs", "old": old, "new": new}));
@@ -1178,7 +1176,7 @@ mod tests {
     fn a_claim_with_no_tool_behind_it_is_sent_back_and_never_shown_as_done() {
         let claim = ("answer", json!("The file `a.txt` has been created."));
         for native in [true, false] {
-            let r = run(if native { "claim" } else { "claim-text" }, native, "", Say::No, &[claim.clone()]);
+            let r = run(if native { "claim" } else { "claim-text" }, native, "", Say::No, std::slice::from_ref(&claim));
             assert_eq!(r.model.seen.len(), 2);
             assert!(r.answer().ends_with("[not done: no tool ran in this turn, so nothing was changed]"), "{}", r.answer());
         }

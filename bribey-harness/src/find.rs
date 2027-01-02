@@ -177,7 +177,7 @@ pub(crate) fn home(home: &Path, query: &str, may: &dyn Fn(&Path) -> bool, cancel
             }
         }
     }
-    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    found.sort_by_key(|f| std::cmp::Reverse((f.0, f.1)));
     let shown = home.to_string_lossy().replace('\\', "/");
     found.into_iter().take(HITS).map(|(_, _, path)| format!("{}/{path}", shown.trim_end_matches('/'))).collect()
 }

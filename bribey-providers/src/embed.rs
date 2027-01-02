@@ -6,6 +6,7 @@ use std::path::PathBuf;
 /// The model is trained to be cut to 768, 512, 256 or 128 numbers.
 pub const DIM: usize = 256;
 /// From this many texts on, the GPU is tried. It is freed after the batch.
+#[cfg(bribey_direct_llama)]
 const BULK: usize = 32;
 
 /// `BRIBEY_EMBED_MODEL`, else EmbeddingGemma 2 in the Hugging Face cache.
@@ -80,8 +81,8 @@ pub fn embed(texts: &[String], stop: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>,
         Ok(out)
     };
     let mut on_cpu = ON_CPU.lock().map_err(|_| "embedding lock poisoned")?;
-    if texts.len() >= BULK {
-        if let Ok(h) = load(true) {
+    if texts.len() >= BULK
+        && let Ok(h) = load(true) {
             let done = run(h);
             // SAFETY: loaded above and used nowhere else. Kept past exit it would abort the CUDA backend.
             unsafe { ffi::bribey_embed_free(h) };
@@ -89,7 +90,6 @@ pub fn embed(texts: &[String], stop: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>,
                 return done;
             }
         }
-    }
     if *on_cpu == 0 {
         *on_cpu = load(false)? as usize;
     }
@@ -110,9 +110,9 @@ mod tests {
     #[ignore = "loads the embedding model"]
     fn vectors_match_llama_server_on_both_devices() {
         let text = query("cheap plastic for printing");
-        let one = embed(&[text.clone()], &|| false).unwrap().remove(0);
+        let one = embed(std::slice::from_ref(&text), &|| false).unwrap().remove(0);
         let many = embed(&vec![text; BULK], &|| false).unwrap().remove(0);
-        let server = [-0.0021451034f32, -0.0449469313, 0.0166366864, -0.0010741581, -0.0293598119, -0.0172603112];
+        let server = [-0.0021451034f32, -0.044_946_93, 0.016_636_686, -0.0010741581, -0.029_359_812, -0.017_260_311];
         let scale = one[1] / server[1];
         assert!(one.iter().zip(server).all(|(a, b)| (a - b * scale).abs() < 0.003), "{:?}", &one[..6]);
         let same: f32 = one.iter().zip(&many).map(|(a, b)| a * b).sum();

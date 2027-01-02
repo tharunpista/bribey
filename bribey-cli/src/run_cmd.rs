@@ -253,11 +253,10 @@ pub(crate) fn execute(
     ask: Option<Ask>,
     checkpoint: Option<String>,
 ) -> Result<(TaskReport, Option<String>), String> {
-    if matches!(profile.wire, bribey_providers::Wire::ClaudeCli | bribey_providers::Wire::CodexCli | bribey_providers::Wire::GenericCli) {
-        if let Some(home) = bribey_harness::permission::home() {
+    if matches!(profile.wire, bribey_providers::Wire::ClaudeCli | bribey_providers::Wire::CodexCli | bribey_providers::Wire::GenericCli)
+        && let Some(home) = bribey_harness::permission::home() {
             bribey_harness::permission::route_audit(&home, &profile.name);
         }
-    }
     if args.require_sandbox && bribey_harness::verify::sandbox_mode() == "none" {
         return Err(format!("no OS sandbox is available on this {} host (needs Linux with Landlock ABI 3+ and seccomp, or macOS with sandbox-exec), and --require-sandbox was given", std::env::consts::OS));
     }
