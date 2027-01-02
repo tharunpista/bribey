@@ -6,7 +6,12 @@ use std::collections::{BTreeSet, HashSet};
 
 /// Tools whose schema is sent only once a turn asks for them: name, the words that ask, what `tool_search` says of it.
 /// Every other tool is always sent.
-pub(super) const DEFERRED: [(&str, &str, &str); 22] = [
+pub(super) const DEFERRED: [(&str, &str, &str); 23] = [
+    (
+        "deep_research",
+        "deep_research",
+        "check two related web questions and compare evidence",
+    ),
     (
         "web_read",
         "web internet online search url http https latest news docs website",
@@ -125,11 +130,100 @@ pub(super) fn activate(active: &mut BTreeSet<&'static str>, text: &str, keywords
     let words: HashSet<&str> = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .collect();
+    let intent = intent_text(&text);
+    let local = local_only(&intent);
     for (name, keys, _) in DEFERRED {
+        if keywords
+            && local
+            && matches!(name, "web_read" | "web_search" | "browser_web")
+            && !words.contains(name)
+        {
+            continue;
+        }
         if words.contains(name) || (keywords && keys.split(' ').any(|k| words.contains(k))) {
             active.insert(name);
         }
     }
+    if keywords {
+        let has = |phrase: &str| intent.contains(&format!(" {phrase} "));
+        let code = [
+            "function",
+            "codebase",
+            "repo",
+            "repository",
+            "bug",
+            "module",
+            "code",
+            "method",
+            "symbol",
+            "class",
+            "implementation",
+        ]
+        .iter()
+        .any(|w| has(w));
+        if [
+            "calls",
+            "call sites",
+            "invokes",
+            "trace the",
+            "codebase",
+            "called from",
+            "used by",
+        ]
+        .iter()
+        .any(|p| has(p))
+            || (code
+                && ["how", "trace", "investigate", "explain", "impact"]
+                    .iter()
+                    .any(|p| has(p)))
+        {
+            active.extend(["find_symbol", "find_references"]);
+        }
+        if deep(&intent) {
+            active.insert("deep_research");
+        }
+        if deep(&intent) || (!local && !code && (has("research") || has("investigate"))) {
+            active.extend(["web_search", "web_read", "task"]);
+        }
+        if !local && active.contains("web_search") {
+            active.insert("web_read");
+        }
+    }
+}
+
+pub(super) fn intent_text(text: &str) -> String {
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    format!(" {} ", words.join(" ").to_lowercase())
+}
+
+fn local_only(intent: &str) -> bool {
+    [
+        " offline ",
+        " no web ",
+        " without internet ",
+        " local only ",
+        " codebase ",
+        " repository ",
+        " repo ",
+        " local files ",
+    ]
+    .iter()
+    .any(|p| intent.contains(p))
+}
+
+pub(super) fn deep(intent: &str) -> bool {
+    [
+        " deep research ",
+        " deep search ",
+        " compare sources ",
+        " fact check ",
+    ]
+    .iter()
+    .any(|p| intent.contains(p))
+        && !local_only(intent)
 }
 
 pub(super) fn tool_search_spec(specs: &[ToolSpec]) -> ToolSpec {
@@ -141,10 +235,10 @@ pub(super) fn tool_search_spec(specs: &[ToolSpec]) -> ToolSpec {
     ToolSpec {
         name: "tool_search".into(),
         description: format!(
-            "Load a tool that is not loaded yet: returns its schema and offers it from the next step. Tools: {}.",
+            "Load by exact name or use query to discover matching tools. Returns schemas and offers them next step. Tools: {}.",
             list.join(", ")
         ),
-        schema: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        schema: json!({"type": "object", "properties": {"name": {"type": "string"}, "query": {"type": "string"}}}),
     }
 }
 
@@ -153,6 +247,48 @@ pub(super) fn tool_search(
     active: &mut BTreeSet<&'static str>,
     args: &Value,
 ) -> Result<String, String> {
+    if let Some(query) = args.get("query") {
+        if args.get("name").is_some() {
+            return Err("provide name or query, not both".into());
+        }
+        let query = query
+            .as_str()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or("query must be nonempty text")?;
+        let mut matches = BTreeSet::new();
+        activate(&mut matches, query, true);
+        let terms = intent_text(query);
+        let mut ranked = Vec::new();
+        for tool in specs.iter().filter(|s| s.name != "tool_search") {
+            let words = intent_text(&format!("{} {}", tool.name, tool.description));
+            let query_terms: BTreeSet<_> =
+                terms.split_whitespace().filter(|t| t.len() > 2).collect();
+            let matched = query_terms
+                .iter()
+                .filter(|t| words.split_whitespace().any(|w| w == **t))
+                .count();
+            let score = matched + 3 * usize::from(matches.contains(tool.name.as_str()));
+            if score > 0 {
+                ranked.push((std::cmp::Reverse(score), tool));
+            }
+        }
+        ranked.sort_by_key(|r| r.0);
+        if ranked.is_empty() {
+            return Err("no matching tools in this mode".into());
+        }
+        let best = ranked[0].0.0;
+        let found: Vec<_> = ranked
+            .into_iter()
+            .filter(|(score, _)| score.0 >= best.saturating_sub(1))
+            .take(3)
+            .map(|(_, s)| {
+                activate(active, &s.name, false);
+                json!({"name": s.name, "description": s.description, "parameters": s.schema})
+            })
+            .collect();
+        return Ok(json!(found).to_string());
+    }
     let name = args["name"]
         .as_str()
         .ok_or("missing string argument 'name'")?;
@@ -194,4 +330,66 @@ pub(super) fn for_step(
 ) -> Vec<ToolSpec> {
     let allowed = visible(specs.to_vec(), tools);
     offered(&allowed, active)
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn code_relationship_requests_offer_both_navigation_tools() {
+        let mut active = BTreeSet::new();
+        activate(&mut active, "Who calls this function?", true);
+        assert!(active.contains("find_symbol"));
+        assert!(active.contains("find_references"));
+    }
+
+    #[test]
+    fn local_research_does_not_request_network_tools() {
+        let mut active = BTreeSet::new();
+        activate(&mut active, "Deep-search the codebase offline", true);
+        assert!(active.contains("find_references"));
+        assert!(!active.contains("web_read") && !active.contains("web_search"));
+    }
+
+    #[test]
+    fn research_requests_offer_search_and_read_together() {
+        let mut active = BTreeSet::new();
+        activate(&mut active, "Investigate and compare sources", true);
+        assert!(active.contains("web_search"));
+        assert!(active.contains("web_read"));
+    }
+
+    #[test]
+    fn tool_search_routes_delegation_to_task_and_filters_mode() {
+        let specs = vec![
+            ToolSpec {
+                name: "task".into(),
+                description: "read-only subagent for research".into(),
+                schema: json!({"type":"object"}),
+            },
+            ToolSpec {
+                name: "read".into(),
+                description: "read file".into(),
+                schema: json!({"type":"object"}),
+            },
+        ];
+        let mut active = BTreeSet::new();
+        let out: Value = serde_json::from_str(
+            &tool_search(
+                &specs,
+                &mut active,
+                &json!({"query":"delegate a read only subagent"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            out.as_array().unwrap().iter().any(|v| v["name"] == "task"),
+            "{out}"
+        );
+        assert!(active.contains("task"));
+        let mut active = BTreeSet::new();
+        assert!(tool_search(&specs, &mut active, &json!({"query":"web search"})).is_err());
+    }
 }

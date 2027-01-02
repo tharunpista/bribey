@@ -68,11 +68,66 @@ fn config_path() -> Option<std::path::PathBuf> {
     bribey_providers::catalog::user_path()
 }
 
+// Explicit offline mode. A missing or invalid archive must never trigger a network request.
+pub(crate) fn offline() -> bool {
+    std::env::var_os("BRIBEY_WEB_ARCHIVE").is_some()
+}
+
+pub(crate) fn archive() -> Result<Vec<Value>, String> {
+    let path = std::env::var_os("BRIBEY_WEB_ARCHIVE").ok_or("no archive selected")?;
+    let mut data = Vec::new();
+    if !std::path::Path::new(&path).is_file() { return Err("archive must be a regular file".into()); }
+    let file = std::fs::File::open(path).map_err(|_| "cannot open BRIBEY_WEB_ARCHIVE")?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) { return Err("archive must be a regular file".into()); }
+    file.take(8_388_609).read_to_end(&mut data).map_err(|_| "archive read failed")?;
+    if data.len() > 8_388_608 { return Err("archive exceeds 8 MiB".into()); }
+    let mut pages: Vec<Value> = serde_json::from_slice(&data).map_err(|_| "expected a JSON array of archived pages")?;
+    if pages.is_empty() { return Err("empty archive".into()); }
+    for page in &mut pages {
+        let mut url = page["url"].as_str().and_then(|u| url::Url::parse(u).ok())
+            .filter(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
+            .ok_or("archive needs HTTPS URLs without credentials")?;
+        url.set_fragment(None);
+        page["url"] = json!(url.as_str());
+        if !page["content"].is_string() { return Err("archive page needs content".into()); }
+    }
+    Ok(pages)
+}
+
+pub fn status() -> Result<String, String> {
+    if offline() { return archive().map(|pages| format!("offline archive, {} pages", pages.len())); }
+    let endpoint = load(config_path().as_deref())?.ok_or(NOT_SET)?;
+    if endpoint.key_env.as_ref().is_some_and(|key| !bribey_providers::keys::usable(key)) {
+        return Err("search key unavailable in this process".into());
+    }
+    Ok("HTTPS endpoint configured, connectivity unchecked".into())
+}
+
+fn archived_results(query: &str, max: usize) -> Result<String, String> {
+    let words: std::collections::BTreeSet<_> = query.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 1).map(str::to_owned).collect();
+    let mut hits = Vec::new();
+    for mut page in archive()? {
+        let body = page["content"].take();
+        let text = body.as_str().unwrap_or_default();
+        let index = format!("{} {}", page["title"], text).to_lowercase();
+        let score = words.iter().filter(|w| index.contains(w.as_str())).count();
+        if score > 0 {
+            page["snippet"] = json!(text.chars().take(300).collect::<String>());
+            hits.push((std::cmp::Reverse(score), page));
+        }
+    }
+    hits.sort_by_key(|v| v.0);
+    let results: Vec<_> = hits.into_iter().map(|(_, p)| p).collect();
+    let (out, _) = format_results(json!({"results":results}).to_string().as_bytes(), max, None)?;
+    Ok(format!("Offline archive (untrusted, freshness unknown)\n{out}"))
+}
+
 /// The tool's entry for the registry; None, so not offered to the model, without a usable endpoint.
 pub fn spec() -> Option<ToolSpec> {
-    load(config_path().as_deref()).ok().flatten().map(|_| ToolSpec {
+    (offline() || load(config_path().as_deref()).ok().flatten().is_some()).then(|| ToolSpec {
         name: "web_search".into(),
-        description: "Search the web: title, address and snippet per result. max_results: 1 to 10, default 5.".into(),
+        description: if offline() { "Search saved pages only, no live network.".into() } else { "Search the web: title, address and snippet per result. max_results: 1 to 10, default 5.".into() },
         schema: json!({"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}),
     })
 }
@@ -80,6 +135,15 @@ pub fn spec() -> Option<ToolSpec> {
 /// One `web_search` call. Every path leaves an audit line; none holds the query or the key.
 /// `approve` is shown the query, so the caller passes it through the same text cleaning as other questions.
 pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+    if offline() {
+        let q = args["query"].as_str().map(str::trim).filter(|q| !q.is_empty() && q.chars().count() <= 500 && !q.chars().any(char::is_control)).ok_or("invalid search query")?;
+        let max = args.get("max_results").unwrap_or(&Value::Null);
+        let limit = if args.get("max_results").is_some() { max.as_u64().ok_or("invalid max_results")?.clamp(1,10) } else { 5 };
+        policy.permit(Action::Web, "offline-archive", "archive search", Risk::Transfer,
+            Some(Confirm { question: "send saved search snippets to the model?", approve, cancel }))?;
+        if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
+        return archived_results(q, limit as usize);
+    }
     run_at(config_path().as_deref(), policy, args, approve, cancel)
 }
 
@@ -98,6 +162,9 @@ fn run_at(
     let chars = query.chars().count();
     if chars == 0 || chars > MAX_QUERY_CHARS || query.chars().any(char::is_control) {
         return invalid(format!("query must be 1 to {MAX_QUERY_CHARS} characters on one line"));
+    }
+    if args.get("max_results").is_some_and(|v| !v.is_u64()) {
+        return invalid("max_results must be a nonnegative integer".into());
     }
     let max = args.get("max_results").and_then(Value::as_u64).unwrap_or(5).clamp(1, 10);
     let endpoint = match load(config) {
@@ -152,17 +219,27 @@ fn search(endpoint: &Endpoint, query: &str, max: usize) -> Result<(String, usize
     if body.len() as u64 > MAX_RESPONSE_BYTES {
         return Err("the search response is over 512 KB; refused".into());
     }
-    let parsed: Value = serde_json::from_slice(&body).map_err(|_| "the search response is not JSON")?;
+    format_results(&body, max, key.as_ref().map(|k| k.expose()))
+}
+
+fn format_results(body: &[u8], max: usize, key: Option<&str>) -> Result<(String, usize), String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "the search response is not JSON")?;
     let results = parsed.get("results").and_then(Value::as_array).ok_or("the search response has no results array")?;
     let mut out = String::new();
     let mut count = 0;
-    for result in results.iter().take(max) {
+    let mut seen = std::collections::HashSet::new();
+    for result in results {
+        if count >= max { break; }
+        if let Some(mut url) = result["url"].as_str().and_then(|u| url::Url::parse(u).ok()) {
+            url.set_fragment(None);
+            if !seen.insert(url) { continue; }
+        }
         let field = |names: &[&str]| {
             let text = names.iter().find_map(|n| result.get(*n).and_then(Value::as_str)).unwrap_or("");
             // One line each, so one result cannot pose as another.
             let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-            match &key {
-                Some(key) => text.replace(key.expose(), "[key]"),
+            match key {
+                Some(key) => text.replace(key, "[key]"),
                 None => text,
             }
         };
@@ -257,6 +334,15 @@ mod tests {
             let (log, out) = (self.log(), format!("{out:?}"));
             assert!(!log.contains(KEY) && !log.contains("zebra") && !out.contains(KEY), "{log}\n{out}");
         }
+    }
+
+    #[test]
+    fn duplicate_fragments_do_not_consume_search_slots() {
+        let body = json!({"results":[{"url":"https://example.org/a","title":KEY},
+            {"url":"https://example.org/a#part","title":"duplicate"},{"url":"https://example.org/b"}]});
+        let (text, count) = format_results(body.to_string().as_bytes(), 2, Some(KEY)).unwrap();
+        assert_eq!(count, 2);
+        assert!(text.contains("example.org/b") && !text.contains("duplicate") && !text.contains(KEY));
     }
 
     #[test]

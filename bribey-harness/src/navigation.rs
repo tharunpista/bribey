@@ -9,11 +9,24 @@ use std::{
 };
 
 impl ChatTools {
-    pub(super) fn open(&mut self, target: &str, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+    pub(super) fn open(
+        &mut self,
+        target: &str,
+        approve: &mut dyn FnMut(&str) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
         crate::desktop::no_secret(target)?;
         if target.contains("://") && !target.starts_with("file://") {
             let url = crate::browser::public_url(target)?;
-            return self.launch(Action::Web, "open", url.as_str(), url.as_str(), false, approve, cancel);
+            return self.launch(
+                Action::Web,
+                "open",
+                url.as_str(),
+                url.as_str(),
+                false,
+                approve,
+                cancel,
+            );
         }
         let root = self.env.borrow().root.clone();
         if let Some(path) = local_path(target, &root) {
@@ -21,20 +34,47 @@ impl ChatTools {
             let file = path.to_str().ok_or("the path is not valid text")?;
             // Shown in a window, a protected file could be read back with `desktop`.
             let guarded = match path.strip_prefix(&root) {
-                Ok(rel) if !self.policy.may_read(&rel.to_string_lossy()) => return Err("permission denied: this file may not be read, so it is not opened".into()),
+                Ok(rel) if !self.policy.may_read(&rel.to_string_lossy()) => {
+                    return Err(
+                        "permission denied: this file may not be read, so it is not opened".into(),
+                    )
+                }
                 Ok(_) => false,
                 Err(_) => crate::workspace::safe_rel(file.trim_start_matches('/')).is_err(),
             };
-            return self.launch(Action::App, "open", file, file, guarded || can_run(&path), approve, cancel);
+            return self.launch(
+                Action::App,
+                "open",
+                file,
+                file,
+                guarded || can_run(&path),
+                approve,
+                cancel,
+            );
         }
-        self.permit(Action::Search, target, Risk::Routine, "Search installed application names?", approve, cancel)?;
+        self.permit(
+            Action::Search,
+            target,
+            Risk::Routine,
+            "Search installed application names?",
+            approve,
+            cancel,
+        )?;
         let found = apps(target);
         // An exact name wins; otherwise a single match for every word of the request launches.
         let exact: Vec<_> = found
             .iter()
-            .filter(|(name, p)| name.eq_ignore_ascii_case(target) || p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(target)))
+            .filter(|(name, p)| {
+                name.eq_ignore_ascii_case(target)
+                    || p.file_stem()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(target))
+            })
             .collect();
-        let pick: Vec<_> = if exact.is_empty() { found.iter().collect() } else { exact };
+        let pick: Vec<_> = if exact.is_empty() {
+            found.iter().collect()
+        } else {
+            exact
+        };
         match pick.as_slice() {
             [] => Err(format!("No installed app, file or folder matches {target:?}. Give a full path, an https:// address or other words from the app's name.")),
             [(name, path)] => {
@@ -49,15 +89,35 @@ impl ChatTools {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch(&mut self, action: Action, verb: &str, target: &str, shown: &str, risky: bool, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool) -> Result<String, String> {
+    fn launch(
+        &mut self,
+        action: Action,
+        verb: &str,
+        target: &str,
+        shown: &str,
+        risky: bool,
+        approve: &mut dyn FnMut(&str) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
         use std::process::{Command, Stdio};
         if !cfg!(target_os = "linux") {
             return Err("open is not supported yet on this system (only Linux)".into());
         }
         let risk = if risky { Risk::Always } else { Risk::Outside };
         // `permit` cuts the query string of a URL from the log.
-        let logged = if action == Action::Web { target.to_string() } else { format!("open {shown}") };
-        self.permit(action, &logged, risk, &format!("Open outside the sandbox: {shown}?"), approve, cancel)?;
+        let logged = if action == Action::Web {
+            target.to_string()
+        } else {
+            format!("open {shown}")
+        };
+        self.permit(
+            action,
+            &logged,
+            risk,
+            &format!("Open outside the sandbox: {shown}?"),
+            approve,
+            cancel,
+        )?;
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
@@ -84,7 +144,9 @@ impl ChatTools {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
-        Ok(format!("The desktop was asked to open {shown}. Use desktop to see the window."))
+        Ok(format!(
+            "The desktop was asked to open {shown}. Use desktop to see the window."
+        ))
     }
 }
 
@@ -93,7 +155,10 @@ fn local_path(target: &str, root: &Path) -> Option<PathBuf> {
     if target.starts_with("file://") {
         return url::Url::parse(target).ok()?.to_file_path().ok();
     }
-    if let Some(rest) = target.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) {
+    if let Some(rest) = target
+        .strip_prefix('~')
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+    {
         return Some(bribey_providers::keys::user_home()?.join(rest.trim_start_matches('/')));
     }
     let path = root.join(target);
@@ -103,11 +168,34 @@ fn local_path(target: &str, root: &Path) -> Option<PathBuf> {
 /// Opening these runs, installs or scripts something, so it is confirmed in every mode.
 fn can_run(path: &Path) -> bool {
     const KINDS: [&str; 18] = [
-        "desktop", "sh", "run", "appimage", "jar", "exe", "msi", "bat", "deb", "rpm", "snap", "flatpak", "flatpakref", "flatpakrepo", "html", "htm", "xhtml", "svg",
+        "desktop",
+        "sh",
+        "run",
+        "appimage",
+        "jar",
+        "exe",
+        "msi",
+        "bat",
+        "deb",
+        "rpm",
+        "snap",
+        "flatpak",
+        "flatpakref",
+        "flatpakrepo",
+        "html",
+        "htm",
+        "xhtml",
+        "svg",
     ];
-    let kind = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let kind = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
     #[cfg(unix)]
-    let executable = path.metadata().is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    let executable = path.metadata().is_ok_and(|m| {
+        m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+    });
     #[cfg(not(unix))]
     let executable = false;
     executable || KINDS.contains(&kind.as_str())
@@ -129,7 +217,11 @@ fn apps(query: &str) -> Vec<(String, PathBuf)> {
 /// Desktop entries in `dirs` whose name, file name, keywords or generic name contain every word of `query`.
 fn apps_in(dirs: &[PathBuf], query: &str) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
-    let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    let words: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     for dir in dirs {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -157,9 +249,23 @@ fn apps_in(dirs: &[PathBuf], query: &str) -> Vec<(String, PathBuf)> {
             let Some(name) = section.lines().find_map(|l| l.strip_prefix("Name=")) else {
                 continue;
             };
-            let field = |key: &str| section.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("");
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            let haystack = format!("{name} {stem} {} {}", field("Keywords="), field("GenericName=")).to_lowercase();
+            let field = |key: &str| {
+                section
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key))
+                    .unwrap_or("")
+            };
+            let stem = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let haystack = format!(
+                "{name} {stem} {} {}",
+                field("Keywords="),
+                field("GenericName=")
+            )
+            .to_lowercase();
             if words.iter().all(|w| haystack.contains(w.as_str())) {
                 found.push((name.to_owned(), path));
             }
@@ -173,12 +279,27 @@ fn apps_in(dirs: &[PathBuf], query: &str) -> Vec<(String, PathBuf)> {
 fn app_match_uses_every_word_of_the_request() {
     let dir = std::env::temp_dir().join(format!("bribey-apps-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let entry = |file: &str, name: &str, extra: &str| fs::write(dir.join(file), format!("[Desktop Entry]\nType=Application\nName={name}\n{extra}\n")).unwrap();
-    entry("brave-browser.desktop", "Brave Web Browser", "Keywords=internet;web;");
+    let entry = |file: &str, name: &str, extra: &str| {
+        fs::write(
+            dir.join(file),
+            format!("[Desktop Entry]\nType=Application\nName={name}\n{extra}\n"),
+        )
+        .unwrap()
+    };
+    entry(
+        "brave-browser.desktop",
+        "Brave Web Browser",
+        "Keywords=internet;web;",
+    );
     entry("firefox.desktop", "Firefox", "GenericName=Web Browser");
     entry("hidden.desktop", "Brave Hidden", "NoDisplay=true");
     let dirs = [dir.clone()];
-    let names = |q: &str| apps_in(&dirs, q).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    let names = |q: &str| {
+        apps_in(&dirs, q)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(names("brave browser"), ["Brave Web Browser"]);
     assert_eq!(names("web browser"), ["Brave Web Browser", "Firefox"]);
     assert_eq!(names("brave"), ["Brave Web Browser"]);
@@ -193,10 +314,18 @@ fn a_target_is_a_path_only_when_written_as_one_or_present() {
     fs::write(root.join("notes.txt"), "x").unwrap();
     assert_eq!(local_path("notes.txt", &root), Some(root.join("notes.txt")));
     assert_eq!(local_path("/etc/hosts", &root), Some("/etc/hosts".into()));
-    assert_eq!(local_path("file:///etc/hosts", &root), Some("/etc/hosts".into()));
-    assert!(local_path("~/x", &root).is_some_and(|p| p.is_absolute() && p.ends_with("x") && !p.starts_with(&root)));
+    assert_eq!(
+        local_path("file:///etc/hosts", &root),
+        Some("/etc/hosts".into())
+    );
+    assert!(local_path("~/x", &root)
+        .is_some_and(|p| p.is_absolute() && p.ends_with("x") && !p.starts_with(&root)));
     assert_eq!(local_path("text editor", &root), None);
-    assert!(can_run(Path::new("/x/a.desktop")) && can_run(Path::new("/x/Setup.EXE")) && can_run(Path::new("/bin/sh")));
+    assert!(
+        can_run(Path::new("/x/a.desktop"))
+            && can_run(Path::new("/x/Setup.EXE"))
+            && can_run(Path::new("/bin/sh"))
+    );
     assert!(!can_run(&root.join("notes.txt")) && !can_run(&root));
     let _ = fs::remove_dir_all(&root);
 }

@@ -145,11 +145,11 @@ The model opens apps, web addresses, files and folders with `open`, reads and op
 
 ## Tools the model can call
 
-Shared by chat and coding runs (the names are the same in both):
+Chat tools depend on mode and configuration.
 
-`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
+`read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `shell`, `shell_output`, `shell_stop`, `fetch`, `web_search`, `web_read`, `deep_research`, `git_status`, `git_diff`, `run_check`, `todo`, `ask_user`, `memory`, `tool_search`, `enter_plan_mode`, `exit_plan_mode`, `task`.
 
-Coding runs do not offer `shell`, `fetch` or `web_search`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
+Coding runs do not offer `shell`, `fetch`, `web_search`, `web_read` or `deep_research`, so a command cannot read the task's protected files. `finish` is coding-run only. `enter_plan_mode`, `exit_plan_mode` and `task` are chat only.
 
 In plan mode only `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `git_status`, `git_diff`, `todo`, `tool_search` and `exit_plan_mode` work, whatever the rules allow. Leaving takes `/mode` or your yes. `task` runs a read-only subagent (8 tool steps by default, at most 12) and returns only its answer, at most 4000 bytes.
 
@@ -254,3 +254,43 @@ Learning runs at the end of staged runs and CEO attempts. There is no polling ti
 The CEO records a project-scoped request digest in new work events. Older logs can contain plaintext. Digests are not encryption. Specialist performance is shared across projects in a settings folder. A distinct task outcome counts once. Three consecutive distinct qualifying failures retire a role generation. The CEO reconstructs its successor from history, inheriting checks, permissions and approved skills. No user profile is deleted.
 
 Use `bribey ceo --status` to inspect the active team and project lessons. `--learn` rebuilds missing strategy drafts. Review each draft in company/library and use `bribey ceo --approve-skill NAME REVIEWER` before adding it to a profile. No service automatically approves drafts or runs online research.
+
+### Relationship search and deep research
+
+Ask “Who calls alpha?” and use `find_references` with `{"name":"alpha","relationships":true}` for labeled locations. For caller searches, use `{"name":"alpha","calls_only":true}` to filter before the result limit. This recognizes direct calls and JavaScript optional calls. Aliases, generic calls and dynamic dispatch can be missed. Rust, Python and JS/TS scanners recognize lexical definitions and possible calls. Test labels come from file paths. Same-name symbols may belong to different scopes.
+
+In interactive chat, “deep research”, “deep search”, “compare sources” or “fact check” enables up to two review prompts when web_read is offered. Supply HTTPS pages or configure search. Explicit offline and repository requests skip this workflow. Review counts distinct question strings and page URLs with passages, then matches angle-bracket citations against those pages. The answer includes the matched source list. This does not verify semantic support, independence or freshness. The evidence map lasts one turn.
+
+Run the scripted native and text route checks with `cargo test -p bribey-cli --bin bribey agent::`.
+
+### Calling search and delegation tools
+
+Native models call the named function with its arguments. Text models send one JSON object per call as shown below. If a schema is missing, tool_search loads it for the next step.
+
+```jsonl
+{"tool":"find_references","args":{"name":"alpha","path":"src","calls_only":true}}
+{"tool":"find_symbol","args":{"name":"alpha","path":"src/a.rs"}}
+{"tool":"grep","args":{"pattern":"alpha(","literal":true,"context":2}}
+{"tool":"glob","args":{"pattern":"**/*.rs","here":true,"preview":false}}
+{"tool":"tool_search","args":{"query":"who calls this function"}}
+{"tool":"web_search","args":{"query":"Rust socket timeout","max_results":5}}
+{"tool":"web_read","args":{"question":"What is the socket timeout?","urls":["https://doc.rust-lang.org/std/net/struct.TcpStream.html"]}}
+{"tool":"deep_research","args":{"question":"What is the socket timeout default?","follow_up":"What happens with a zero timeout?"}}
+{"tool":"task","args":{"prompt":"Locate the timeout implementation","cite_files":true,"max_steps":5}}
+```
+
+Web search requires an HTTPS endpoint in the providers file under `[search]` with `url` and optional `key_env`. Both reading tools accept explicit HTTPS URLs without a search endpoint. Deep research checks each question separately using the same supplied URLs if present. The model synthesizes the passages. Delegated file citations need independent review.
+
+### Offline research and device selection
+
+Run `bribey doctor` to see search configuration and provider readiness. To use saved public pages, set `BRIBEY_WEB_ARCHIVE` to an absolute path to a JSON array (maximum 8 MiB). For example:
+
+```json
+[{"url":"https://example.org/guide","title":"Guide","content":"Saved text of the guide."}]
+```
+
+Use `BRIBEY_WEB_ARCHIVE=/absolute/path/pages.json bribey chat --provider NAME` with a working route. The three research tools use only saved pages in this mode. Other tools and remote model providers may still use the network. Saved material may be sent to the model after authorization. Unset the variable for live search.
+
+The built-in qwen4-local profile requires GPU offload. In a GGUF provider entry, `n_gpu_layers = -2` requires some GPU placement, `-1` fits available VRAM with CPU fallback, and `0` requests CPU. Partial placement can still use system memory and CPU. A detected device does not guarantee enough free memory.
+
+Run `python3 scripts/research_smoke.py` after building the debug CLI to exercise Qwen4 against Python's installed socket and subprocess docstrings. The URLs identify the corresponding library documentation. No pages are downloaded. The test checks the execution log, source list and expected answer terms. Use `--cpu` only to run with a temporary CPU profile.

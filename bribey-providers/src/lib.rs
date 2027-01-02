@@ -143,8 +143,10 @@ impl Profile {
                 token_from_cmd(&self.token_cmd).map(|_| format!("token from `{}`", self.token_cmd.join(" ")))
             }
             Access::Api => {
-                if keys::available(&self.key_env) {
-                    Ok("key available (environment or vault)".into())
+                if keys::usable(&self.key_env) {
+                    Ok("key available to this process (environment or unlocked vault)".into())
+                } else if keys::available(&self.key_env) {
+                    Err(format!("key is stored but unavailable to this process: {}", keys::missing_hint(&self.key_env)))
                 } else {
                     Err(format!("no key: run `bribey key set {}` (or export {})", self.key_env, self.key_env))
                 }
@@ -338,7 +340,11 @@ impl Profile {
             return Err("this build has no in-process local runtime (llama.cpp was not found when Bribey was built)".into());
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        Ok(format!("{name}, loaded in-process"))
+        let device = if self.n_gpu_layers == 0 { "CPU requested" }
+            else if direct::gpu_available() { "GPU detected, placement checked at load" }
+            else if self.n_gpu_layers == -2 { return Err("GPU required but llama.cpp detected no GPU. Check device access and CUDA libraries.".into()); }
+            else { "CPU fallback, no GPU detected" };
+        Ok(format!("{name}, {device}"))
     }
 
     pub fn bin_path(&self) -> String {
@@ -379,6 +385,9 @@ impl Profile {
         }
         let out = run_bounded(&bin, args, "", STATUS_TIMEOUT, None).map_err(|f| f.msg)?;
         if login_ok(self.wire, out.ok, &out.stdout, &out.stderr) {
+            if self.wire == Wire::CodexCli && out.stderr.contains("Read-only file system") {
+                return Err("Codex is signed in but reports a read-only filesystem. Check that its signed-in state directory is writable before using this route.".into());
+            }
             Ok(format!("signed in to the `{bin}` CLI"))
         } else {
             Err(format!("`{bin}` is installed but not signed in"))
@@ -1145,7 +1154,9 @@ impl Model for ProviderModel {
                 let result = self.run_cli(&p.cli(), &args, &flatten(messages));
                 let text = std::fs::read_to_string(&file);
                 let _ = std::fs::remove_dir_all(&dir);
-                result?;
+                result.map_err(|e| if e.msg.contains("Read-only file system") {
+                    Failure::new(e.kind, "Codex cannot initialize its writable state. Use a writable signed-in Codex profile and check the CLI state directory.")
+                } else { e })?;
                 let text = text.map_err(|_| ModelError::other("codex exited 0 but wrote no answer file"))?;
                 if text.trim().is_empty() {
                     return Err(ModelError::other("codex exited 0 but gave no answer"));

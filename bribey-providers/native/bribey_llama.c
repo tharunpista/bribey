@@ -162,6 +162,11 @@ void bribey_backend_init(void) {
     pthread_once(&once, backend_init_once);
 }
 
+int bribey_gpu_available(void) {
+    bribey_backend_init();
+    return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != NULL;
+}
+
 /* One attempt: on the CPU, on `layers` GPU layers, or (layers < 0) on whatever fits in free VRAM. */
 static struct llama_context *open_model(const char *path, int layers, int n_ctx, bribey_stop *stop,
                                         struct llama_model **m, int *placed, bool *spilled) {
@@ -214,6 +219,12 @@ void *bribey_load(const char *path, int n_gpu_layers, int n_ctx, const unsigned 
         size_t free_mem = 0, total = 0;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU), &free_mem, &total);
         spilled = spilled || llama_model_size(m) > total;
+    }
+    if (n_gpu_layers == -2 && !on_gpu) {
+        if (c) { llama_free(c); llama_model_free(m); }
+        set_err(err, errlen, gpu ? "GPU required but no layers could be loaded. Check available VRAM and model size."
+                                 : "GPU required but llama.cpp detected no usable GPU. Check device access and CUDA libraries.");
+        return NULL;
     }
     if (!c && !stopped(&stop)) c = open_model(path, 0, n_ctx, &stop, &m, &placed, &spilled);
     if (!c) { set_err(err, errlen, "llama.cpp could not load this GGUF file (bad file, or not enough memory)"); return NULL; }

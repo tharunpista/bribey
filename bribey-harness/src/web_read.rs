@@ -31,6 +31,35 @@ to read; without them it searches first, which needs a configured search endpoin
     }
 }
 
+pub fn deep_spec() -> ToolSpec {
+    let mut tool = spec();
+    tool.name = "deep_research".into();
+    tool.description = "Check a question and a distinct follow_up for contrary evidence. Returns dated passages for both. Optional urls supplies the same pages for both checks, otherwise each uses the configured search endpoint.".into();
+    tool.schema["properties"]["follow_up"] = json!({"type":"string"});
+    tool.schema["required"] = json!(["question","follow_up"]);
+    tool
+}
+
+pub fn deep(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool, fetch: Fetch) -> Result<String, String> {
+    let question = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 500 && !s.chars().any(char::is_control));
+    let first = question("question").ok_or("question must be 1 to 500 characters on one line")?;
+    let follow = question("follow_up").ok_or("follow_up must be 1 to 500 characters on one line")?;
+    if words(first) == words(follow) { return Err("follow_up must check a different aspect".into()); }
+    let initial = run(policy, args, approve, cancel, fetch)?;
+    if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
+    if initial.contains("\nNot read: ") {
+        return Ok(format!("Check 1\n{initial}\nFollow-up skipped after page access failed."));
+    }
+    let mut next = args.clone();
+    next["question"] = json!(follow);
+    let second = run(policy, &next, approve, cancel, fetch);
+    if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
+    Ok(match second {
+        Ok(body) => format!("Check 1\n{initial}\nCheck 2\n{body}"),
+        Err(e) => format!("Check 1\n{initial}\nFollow-up unavailable: {e}"),
+    })
+}
+
 pub type Fetch<'a> = &'a dyn Fn(&url::Url) -> Result<String, String>;
 
 /// Lower sorts first. A guess from the address alone.
@@ -98,21 +127,23 @@ fn text(page: &str) -> String {
 /// The best passages of one page with their scores; none that share fewer than two question words (one, if the
 /// question has only one).
 fn passages(page: &str, question: &BTreeSet<String>) -> Vec<(usize, String)> {
-    let mut blocks = vec![String::new()];
-    for line in text(page).lines() {
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if line.is_empty() {
-            continue;
-        }
-        let last = blocks.last_mut().expect("never empty");
-        if !last.is_empty() && last.len() + line.len() > PASSAGE_BYTES {
-            blocks.push(line);
-        } else {
-            if !last.is_empty() {
-                last.push(' ');
+    // Score every window, including the tail of single-line HTML and long paragraphs.
+    let plain = text(page).split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    while start < plain.len() {
+        let mut end = (start + PASSAGE_BYTES).min(plain.len());
+        while !plain.is_char_boundary(end) { end -= 1; }
+        if end < plain.len() {
+            if let Some(i) = plain[start..end].rfind(' ').filter(|i| *i > PASSAGE_BYTES / 2) {
+                end = start + i;
             }
-            last.push_str(&line);
         }
+        blocks.push(plain[start..end].to_owned());
+        if end == plain.len() { break; }
+        start = end - 120;
+        while !plain.is_char_boundary(start) { start += 1; }
+        if let Some(i) = plain[start..end].find(' ') { start += i + 1; }
     }
     let need = question.len().min(2);
     let mut found: Vec<(usize, String)> = blocks
@@ -146,6 +177,9 @@ fn links(results: &str) -> Vec<String> {
 
 pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool, cancel: &AtomicBool, fetch: Fetch) -> Result<String, String> {
     let question = args["question"].as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or("missing string argument 'question'")?;
+    if args.get("urls").is_some() && !args["urls"].as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))) {
+        return Err("urls must be a nonempty array of addresses, or omit urls to search".into());
+    }
     let given: Vec<String> = args["urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     let found = if given.is_empty() {
         if crate::search::spec().is_none() {
@@ -155,6 +189,7 @@ pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool,
     } else {
         given
     };
+    let archive = if crate::search::offline() { Some(crate::search::archive()?) } else { None };
     let asked = words(question);
     let mut urls: Vec<url::Url> = found
         .iter()
@@ -165,7 +200,11 @@ pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool,
         return Err("nothing to read: no https address".into());
     }
     urls.sort_by_key(|u| rank(u, &asked));
-    urls.dedup();
+    let mut seen = BTreeSet::new();
+    urls.retain_mut(|u| {
+        u.set_fragment(None);
+        seen.insert(u.as_str().to_owned())
+    });
     urls.truncate(PAGES);
     // One question for all the pages; each still passes the gate, so a deny rule and the audit log apply to each.
     let listed = urls.iter().map(url::Url::as_str).collect::<Vec<_>>().join(", ");
@@ -181,7 +220,10 @@ pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool,
         let logged = url.as_str().split(['?', '#']).next().unwrap_or("");
         let page = policy
             .permit(Action::Web, url.as_str(), logged, Risk::Transfer, Some(Confirm { question: &listed, approve: &mut once, cancel }))
-            .and_then(|()| if started.elapsed() < DEADLINE { fetch(url) } else { Err("out of time".into()) });
+            .and_then(|()| if let Some(pages) = &archive {
+                pages.iter().find(|p| p["url"] == url.as_str()).and_then(|p| p["content"].as_str())
+                    .map(str::to_owned).ok_or_else(|| "not in offline archive".to_string())
+            } else if started.elapsed() < DEADLINE { fetch(url) } else { Err("out of time".into()) });
         match page {
             Err(e) => failed.push(format!("{url}: {e}")),
             Ok(page) => {
@@ -202,7 +244,8 @@ pub fn run(policy: &Policy, args: &Value, approve: &mut dyn FnMut(&str) -> bool,
     if !failed.is_empty() {
         out.push_str(&format!("\nNot read: {}\n", failed.join("; ")));
     }
-    Ok(format!("{HEADER}{out}"))
+    let origin = if archive.is_some() { "Offline archive, freshness unknown. " } else { "" };
+    Ok(format!("{origin}{HEADER}{out}"))
 }
 
 #[cfg(test)]
@@ -228,8 +271,20 @@ seconds.</p><p>Unrelated words about gardening.</p></body></html>";
                 _ => Ok(PAGE.to_string()),
             }
         };
-        let out = run(&policy, &args, &mut approve, &AtomicBool::new(false), &fetch);
+        let execute = if args.get("follow_up").is_some() { deep } else { run };
+        let out = execute(&policy, &args, &mut approve, &AtomicBool::new(false), &fetch);
         (out, asked, fetched.into_inner())
+    }
+
+    #[test]
+    fn deep_checks_have_independent_gates_and_reject_malformed_inputs() {
+        let mut args = json!({"question":"socket timeout","follow_up":"default timeout","urls":["https://docs.rs/a","https://docs.rs/a#fragment"]});
+        let (out, asked, fetched) = go(args.clone(), Mode::Ask, true);
+        assert_eq!((asked.len(), fetched.len()), (2, 2));
+        assert_eq!(out.unwrap().matches("Source: https://docs.rs/a ").count(), 2);
+        args["urls"] = json!("https://docs.rs/a");
+        let (out, asked, fetched) = go(args, Mode::Ask, true);
+        assert!(out.is_err() && asked.is_empty() && fetched.is_empty());
     }
 
     #[test]
@@ -260,6 +315,13 @@ seconds.</p><p>Unrelated words about gardening.</p></body></html>";
             let (out, _, fetched) = go(json!({"question": "socket timeout", "urls": ["https://docs.rs/a"]}), mode, yes);
             assert!(fetched.is_empty() && !out.unwrap().contains("30 seconds"));
         }
+    }
+
+    #[test]
+    fn late_evidence_on_one_line_is_retained() {
+        let page = format!("{}A process timeout raises TimeoutExpired.", "details ".repeat(140));
+        let found = passages(&page, &words("process timeout TimeoutExpired"));
+        assert!(found[0].1.contains("raises TimeoutExpired"));
     }
 
     #[test]

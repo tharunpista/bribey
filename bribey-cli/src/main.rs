@@ -317,6 +317,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
     }
     println!("type a message; /model NAME switches route, /model lists them, /help for more, /exit to quit");
     let stdin = io::stdin();
+    let mut failed_turn = false;
     loop {
         print!("bribey> ");
         io::stdout().flush().ok();
@@ -397,10 +398,16 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                         history.push(Message { role: Role::User, content: text.to_string() });
                         history.push(Message { role: Role::Assistant, content: reply.text });
                     }
-                    Err(e) => println!("error from {}: {e}", profile.name),
+                    Err(e) => {
+                        failed_turn = true;
+                        println!("error from {}: {e}", profile.name);
+                    }
                 }
             }
         }
+    }
+    if failed_turn {
+        return Err("chat had at least one failed turn".into());
     }
     Ok(())
 }

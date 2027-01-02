@@ -20,6 +20,7 @@ mod ffi {
     unsafe extern "C" {
         pub fn atexit(f: extern "C" fn()) -> c_int;
         pub fn bribey_load(path: *const c_char, n_gpu_layers: c_int, n_ctx: c_int, cancel: *const u8, timeout_ms: i64, err: *mut c_char, errlen: c_int) -> *mut c_void;
+        pub fn bribey_gpu_available() -> c_int;
         pub fn bribey_where(h: *const c_void) -> *const c_char;
         pub fn free(p: *mut c_void);
         pub fn bribey_chat(
@@ -29,6 +30,14 @@ mod ffi {
         ) -> c_int;
         pub fn bribey_free(h: *mut c_void);
     }
+}
+
+pub fn gpu_available() -> bool {
+    #[cfg(bribey_direct_llama)]
+    // SAFETY: initializes the backend once and returns a device presence flag.
+    unsafe { ffi::bribey_gpu_available() != 0 }
+    #[cfg(not(bribey_direct_llama))]
+    false
 }
 
 /// Whether this build contains the in-process runtime.
@@ -89,7 +98,8 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
     let started = std::time::Instant::now();
     let left = || (timeout.saturating_sub(started.elapsed()).as_millis() as i64).max(1);
     let timed_out = || ModelError::new(ErrorKind::Timeout, format!("local model timed out after {}s", timeout.as_secs()));
-    if !map.contains_key(path) {
+    let key = format!("{n_gpu_layers}:{n_ctx}:{path}");
+    if !map.contains_key(&key) {
         // One model at a time: the previous one would keep the GPU memory the new one needs.
         for (_, old) in map.drain() {
             // SAFETY: the handle came from bribey_load and leaves the cache here, so it is freed once.
@@ -108,7 +118,7 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
             }
             return Err(ModelError::other(format!("{}: {}", path, c_buf(&err))));
         }
-        map.insert(path.to_string(), Handle(h as usize));
+        map.insert(key.clone(), Handle(h as usize));
         // After the load, so it runs before the handlers the backend registered while loading.
         static AT_EXIT: std::sync::Once = std::sync::Once::new();
         // SAFETY: free_models is a plain function that lives as long as the process.
@@ -116,7 +126,7 @@ pub fn chat(path: &str, n_gpu_layers: i32, n_ctx: i32, messages: &[(&str, &str)]
             ffi::atexit(free_models);
         });
     }
-    let handle = map[path].0 as *mut std::os::raw::c_void;
+    let handle = map[&key].0 as *mut std::os::raw::c_void;
 
     let roles: Vec<CString> = messages.iter().map(|(r, _)| CString::new(*r).unwrap_or_default()).collect();
     let contents: Vec<CString> = messages.iter().map(|(_, c)| CString::new(c.replace('\0', "")).unwrap_or_default()).collect();
