@@ -466,9 +466,9 @@ fn converse_within(
                     (ui.note)(&format!("plan mode on; /mode leaves it. The plan:\n{}", tools::visible_text(args["plan"].as_str().unwrap_or(""))));
                 }
             }
-            // A search by meaning also returns web pages kept from earlier.
-            let kept_pages = name == "find" && args["meaning"] == true;
-            fetched |= (kept_pages || matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser_web" | "desktop")) && result.is_ok();
+            // `find` also returns web passages kept from earlier.
+            let kept_web = tools.as_deref_mut().is_some_and(ChatTools::took_web);
+            fetched |= (kept_web || matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser_web" | "desktop")) && result.is_ok();
             match tools::todo(&args) {
                 // From the arguments: the result may be cut for a small model.
                 Ok(list) if name == "todo" && result.is_ok() => {
@@ -494,7 +494,7 @@ fn converse_within(
             };
             // Only exact names from a result: file text would otherwise ask for everything.
             // A web page that names a tool must not get it offered.
-            if !kept_pages && !matches!(name.as_str(), "fetch" | "web_search" | "web_read") {
+            if !kept_web && !matches!(name.as_str(), "fetch" | "web_search" | "web_read") {
                 activate(&mut active, &result, false);
             }
             added.push(msgs.len());
@@ -812,6 +812,9 @@ mod tests {
         std::fs::create_dir_all(base.join("home")).unwrap();
         std::fs::write(base.join("home/permissions.toml"), rules).unwrap();
         let mut tools = ChatTools::new(&root, Mode::Ask, Some(&base.join("home"))).unwrap();
+        if name == "kept-web" {
+            tools.keep_web(&"https://a.example/".parse().unwrap(), "News", &["the page says hello".into()]);
+        }
         let mut model = Fake { script: script.iter().map(|(n, a)| (n.to_string(), a.clone())).collect(), native, seen: vec![], offered: vec![] };
         let mut profile = bribey_providers::default_profiles().into_iter().find(|p| p.wire == Wire::Gguf).unwrap();
         (profile.n_ctx, profile.max_output_tokens) = (n_ctx, None);
@@ -1110,11 +1113,12 @@ mod tests {
     }
 
     #[test]
-    fn a_search_by_meaning_counts_as_web_text_for_memory() {
+    fn kept_web_text_counts_as_a_page_read_now() {
         let save = ("memory", json!({"action": "save", "name": "x", "description": "d", "type": "user", "content": "c"}));
-        for (args, web) in [(json!({"pattern": "what did the page say", "meaning": true}), true), (json!({"pattern": "*.rs"}), false)] {
-            let r = run("meaning-taint", true, "", Say::No, &[("find", args), save.clone(), done()]);
-            assert_eq!(r.questions.iter().any(|q| q.contains("a web page was read")), web, "{:?}", r.questions);
+        let asked = json!({"pattern": "what did the page say", "meaning": true});
+        for (kept, tool, args) in [(true, "find", asked.clone()), (true, "glob", asked.clone()), (true, "find", json!({"pattern": "page say"})), (false, "find", asked)] {
+            let r = run(if kept { "kept-web" } else { "no-web" }, true, "", Say::No, &[(tool, args), save.clone(), done()]);
+            assert_eq!(r.questions.iter().any(|q| q.contains("a web page was read")), kept, "{tool}: {:?}", r.questions);
         }
     }
 

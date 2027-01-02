@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bribey_core::events;
 use bribey_core::model::{Message, Role};
 use bribey_harness::permission::{self, Action, Confirm, Mode, Policy, Risk};
-use bribey_harness::retrieve::{Doc, keywords, words};
+use bribey_harness::retrieve::{Doc, date, keywords, words};
 use serde_json::{Value, json};
 
 use crate::context::head;
@@ -29,17 +29,6 @@ fn telling(text: &str) -> BTreeSet<String> {
 fn file(home: &Path, root: Option<&Path>) -> PathBuf {
     let name = root.map(|r| events::project_dir(home, r)).and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
     home.join("learned").join(format!("{}.md", name.as_deref().unwrap_or("global")))
-}
-
-/// `YYYY-MM-DD` of a Unix time (UTC).
-fn date(secs: u64) -> String {
-    let z = secs as i64 / 86_400 + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{month:02}-{:02}", yoe + era * 400 + i64::from(month <= 2), doy - (153 * mp + 2) / 5 + 1)
 }
 
 /// The lesson's own words: what follows the `(source)` tag of an entry line.
@@ -170,7 +159,7 @@ fn lessons(home: &Path, root: &Path, cloud: bool) -> Vec<(bool, String)> {
 
 /// The lessons as documents for `find` by meaning.
 pub(crate) fn docs(home: &Path, root: &Path, cloud: bool) -> Vec<Doc> {
-    lessons(home, root, cloud).into_iter().map(|(_, text)| Doc { name: "lesson from the user".into(), text }).collect()
+    lessons(home, root, cloud).into_iter().map(|(_, text)| Doc { name: "lesson from the user".into(), text, read: None }).collect()
 }
 
 /// The lessons that bear on `question`: by shared words, then the global ones.

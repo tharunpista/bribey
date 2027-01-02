@@ -244,7 +244,7 @@ pub(crate) fn block(home: Option<&Path>, cloud: bool, cap: usize) -> String {
 /// The notes as documents for `find` by meaning. For a cloud route, notes from local routes are left out.
 pub(crate) fn docs(home: &Path, cloud: bool) -> Vec<Doc> {
     let notes = list(home).unwrap_or_default().into_iter().filter(|n| !(cloud && n.local));
-    let docs = notes.map(|n| Doc { name: format!("memory note {}", n.name), text: format!("# {}\n{}", n.description, n.body) });
+    let docs = notes.map(|n| Doc { name: format!("memory note {}", n.name), text: format!("# {}\n{}", n.description, n.body), read: None });
     docs.filter(|d| secret(&d.text).is_none()).collect()
 }
 

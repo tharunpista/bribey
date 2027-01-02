@@ -63,7 +63,7 @@ fn date(page: &str) -> Option<&str> {
 }
 
 /// The visible text, one block per line.
-pub(crate) fn text(page: &str) -> String {
+fn text(page: &str) -> String {
     let mut out = String::new();
     let mut rest = page;
     // Tags whose whole content is not prose.

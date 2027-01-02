@@ -111,5 +111,9 @@ Measured with `cargo test -p bribey-harness --lib recall -- --ignored --nocaptur
 
 The first version merged with equal weights and got 18 of 25; the held-out questions were written before the change.
 The index (`index/` in the settings folder) holds vectors only, under the hash of each passage; the text is read from
-the files each time. One search spends at most 20 s on new passages (5 s when added to a search by words) and says how
+the files each time. Web text is kept too, in `web/` there: the `web` tool calls
+`ChatTools::keep_web(url, title, passages)` with the passages it showed the model (not whole pages). Up to 500 entries or
+1 MB per project, oldest dropped. Each is always shown with the day it was read, and after 30 days with "may be
+outdated, check again". It counts as a web page read now, so a memory change after it needs the user's yes, and a
+helper never gets it. One search spends at most 20 s on new passages (5 s when added to a search by words) and says how
 many are left. Lessons put in front of a message are matched by keyword only, so a chat does not load the model for it.

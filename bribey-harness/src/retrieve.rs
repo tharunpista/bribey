@@ -26,8 +26,11 @@ const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 /// What one search may spend on new embeddings; the next one goes on from there.
 const EMBED_TIME: Duration = Duration::from_secs(20);
 const QUICK_TIME: Duration = Duration::from_secs(5);
-const MAX_PAGES: usize = 200;
-const MAX_PAGE_BYTES: usize = 200 * 1024;
+const MAX_KEPT: usize = 500;
+const MAX_KEPT_BYTES: usize = 1024 * 1024;
+const DAY: u64 = 86_400;
+/// Web text read longer ago than this may no longer be true.
+const FRESH_DAYS: u64 = 30;
 
 const STOP: [&str; 56] = ["a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in",
     "into", "is", "it", "its", "just", "me", "my", "not", "now", "of", "on", "or", "our", "should", "so", "that", "the", "then", "this", "to", "was", "we", "were",
@@ -37,6 +40,8 @@ pub struct Doc {
     /// A path, an address or a note's name, as the model is told it.
     pub name: String,
     pub text: String,
+    /// For web text: when it was read, in Unix seconds.
+    pub read: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +55,7 @@ pub enum Scope {
 
 pub struct Hit {
     pub name: String,
+    pub read: Option<u64>,
     pub lines: (usize, usize),
     /// Title and headings above the passage.
     pub context: String,
@@ -122,7 +128,7 @@ fn fuse(by_words: &[usize], by_meaning: &[usize]) -> Vec<usize> {
 }
 
 /// Passages along headings and blank lines, each with its title and headings and its first and last line.
-fn split(doc: usize, Doc { name, text }: &Doc, out: &mut Vec<Passage>) {
+fn split(doc: usize, Doc { name, text, .. }: &Doc, out: &mut Vec<Passage>) {
     let heading = |line: &str| {
         let level = line.bytes().take_while(|b| *b == b'#').count();
         ((1..=6).contains(&level) && line[level..].starts_with(' ')).then(|| (level, line[level..].trim().to_string()))
@@ -285,46 +291,80 @@ pub fn search(docs: &[Doc], query: &str, embedder: Result<&Embedder, String>, in
     }
     let mut passages: Vec<Option<Passage>> = passages.into_iter().map(Some).collect();
     let hits = fuse(&by_words, &by_meaning).into_iter().take(if scope == Scope::Quick { QUICK_HITS } else { HITS }).filter_map(|i| passages[i].take());
-    (hits.map(|p| Hit { name: docs[p.doc].name.clone(), lines: p.lines, context: p.context, text: p.text }).collect(), note)
+    (hits.map(|p| Hit { name: docs[p.doc].name.clone(), read: docs[p.doc].read, lines: p.lines, context: p.context, text: p.text }).collect(), note)
 }
 
-/// Keeps the text of a page the user let the chat read, for later searches in this project. `local`: read on a
-/// route that runs on this machine, so never shown to another.
-// shortcut: a failed save is silent, since the page itself was read; report it if pages go missing.
-pub(crate) fn keep_page(home: &Path, root: &Path, url: &url::Url, page: &str, local: bool) {
+/// Passages of one page as the model was shown them.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    url: String,
+    title: String,
+    /// Unix seconds.
+    read: u64,
+    /// Read on a route that runs on this machine, so never shown to another.
+    local: bool,
+    text: String,
+}
+
+pub(crate) fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `YYYY-MM-DD` of a Unix time (UTC).
+pub fn date(secs: u64) -> String {
+    let z = (secs / DAY) as i64 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{month:02}-{:02}", yoe + era * 400 + i64::from(month <= 2), doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// What every web passage is shown with.
+pub(crate) fn age(read: u64, now: u64) -> String {
+    let old = if now.saturating_sub(read) > FRESH_DAYS * DAY { "; may be outdated, check again" } else { "" };
+    format!("web text, read {}{old}", date(read))
+}
+
+fn kept_file(home: &Path, root: &Path) -> PathBuf {
+    home.join("web").join(format!("{}.json", project(home, root)))
+}
+
+fn kept(home: &Path, root: &Path) -> Vec<Kept> {
+    let file = kept_file(home, root);
+    let usable = fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= MAX_INDEX_BYTES);
+    fs::read(file).ok().filter(|_| usable).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Adds passages that answered a question to the project's store; the same text read again only gets the new date.
+// shortcut: a failed save is silent, and two chats saving at once can lose one; it is a cache of public text.
+pub(crate) fn keep_web(home: &Path, root: &Path, url: &url::Url, title: &str, passages: &[String], local: bool, now: u64) {
     // A query can hold a session or a token.
-    let (mut url, lower) = (url.clone(), page.to_ascii_lowercase());
+    let mut url = url.clone();
     url.set_query(None);
     url.set_fragment(None);
-    let html = lower.contains("<body") || lower.contains("<p");
-    let title = lower.find("<title>").and_then(|at| page[at + 7..].split('<').next()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut text = if html { crate::web_read::text(page) } else { page.to_string() };
-    let end = (0..=MAX_PAGE_BYTES.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    text.truncate(end);
-    let text = text.lines().map(str::trim_end).filter(|l| !html || !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
-    let body = format!("{url}\n{}{text}\n", if title.is_empty() { String::new() } else { format!("# {title}\n") });
-    if bribey_providers::secret_scan::scan(&body, &bribey_providers::secret_scan::loaded_secrets()).is_some() {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let new = Kept { url: url.into(), title, read: now, local, text: passages.join("\n\n") };
+    let whole = format!("{} {} {}", new.url, new.title, new.text);
+    if new.text.trim().is_empty() || bribey_providers::secret_scan::scan(&whole, &bribey_providers::secret_scan::loaded_secrets()).is_some() {
         return;
     }
-    let dir = home.join("web").join(project(home, root));
-    let _ = write_private(&dir.join(format!("{}{}", hash(url.as_str()), if local { ".local.md" } else { ".md" })), body.as_bytes());
-    let mut files = page_files(&dir);
-    files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
-    for old in files.iter().skip(MAX_PAGES) {
-        let _ = fs::remove_file(old);
-    }
+    let mut all = kept(home, root);
+    all.retain(|k| !(k.url == new.url && k.text == new.text && k.local == new.local));
+    all.push(new);
+    // Newest first, up to the limits.
+    all.sort_by_key(|k| std::cmp::Reverse(k.read));
+    let mut room = MAX_KEPT_BYTES;
+    let fits = all.iter().take(MAX_KEPT).take_while(|k| room.checked_sub(k.text.len() + k.title.len() + k.url.len()).map(|left| room = left).is_some()).count();
+    all.truncate(fits);
+    let _ = serde_json::to_vec(&all).map_err(std::io::Error::other).and_then(|body| write_private(&kept_file(home, root), &body));
 }
 
-fn page_files(dir: &Path) -> Vec<PathBuf> {
-    let files = fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path());
-    files.filter(|p| p.extension().is_some_and(|x| x == "md")).collect()
-}
-
-/// The kept pages of this project, each named by its address.
-pub(crate) fn pages(home: &Path, root: &Path, local: bool) -> Vec<Doc> {
-    let files = page_files(&home.join("web").join(project(home, root)));
-    let shown = files.into_iter().filter(|p| local || !p.to_string_lossy().ends_with(".local.md"));
-    shown.filter_map(|p| fs::read_to_string(p).ok()?.split_once('\n').map(|(url, text)| Doc { name: url.into(), text: text.into() })).collect()
+/// The kept web passages of this project, each named by its address.
+pub(crate) fn web_docs(home: &Path, root: &Path, local: bool) -> Vec<Doc> {
+    let shown = kept(home, root).into_iter().filter(|k| local || !k.local);
+    shown.map(|k| Doc { name: k.url, text: if k.title.is_empty() { k.text } else { format!("# {}\n{}", k.title, k.text) }, read: Some(k.read) }).collect()
 }
 
 #[cfg(test)]
@@ -339,7 +379,7 @@ mod tests {
     }
 
     fn doc(name: &str, text: &str) -> Doc {
-        Doc { name: name.into(), text: text.into() }
+        Doc { name: name.into(), text: text.into(), read: None }
     }
 
     /// Stands in for the model: one number for money, one for animals.
@@ -409,17 +449,31 @@ mod tests {
     }
 
     #[test]
-    fn a_read_page_is_kept_as_text_without_its_query_and_local_ones_stay_home() {
+    fn web_passages_keep_their_date_age_out_and_local_ones_stay_home() {
         let home = temp("web");
         let url = |u: &str| url::Url::parse(u).unwrap();
-        let page = "<html><head><title>Socket\n guide</title></head><body><script>x()</script><p>Times out after 30 s.</p></body></html>";
-        keep_page(&home, &home, &url("https://a.example/x?session=1#y"), page, false);
-        keep_page(&home, &home, &url("https://b.example/"), "plain < text", true);
-        keep_page(&home, &home, &url("https://c.example/"), "key sk-FAKE0000000000000000000000", false);
-        let cloud = pages(&home, &home, false);
+        let today = 1_798_880_801;
+        let keep = |u: &str, text: &str, local, at| keep_web(&home, &home, &url(u), "Socket\n guide", &[text.to_string()], local, at);
+        keep("https://a.example/x?session=1#y", "Times out after 30 s.", false, today - 40 * DAY);
+        keep("https://b.example/", "only here", true, today);
+        keep("https://c.example/", "key sk-FAKE0000000000000000000000", false, today);
+        keep("https://d.example/", " ", false, today);
+        let cloud = web_docs(&home, &home, false);
         assert_eq!(cloud.len(), 1);
-        assert!(cloud[0].name == "https://a.example/x" && cloud[0].text.starts_with("# Socket guide\n") && cloud[0].text.contains("Times out") && !cloud[0].text.contains("x()"), "{:?}", cloud[0].text);
-        assert!(pages(&home, &home, true).iter().any(|d| d.text == "plain < text\n"));
+        assert_eq!((cloud[0].name.as_str(), cloud[0].text.as_str()), ("https://a.example/x", "# Socket guide\nTimes out after 30 s."));
+        assert_eq!(age(cloud[0].read.unwrap(), today), "web text, read 2026-11-23; may be outdated, check again");
+        assert_eq!(web_docs(&home, &home, true).len(), 2);
+        // Read again, it is fresh, and not there twice.
+        keep("https://a.example/x", "Times out after 30 s.", false, today);
+        let cloud = web_docs(&home, &home, false);
+        assert!(cloud.len() == 1 && age(cloud[0].read.unwrap(), today) == "web text, read 2027-01-02");
+        for i in 0..12 {
+            keep("https://e.example/", &format!("{i} {}", "x".repeat(100_000)), false, today + i);
+        }
+        let all = web_docs(&home, &home, true);
+        assert!(all.len() == 10 && all[0].text.contains("11 x") && all.iter().all(|d| d.name.contains("e.example")), "the oldest went first");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(kept_file(&home, &home)).unwrap().permissions()) & 0o777, 0o600);
         fs::remove_dir_all(home).unwrap();
     }
 

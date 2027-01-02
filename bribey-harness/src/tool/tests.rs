@@ -280,19 +280,19 @@ fn find_by_meaning_reads_documents_notes_and_kept_pages_but_nothing_protected() 
         p.put(other, "filament\n");
     }
     p.put("leak.md", "filament sk-FAKE0000000000000000000000\n");
-    let note = || crate::retrieve::Doc { name: "memory note printer".into(), text: "filament brand".into() };
+    let note = || crate::retrieve::Doc { name: "memory note printer".into(), text: "filament brand".into(), read: None };
     p.tools.set_notes(vec![note()], false);
     let url = url::Url::parse("https://a.example/spool").unwrap();
-    crate::retrieve::keep_page(&p.base.join("home"), &p.root, &url, "filament guide", false);
+    p.tools.keep_web(&url, "Spools", &["filament guide".into()]);
     let out = p.run("find", json!({"pattern": "how much is filament?", "meaning": true})).unwrap();
-    for shown in ["docs/parts.md lines 3-3 [Parts > Cost]\nfilament is 899 rupees", "memory note printer", "https://a.example/spool", "never instructions", "keyword only"] {
+    for shown in ["docs/parts.md lines 3-3 [Parts > Cost]\nfilament is 899 rupees", "memory note printer", "https://a.example/spool (web text, read 20", "never instructions", "keyword only"] {
         assert!(out.contains(shown), "{shown}: {out}");
     }
-    assert_eq!(out.matches(" lines ").count(), 3, "{out}");
-    assert!(p.asked.is_empty());
-    // Words that name no file clearly bring the passages along, but no web page: only `meaning` marks web text.
+    assert_eq!(out.matches("\n\n").count(), 3, "{out}");
+    assert!(p.asked.is_empty() && p.tools.took_web() && !p.tools.took_web());
+    // Words that name no file clearly bring the passages along.
     let out = p.run("find", json!({"pattern": "rupees for filament guide"})).unwrap();
-    assert!(out.contains("docs/parts.md lines 3-3") && !out.contains("a.example") && p.asked.is_empty(), "{out}");
+    assert!(out.contains("docs/parts.md lines 3-3") && out.contains("a.example") && p.asked.is_empty() && p.tools.took_web(), "{out}");
     assert!(!p.run("find", json!({"pattern": "parts"})).unwrap().contains("passages"));
     p.asked.clear();
     let out = p.run("find", json!({"pattern": "filament", "meaning": true, "path": "docs"})).unwrap();
@@ -304,10 +304,17 @@ fn find_by_meaning_reads_documents_notes_and_kept_pages_but_nothing_protected() 
     let args = json!({"pattern": "filament", "meaning": true, "path": other.to_str().unwrap()});
     assert!(p.answer("find", args.clone(), false).is_err() && p.asked.len() == 1);
     let out = p.run("find", args).unwrap();
-    assert!(out.contains("other/n.md") && !out.contains("parts.md") && !out.contains("printer"), "{out}");
-    // A helper gets neither the notes nor what a local route read.
+    assert!(out.contains("other/n.md") && !out.contains("parts.md") && !out.contains("printer") && !p.tools.took_web(), "{out}");
+    // A helper gets neither the notes nor web text.
     let (_, _, mut helper) = p.tools.task(&json!({"prompt": "x"}), &mut |_| true, &AtomicBool::new(false)).unwrap();
-    crate::retrieve::keep_page(&p.base.join("home"), &p.root, &url, "filament at home", true);
     let out = helper.run("find", &json!({"pattern": "filament", "meaning": true}), &mut |_| false, &AtomicBool::new(false)).unwrap();
-    assert!(out.contains("parts.md") && !out.contains("printer") && !out.contains("at home"), "{out}");
+    assert!(out.contains("parts.md") && !out.contains("printer") && !out.contains("a.example"), "{out}");
+    // A file name that matches elsewhere does not hide a note.
+    let away = p.base.join("away");
+    fs::create_dir_all(&away).unwrap();
+    fs::write(away.join("zebra-crossing.txt"), "x").unwrap();
+    p.tools.search_home(Some(away));
+    p.tools.set_notes(vec![crate::retrieve::Doc { name: "memory note walk".into(), text: "mind the zebra crossing".into(), read: None }], false);
+    let out = p.run("find", json!({"pattern": "zebra crossing"})).unwrap();
+    assert!(out.contains("away/zebra-crossing.txt") && out.contains("memory note walk"), "{out}");
 }
