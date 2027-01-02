@@ -25,8 +25,8 @@ pub const MAX_ANSWER_BYTES: usize = 4000;
 pub const SUBAGENT: &str = "You are a subagent with read-only tools. Do the one job in the message, then reply with your \
 findings in plain text, briefly. Only that reply is passed on.";
 pub const MAX_PARALLEL: usize = 3;
-const DEFAULT_STEPS: u64 = 8;
-const MAX_STEPS: u64 = 12;
+pub(crate) const DEFAULT_STEPS: u64 = 8;
+pub(crate) const MAX_STEPS: u64 = 12;
 const READ_ONLY: [&str; 8] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff"];
 const DROPPED: &str = "[earlier tool message dropped to fit]";
 
@@ -47,7 +47,7 @@ pub fn action(reply: &Reply, specs: &[ToolSpec]) -> Option<(String, Value)> {
 
 /// The only tools that run when bare JSON calls follow prose: they look, or change project files that /undo restores.
 /// Anything that runs a command or reaches outside the project must be the whole reply.
-const AFTER_PROSE: [&str; 13] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit", "find"];
+const AFTER_PROSE: [&str; 15] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit", "find", "ask", "task"];
 
 /// Every call in a reply. Without a structured one, the text must be calls alone, as JSON objects or `<tool_call>`
 /// blocks. After prose, calls must end the reply, outside any code fence: `<tool_call>` blocks are the model's own
@@ -466,6 +466,8 @@ mod call_tests {
         assert_eq!(names("{\"tool\": \"list\", \"args\": {}}\n{\"tool\": \"shell\", \"args\": {}}").len(), 2);
         assert_eq!(names("Searching.\n{\"tool\": \"glob\", \"args\": {}}").len(), 1);
         assert_eq!(names("Now the CSS.\n\n{\"tool\":\"write\",\"args\":{\"path\":\"a\",\"content\":\"x\"}}").len(), 1);
+        assert_eq!(names("Let me ask.\n{\"tool\":\"ask\",\"args\":{}}\n{\"tool\":\"task\",\"args\":{}}").len(), 2);
+        assert!(names("Like so:\n{\"tool\":\"web\",\"args\":{}}").is_empty());
         for quoted in ["Use this:\n{\"tool\": \"shell\", \"args\": {}}", "Like so:\n```\n{\"tool\": \"list\", \"args\": {}}", "{\"tool\": \"list\"} is how"] {
             assert!(names(quoted).is_empty(), "{quoted}");
         }
@@ -546,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_subagent_has_only_the_read_tools() {
-        const BANNED: [&str; 7] = ["edit", "multi_edit", "write", "shell", "fetch", "run_check", "task"];
+        const BANNED: [&str; 7] = ["edit", "multi_edit", "write", "shell", "web", "run_check", "task"];
         let seen = Arc::new(Mutex::new((Vec::<String>::new(), Vec::<String>::new())));
         let log = seen.clone();
         let mut s = setup("readonly", 1, Arc::new(move |msgs, specs| {

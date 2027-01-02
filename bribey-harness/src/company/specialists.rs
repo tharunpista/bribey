@@ -43,10 +43,11 @@ pub fn parse(text: &str, approved: &[String]) -> Result<Specialist, String> {
     if let Some(skill) = s.skills.iter().find(|k| !approved.contains(k)) {
         return Err(format!("skill {skill:?} is not an approved skill in the library"));
     }
-    // Not `tools::known`, which also accepts retired names. web_search is in the registry only once configured.
+    // Not `tools::known`, which also accepts retired names.
     let registry = crate::tools::registry();
-    if let Some(tool) = s.tools.iter().find(|t| *t != "web_search" && !registry.iter().any(|r| r.name == **t)) {
-        return Err(format!("unknown tool {tool:?}"));
+    if let Some(tool) = s.tools.iter().find(|t| !registry.iter().any(|r| r.name == **t)) {
+        let why = crate::tools::refusal(tool, crate::tools::Context::Task).map_or(String::new(), |w| format!(": {w}"));
+        return Err(format!("unknown tool {tool:?}{why}"));
     }
     if s.keywords.iter().any(|k| k.is_empty() || !k.chars().all(char::is_alphanumeric)) {
         return Err("each keyword must be one word".into());
@@ -109,7 +110,7 @@ pub fn load(company: &Path, approved: &[String]) -> Result<(Vec<Specialist>, Vec
 mod tests {
     use super::*;
 
-    const GOOD: &str = "name = \"backend\"\nrole = \"Server code.\"\nskills = [\"rust\"]\ntools = [\"read\", \"edit\", \"web_search\"]\nkeywords = [\"api\"]\ndefault_tier = \"local\"\nmax_cost_usd_per_task = 0.5\nchecks = [[\"cargo\", \"test\"]]\n";
+    const GOOD: &str = "name = \"backend\"\nrole = \"Server code.\"\nskills = [\"rust\"]\ntools = [\"read\", \"edit\", \"web\"]\nkeywords = [\"api\"]\ndefault_tier = \"local\"\nmax_cost_usd_per_task = 0.5\nchecks = [[\"cargo\", \"test\"]]\n";
 
     fn rust() -> Vec<String> {
         vec!["rust".into()]

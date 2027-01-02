@@ -374,7 +374,7 @@ fn cmd_chat(provider: &str) -> Result<(), String> {
                     let mut answer = String::new();
                     (io::stdin().read_line(&mut answer).ok()? > 0).then_some(answer)
                 };
-                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, work: &mut |_| {}, mode: &mut bribey_harness::permission::set_mode, switched: &mut || None };
+                let mut ui = agent::Ui { approve: &mut approve, ask: &mut ask, note: &mut |n| println!("{n}"), plan: &mut |_| {}, work: &mut |_| {}, switched: &mut || None };
                 let mode = bribey_harness::permission::mode();
                 // Ctrl-C during a check stops the check; anywhere else in line mode it still quits.
                 let cancel = run_cmd::cancel_on_ctrl_c();
@@ -499,7 +499,7 @@ const USAGE: &str = "usage:
                [--subagents N]  the model may start up to N read-only subagents, 3 at a time
                [--trace]  one line per model step (no values but a failed check's output) in runs/RUN_ID/trace.jsonl
                [--answer]  the goal is a question: finish with no change is done
-               [--interactive]  read ask_user answers from stdin (on by default in a terminal)
+               [--interactive]  read the answers to ask from stdin (on by default in a terminal)
   bribey ceo --approve-skill NAME REVIEWER
   bribey ceo --create rust|web|review NAME
   bribey ceo --brief REQUEST | --status | --learn

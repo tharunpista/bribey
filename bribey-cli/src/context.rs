@@ -45,7 +45,14 @@ pub(crate) fn intro(p: &Profile, dir: &Path, user_home: Option<&Path>, bribey_ho
     let project = project_notes(dir, user_home, cap.saturating_sub(user.len()));
     let cloud = !memory::on_this_machine(p);
     let past = bribey_home.map_or_else(String::new, |h| events::summary(&events::project_dir(h, dir), cloud, PAST_CAP.min(shared / 8)));
-    format!("{INSTRUCTIONS}\n\nSlash commands:{}\n{RULES}\n{user}{project}{memory}{past}", commands())
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let today = format!(
+        "Today is {}. What you learned in training is older than that. For anything that changes (versions, prices, news, \
+         who holds a role, what exists now) look it up with the web tool before answering, put the current year in the \
+         search, and say the date of the source. If you cannot look it up, say your answer may be out of date.",
+        crate::learned::date(now)
+    );
+    format!("{INSTRUCTIONS}\n\nSlash commands:{}\n{today}\n{RULES}\n{user}{project}{memory}{past}", commands())
 }
 
 /// Stands in for `history[..covered]`. Saved with the session.

@@ -6,7 +6,7 @@
 Each task uses a fresh folder. Approvals are answered yes, except for anything that deletes,
 uses sudo, sends or downloads, or opens apps and browsers.
 """
-import argparse, os, pty, re, select, shutil, subprocess, tempfile, time
+import argparse, os, pty, re, select, shutil, subprocess, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,6 +37,22 @@ def seed_deep(root):
         (root / "notes" / f"misc_{i}.md").write_text("nothing here\n")
 
 
+def seed_modules(root):
+    (root / "src").mkdir()
+    for i in range(40):
+        (root / "src" / f"mod_{i}.py").write_text(f"import mod_{(i + 1) % 40}\nLIMIT = None\n")
+    (root / "src" / "mod_23.py").write_text("RETRY_CEILING = 17  # tries before a job is given up\n")
+
+
+def rust_ok(root):
+    with urllib.request.urlopen("https://github.com/rust-lang/rust/releases/latest", timeout=20) as page:
+        return used(root, "web") and read(root, "rust.txt").strip() == page.url.rsplit("/", 1)[1]
+
+
+def used(root, tool):
+    return f"tool: {tool} " in read(root, "transcript.txt")
+
+
 def todo_ok(root):
     web = [p for p in root.rglob("*") if p.suffix in (".html", ".js")]
     text = "".join(p.read_text(errors="replace") for p in web)
@@ -55,6 +71,13 @@ TASKS = {
                  lambda r: read(r, "count.txt").strip() == "3"),
     "find": (seed_deep, ["find my note about the cost of pla filament and put just the price number in price.txt"],
              lambda r: read(r, "price.txt").strip().startswith("1250")),
+    "web": (None, ["look up the version number of the latest stable Rust release on the web and put only the number in rust.txt"], rust_ok),
+    "todo": (None, ["keep a task list while you do this: make a.txt containing A, then b.txt containing B, then c.txt containing C"],
+             lambda r: [read(r, f"{n}.txt").strip() for n in "abc"] == list("ABC") and "plan: 3 of 3 done" in read(r, "transcript.txt")),
+    "ask": (None, ["ask me which colour I want, then write only that colour into colour.txt"],
+            lambda r: used(r, "ask") and read(r, "colour.txt").strip().lower() == "teal"),
+    "task": (seed_modules, ["use your task helper to find out how many times a job is tried before it is given up in this code, then write just that number to tries.txt"],
+             lambda r: used(r, "task") and read(r, "tries.txt").strip() == "17"),
 }
 
 
@@ -91,6 +114,9 @@ def run(name, binary, provider, timeout):
             question = tty[seen_tty:].strip().splitlines()[-1]
             seen_tty = len(tty)
             send("n" if REFUSE.search(question) else "y")
+        elif out[seen_out:].endswith("answer> "):
+            seen_out = len(out)
+            send("teal")
         # An empty input line reprints the prompt alone; that is not the end of a turn.
         elif out[seen_out:].endswith("bribey> ") and (not seen_out or out[seen_out:].replace("bribey> ", "").strip()):
             seen_out = len(out)
@@ -108,11 +134,11 @@ def run(name, binary, provider, timeout):
             p.kill()
             p.wait()
     os.close(master)
+    (root / "transcript.txt").write_text(out + "\n--- terminal ---\n" + tty)
     ok = finished and check(root)
     why = "" if ok else "result not on disk" if finished else "exited early" if exited else "timed out"
     if PRINTED.search(out):
         ok, why = False, "a tool request was printed instead of run"
-    (root / "transcript.txt").write_text(out + "\n--- terminal ---\n" + tty)
     print(f"{'PASS' if ok else 'FAIL'}  {name:<9} {time.time() - start:6.1f}s  {why}  {'' if ok else root}", flush=True)
     if ok:
         shutil.rmtree(root, ignore_errors=True)

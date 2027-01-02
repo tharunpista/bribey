@@ -84,8 +84,17 @@ CL = `openclaw/src/agents`.
 - **Write** (`OC/plugin/write.ts`, `CL/sessions/tools/write.ts`): create or overwrite with parents, and send
   the model to edit for partial changes. We keep the `overwrite` flag and its question.
 
-Not done in this step: the coding run still uses the old tools; `git_status`, `git_diff` and `run_check`
-stay separate (plan mode, `ask` and subagents have no shell).
+Not done yet: the coding run still uses the old file tools, `finish` and its own parallel `task`
+(`subagents.rs`), until the loops are merged. `find_symbol`, `find_references`, `git_status`, `git_diff` and
+`run_check` still answer, but are offered only where there is no shell (plan mode, `ask`, helpers). `memory` is
+still a tool: nothing else writes a note when the user says "remember this".
+
+`web` without a configured endpoint uses Parallel's keyless MCP search (`search.parallel.ai`), as OpenCode does;
+it returns passages and dates, so no page is fetched. A `[search]` table that is set but broken is an error, never
+a reason to send the query to the public service.
+
+Sending every tool costs more than deferral did: a plain message went from about 6.0 to 10.0 KB of schemas, 3.1 KB
+of it `open`, `desktop` and `browser_*`, which their own rebuild should shrink.
 
 Output limit as built: 2,000 lines or 50 KB is the ceiling; the chat loop still lowers it to 8,000 bytes a
 result (16 KB for shell). The "tokens no higher" criterion is NOT met as measured: on qwen4-local, the same
