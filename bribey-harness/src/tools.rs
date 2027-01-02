@@ -2176,8 +2176,20 @@ impl ChatTools {
                 let vision = self.env.borrow().vision;
                 crate::browser::call(&self.policy, &mut self.logged, &root, self.outputs.as_deref(), vision, other, args, approve, cancel)
             }
-            other => Err(format!("unknown tool: {other}")),
+            other => Err(self.missing_tool(other)),
         }
+    }
+
+    /// The answer to a call for a tool that is not provided: it names the tools that are, so the model can
+    /// pick one or say the task cannot be done, instead of asking again for the same missing tool.
+    fn missing_tool(&self, name: &str) -> String {
+        let mut available: Vec<String> = self.all_specs().into_iter().map(|s| s.name).collect();
+        available.sort();
+        format!(
+            "unknown tool: {name}. There is no tool named {name}. Available tools: {}. \
+             To add one, install a plugin that provides it; until then, do not call {name} again.",
+            available.join(", ")
+        )
     }
 }
 
@@ -2278,6 +2290,22 @@ mod tests {
         fs::write(home.join("permissions.toml"), rules).unwrap();
         let tools = ChatTools::new(&d, Mode::Ask, Some(&home)).unwrap();
         (d, home, tools)
+    }
+
+    #[test]
+    fn a_tool_that_is_not_provided_is_answered_with_the_tools_that_exist() {
+        // Arrange
+        let (_d, _home, mut tools) = chat("missing-tool", "");
+
+        // Act
+        let (out, asked) = call(&mut tools, "create_pdf", json!({}), true);
+
+        // Assert
+        let err = out.unwrap_err();
+        assert!(err.starts_with("unknown tool: create_pdf."), "{err}");
+        assert!(err.contains("Available tools:") && err.contains("read"), "{err}");
+        assert!(err.contains("do not call create_pdf again"), "{err}");
+        assert!(asked.is_empty(), "a missing tool must not ask: {asked:?}");
     }
 
     fn rule(action: &str, pattern: &str, effect: &str) -> String {
