@@ -63,6 +63,29 @@ impl Totals {
     }
 }
 
+/// Runs the published installer, the same one as the install line in the README. It verifies the download's
+/// checksum and replaces the installed binary only if the new one runs. Nothing is installed if the download fails.
+fn cmd_update() -> Result<(), String> {
+    let installer = "https://raw.githubusercontent.com/tharunpista/bribey/main/install.sh";
+    let fetch = std::process::Command::new("curl")
+        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", installer])
+        .output()
+        .map_err(|e| format!("curl is needed to update: {e}"))?;
+    if !fetch.status.success() {
+        return Err("could not download the installer; check your connection and try again".into());
+    }
+    let mut sh = std::process::Command::new("sh")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sh is needed to run the installer: {e}"))?;
+    if let Some(mut stdin) = sh.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(&fetch.stdout).map_err(|e| e.to_string())?;
+    }
+    let status = sh.wait().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err("the update did not finish; the installed bribey is unchanged".into()) }
+}
+
 fn usage_line(p: &Profile, shown_model: &str, reply: &bribey_core::Reply, took: Duration) -> String {
     let counts = match (reply.prompt_tokens, reply.completion_tokens) {
         (Some(i), Some(o)) => format!("{i} in / {o} out"),
@@ -421,6 +444,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("key") {
         return keys_cmd::cmd(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("update") {
+        return cmd_update().map(|_| 0);
+    }
     if args.first().map(String::as_str) == Some("undo") {
         return cmd_undo(&args[1..]).map(|_| 0);
     }
@@ -491,6 +517,7 @@ fn run(args: &[String]) -> Result<i32, String> {
 
 const USAGE: &str = "usage:
   bribey                       interactive session (same as chat in a terminal)
+  bribey update                download the latest release (checksum checked) and install it
   bribey chat  [--provider NAME]
   bribey ask   [--provider NAME] TEXT
   bribey run   --workspace DIR --goal TEXT --check 'CMD ARGS' [--check ...]
