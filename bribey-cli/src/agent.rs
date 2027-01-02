@@ -80,6 +80,10 @@ pub(crate) fn turn(
         Ok(mut tools) => {
             tools.set_checks(checks);
             tools.search_home(user_home.clone());
+            if let Some(home) = bribey.as_deref() {
+                let local = memory::on_this_machine(&profile);
+                tools.set_notes(memory::docs(home, !local).into_iter().chain(learned::docs(home, root, !local)).collect(), local);
+            }
             let asked = converse(model, &profile, &intro, history, summary, question, (Some(&mut tools), bribey.as_deref()), ui, cancel);
             match tools.keep_undo() {
                 Ok(files) if !files.is_empty() => {
@@ -462,7 +466,9 @@ fn converse_within(
                     (ui.note)(&format!("plan mode on; /mode leaves it. The plan:\n{}", tools::visible_text(args["plan"].as_str().unwrap_or(""))));
                 }
             }
-            fetched |= matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser_web" | "desktop") && result.is_ok();
+            // A search by meaning also returns web pages kept from earlier.
+            let kept_pages = name == "find" && args["meaning"] == true;
+            fetched |= (kept_pages || matches!(name.as_str(), "fetch" | "web_search" | "web_read" | "browser_web" | "desktop")) && result.is_ok();
             match tools::todo(&args) {
                 // From the arguments: the result may be cut for a small model.
                 Ok(list) if name == "todo" && result.is_ok() => {
@@ -488,7 +494,7 @@ fn converse_within(
             };
             // Only exact names from a result: file text would otherwise ask for everything.
             // A web page that names a tool must not get it offered.
-            if !matches!(name.as_str(), "fetch" | "web_search" | "web_read") {
+            if !kept_pages && !matches!(name.as_str(), "fetch" | "web_search" | "web_read") {
                 activate(&mut active, &result, false);
             }
             added.push(msgs.len());
@@ -1101,6 +1107,15 @@ mod tests {
         assert!(remember(&home, &save, false, (true, false), &mut |_| true).is_ok());
         assert!(remember(&home, &json!({"action": "read", "name": "x"}), false, (true, false), &mut |_| false).is_ok());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_search_by_meaning_counts_as_web_text_for_memory() {
+        let save = ("memory", json!({"action": "save", "name": "x", "description": "d", "type": "user", "content": "c"}));
+        for (args, web) in [(json!({"pattern": "what did the page say", "meaning": true}), true), (json!({"pattern": "*.rs"}), false)] {
+            let r = run("meaning-taint", true, "", Say::No, &[("find", args), save.clone(), done()]);
+            assert_eq!(r.questions.iter().any(|q| q.contains("a web page was read")), web, "{:?}", r.questions);
+        }
     }
 
     #[test]

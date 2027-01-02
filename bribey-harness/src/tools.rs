@@ -1070,6 +1070,10 @@ pub struct ChatTools {
     pub(crate) cwd: Option<PathBuf>,
     /// The user's home folder, searched by name when `glob` finds nothing in the project. Only the interactive chat sets it.
     pub(crate) search_home: Option<PathBuf>,
+    /// What the chat itself knows, for `find` by meaning: only what its route may see.
+    pub(crate) notes: Vec<crate::retrieve::Doc>,
+    /// The chat's model runs on this machine.
+    pub(crate) local: bool,
     /// The trusted plugins of this project and user.
     plugins: Rc<Plugins>,
 }
@@ -1345,11 +1349,30 @@ impl ChatTools {
         let outputs = home.map(|h| h.join("outputs"));
         let plugins = Rc::new(crate::plugins::load(&env.root, home));
         let env = Rc::new(RefCell::new(env));
-        Ok(ChatTools { before: None, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, search_home: None, plugins, cwd: None })
+        Ok(ChatTools { before: None, env, policy, logged: false, max_result: MAX_RESULT_BYTES, max_shell: SHELL_BYTES, outputs, no_check: String::new(), subagent: false, search_home: None, notes: Vec::new(), local: false, plugins, cwd: None })
     }
 
     pub fn search_home(&mut self, home: Option<PathBuf>) {
         self.search_home = home;
+    }
+
+    /// Notes and lessons `find` may also search, already without what this route must not see.
+    pub fn set_notes(&mut self, notes: Vec<crate::retrieve::Doc>, local: bool) {
+        (self.notes, self.local) = (notes, local);
+    }
+
+    /// Bribey's settings folder.
+    pub(crate) fn home(&self) -> Option<PathBuf> {
+        self.outputs.as_ref()?.parent().map(Path::to_path_buf)
+    }
+
+    /// `fetch`, keeping the page for later searches by meaning.
+    fn fetch_kept(&self, url: &url::Url) -> Result<String, String> {
+        let page = fetch(url)?;
+        if let Some(home) = self.home() {
+            crate::retrieve::keep_page(&home, &self.root(), url, &page, self.local);
+        }
+        Ok(page)
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -1428,6 +1451,8 @@ impl ChatTools {
             subagent: true,
             cwd: None,
             search_home: None,
+            notes: Vec::new(),
+            local: false,
             // Not in `READ_ONLY`, so a subagent could not call them.
             plugins: Default::default(),
         };
@@ -1931,7 +1956,7 @@ impl ChatTools {
                     return Err("URLs with a user name or password are not fetched".into());
                 }
                 self.permit(Action::Web, url.as_str(), Risk::Transfer, &format!("fetch {url}?"), approve, cancel)?;
-                fetch(&url)
+                self.fetch_kept(&url)
             }
             "open" => self.open(arg(args, "target")?.trim(), approve, cancel),
             "desktop" | "browser_web" => {
@@ -1941,7 +1966,7 @@ impl ChatTools {
             }
             "web_read" => {
                 self.logged = true;
-                crate::web_read::run(&self.policy, args, approve, cancel, &fetch)
+                crate::web_read::run(&self.policy, args, approve, cancel, &|url| self.fetch_kept(url))
             }
             "web_search" => {
                 self.logged = true;

@@ -14,6 +14,7 @@ Use the Rust workspace as the source of truth. Older gap lists under docs/design
 | Change access decisions | bribey-harness/src/permission.rs | Discovery controls visibility. Execution must still authorize calls. |
 | Change tool recovery or structured observations | bribey-core/src/runtime.rs | Both dispatchers authorize each lookup. Preserve limits and cancellation. |
 | Change staged edit recovery | bribey-harness/src/checkpoint.rs and bribey-cli/src/run_cmd.rs | Replay only gated text edits on a matching fresh stage. |
+| Change search by meaning (documents, notes, kept web pages) | bribey-harness/src/retrieve.rs, tool/find.rs, bribey-providers/src/embed.rs | Code is never indexed. Run the ignored `recall` test before and after a ranking change. |
 | Change chat orchestration | bribey-cli/src/agent.rs | Chat operates on the selected project. |
 | Change staged execution | bribey-harness/src/run.rs and bribey-core/src/kernel.rs | Work on the candidate copy. Verification decides completion. |
 | Change delegated research | bribey-harness/src/subagents.rs | Keep delegated work read-only. |

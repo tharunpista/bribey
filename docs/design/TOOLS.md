@@ -21,7 +21,7 @@ Output is bounded in one place (2,000 lines or 50 KB); the full text is saved to
 | Tool | Covers today's |
 |---|---|
 | read | read, list (a folder path lists it) |
-| find | glob, find_symbol, find_references, home search |
+| find | glob, find_symbol, find_references, home search, passages by meaning |
 | grep | grep |
 | edit | edit, multi_edit (takes a list of edits) |
 | write | write |
@@ -91,3 +91,25 @@ Output limit as built: 2,000 lines or 50 KB is the ceiling; the chat loop still 
 result (16 KB for shell). The "tokens no higher" criterion is NOT met as measured: on qwen4-local, the same
 `memory` task took 4734 input tokens against 3982 on the installed build (first reply 1584 against 1338,
 longer descriptions and schemas). Not re-measured since native Qwen calls were merged.
+
+## Search by meaning (2027-01-02)
+
+After Anthropic's Contextual Retrieval, for documents only; code stays with find, grep and read. `find` with
+`meaning: true` splits the project's documents, the notes and lessons this route may see, and web pages read before
+into passages, puts the title and headings in front of each, ranks them by BM25 and by EmbeddingGemma 2 in-process, and
+merges the rankings with the weights of Anthropic's cookbook (0.2 and 0.8, divided by rank). A `find` by words that
+names no file clearly adds the best three passages by itself: in three chats Sonnet 5.5 never set the flag, and once it
+then said the notes did not cover what they did.
+
+Measured with `cargo test -p bribey-harness --lib recall -- --ignored --nocapture` (30 documents, 63 passages):
+
+| Recall@5 | keywords | embeddings | combined |
+|---|---|---|---|
+| 25 reworded questions | 5 | 25 | 25 |
+| 5 names and codes | 5 | 4 | 5 |
+| 15 held out | 11 | 15 | 15 |
+
+The first version merged with equal weights and got 18 of 25; the held-out questions were written before the change.
+The index (`index/` in the settings folder) holds vectors only, under the hash of each passage; the text is read from
+the files each time. One search spends at most 20 s on new passages (5 s when added to a search by words) and says how
+many are left. Lessons put in front of a message are matched by keyword only, so a chat does not load the model for it.

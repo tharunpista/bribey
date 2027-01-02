@@ -36,6 +36,7 @@ pub mod lint;
 pub mod nav;
 pub mod permission;
 pub mod plugins;
+pub mod retrieve;
 pub mod run;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "sandbox_off.rs")]
 pub mod sandbox;

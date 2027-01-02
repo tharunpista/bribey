@@ -1,0 +1,186 @@
+=== workshop/filament.md
+# Filament notes
+## PLA filament cost
+A 1 kg spool of PLA is 899 rupees from the local shop and 1,050 online. It prints at 205 degrees and needs no enclosure.
+## PETG filament cost
+PETG is 1,250 rupees a spool. It is tougher than PLA and survives in a parked car.
+## Storage
+Keep opened spools in the grey box with silica gel. Damp nylon pops and strings.
+=== workshop/printer-maintenance.md
+# Printer maintenance
+## Bed levelling
+Heat the bed to 60, home all axes, then turn each corner knob until paper just drags under the nozzle.
+## Nozzle swaps
+Brass nozzles wear out after about 400 hours. Heat to 240 before unscrewing.
+## Belt tension
+A plucked X belt should sound like a low bass string. Loose belts cause ghosting on sharp corners.
+=== workshop/laser-cutter.md
+# Laser cutter
+## Allowed sheets
+Plywood up to 6 mm, acrylic and cardboard. PVC is banned because it gives off chlorine gas.
+## Booking
+Reserve a slot on the shared calendar a day ahead. Two hours at most per person.
+=== robot/servo-calibration.md
+# Servo calibration
+## Pulse range
+MG996R moves from 500 to 2500 microseconds. Ours bind above 2380, so the firmware clamps there.
+## Zero position
+Mount the horn with the shaft at 1500 microseconds, then store the offset per joint in joints.toml.
+=== robot/power-supply.md
+# Power supply
+## Current budget
+Five servos stalling together draw 12 amps. The bench adapter gives 5, so the arm browns out when it lifts.
+## Wiring
+Common ground between the PCA9685 and the Pi. Put a 1000 microfarad capacitor across V+.
+=== robot/camera-setup.md
+# Camera setup
+## Overhead view
+The phone hangs 62 cm above the table and streams over USB. Lock exposure or the red cube turns orange.
+## Lens distortion
+Shoot twenty chessboard photos and run calibrate.py. Redo it whenever the focus is touched.
+=== robot/gripper.md
+# Gripper
+## Finger pads
+Silicone pads hold 300 grams. Bare plastic fingers let smooth cubes slip.
+## Closing force
+Stop the jaw when the current passes 700 mA, otherwise the gear strips.
+=== home/heating.md
+# Heating
+## Boiler pressure
+The gauge should read between 1 and 1.5 bar when cold. Open the silver filling tap under the unit to top it up.
+## Radiators
+Bleed them each October, starting downstairs. Cold at the top means trapped air.
+=== home/wifi.md
+# Home network
+## Router
+The router sits in the hall cupboard. Hold the recessed button for ten seconds to restore factory settings.
+## Dead spots
+The back bedroom gets no signal. A mesh point on the landing fixed it.
+=== home/lease.md
+# Flat lease
+## Notice period
+Either side may end the tenancy with two months of written warning.
+## Deposit
+The landlord holds 90,000 rupees and returns it within 30 days of handover, less damage.
+## Pets
+Cats are fine. Dogs need the owner's written consent.
+=== home/garden.md
+# Garden
+## Tomatoes
+Sow indoors in February, plant out after the last frost. Water at the base, never the leaves.
+## Slugs
+Copper tape round the pots works. Beer traps drown them but smell.
+=== home/appliances.md
+# Appliances
+## Washing machine
+Error E18 means the drain filter is clogged. Unscrew the round cap at the bottom right and have a towel ready.
+## Dishwasher
+Salt goes in the left well every month. White film on glasses means it ran out.
+=== money/taxes.md
+# Income tax
+## Filing date
+Returns are due on 31 July. Late filing costs 5,000 rupees.
+## Receipts to keep
+Keep rent receipts, insurance premiums and donation slips for six years.
+=== money/invoices.md
+# Invoicing
+## Payment terms
+Clients have 30 days to pay. After that we add 1.5 percent a month.
+## Numbering
+Invoices run INV-2026-001 upward and never reuse a number, even for cancelled ones.
+=== money/subscriptions.md
+# Subscriptions
+## Yearly renewals
+The domain renews in March, the music plan in June and the cloud storage in November.
+## Dropped
+We cancelled the newspaper and the gym because nobody used them.
+=== health/allergies.md
+# Allergies
+## Medicines
+Penicillin brings Asha out in hives. Azithromycin has been safe.
+## Food
+Ravi cannot eat peanuts. The adrenaline pen is in the kitchen drawer.
+=== health/running.md
+# Running plan
+## Weekly distance
+Start at 15 km a week and add no more than a tenth each week.
+## Sore shins
+Shin pain came from worn shoes. Replace them every 700 km and ice for fifteen minutes.
+=== health/sleep.md
+# Sleep
+## Evening routine
+No coffee after two in the afternoon. Screens off an hour before bed.
+## Jet lag
+Get morning sun at the destination and stay up until nine local time.
+=== travel/japan.md
+# Japan trip
+## Trains
+The seven day rail pass only pays off with a Tokyo to Hiroshima return.
+## Cash
+Small restaurants take only notes and coins. Convenience store machines accept foreign cards.
+=== travel/packing.md
+# Packing
+## Cabin bag
+One bag of 7 kg. Liquids in 100 ml bottles inside a clear pouch.
+## Electronics
+Carry spare lithium batteries in the cabin, never in checked luggage.
+=== travel/visas.md
+# Visas
+## Schengen
+Apply at least three weeks ahead with bank statements for six months and proof of accommodation.
+## Transit
+Changing planes in London airside needs no papers for Indian citizens holding a US visa.
+=== work/deploy.md
+# Deploying
+## Release steps
+Tag the commit, wait for the green pipeline, then promote staging to production from the dashboard.
+## Undoing a release
+Run ship rollback with the previous tag. Database migrations are not reversed by it.
+=== work/backups.md
+# Backups
+## Schedule
+A full dump runs nightly at 02:00 and is copied to a second region. Copies are kept for 35 days.
+## Restore drill
+Once a quarter we load last night's dump into a scratch server and compare row counts.
+=== work/database.md
+# Database
+## Slow queries
+Queries above 200 ms are logged. Most were fixed by an index on orders(customer_id, created_at).
+## Connection limit
+Postgres allows 100 connections. Go through pgbouncer, or workers fail with FATAL 53300.
+=== work/login.md
+# Sign-in service
+## Session length
+People are signed out after 12 idle hours. Admins after 30 minutes.
+## Lockout
+Five wrong passwords freeze the account for a quarter of an hour.
+=== work/onboarding.md
+# New joiners
+## First day
+Collect the laptop from IT on floor 3 and the badge from reception.
+## Buddy
+Each newcomer is paired with a colleague outside their team for the first month.
+=== work/leave.md
+# Time off
+## Annual leave
+Twenty four days a year. Up to eight unused days roll into the next year.
+## Parental leave
+Twenty six weeks for the birth parent and four for the partner, fully paid.
+=== work/expenses.md
+# Expenses
+## Meals
+Up to 1,200 rupees a day when travelling. Alcohol is not refunded.
+## Claiming
+Upload the bill photo within 60 days. Finance pays on the next salary run.
+=== work/incidents.md
+# Incidents
+## Who is on call
+The rota changes on Mondays at 10:00. The pager number is pinned in the ops channel.
+## Writing it up
+Within three working days write what happened, without naming who to blame.
+=== work/style-guide.md
+# Writing style
+## Tone
+Short sentences. Talk to the reader as you. Avoid jargon and exclamation marks.
+## Dates
+Write 4 March 2026, never 04/03/26, because Americans read it the other way round.
