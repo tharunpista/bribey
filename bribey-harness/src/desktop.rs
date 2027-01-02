@@ -569,6 +569,7 @@ mod tests {
 
     /// Through the chat's own entry point: every mode but plan asks or allows, and a refused question stops the call.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "desktop control and opening apps are Linux only so far")]
     fn modes_decide_open_desktop_and_browser_web() {
         let base = std::env::temp_dir().join(format!("bribey-desktop-test-{}", std::process::id()));
         std::fs::create_dir_all(base.join("ws")).unwrap();

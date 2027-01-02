@@ -735,6 +735,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "desktop control and opening apps are Linux only so far")]
     fn a_declined_look_at_the_desktop_or_web_sends_nothing_to_the_model() {
         for native in [true, false] {
             let calls = [
