@@ -1436,6 +1436,7 @@ mod resume_tests {
         let mut b = app(claude(), "fable");
         load_conversation(&mut b, &saved[0].1);
         assert_eq!((b.input.as_str(), &b.summary.work, b.history.len()), ("fix the parser", &done, before));
+        assert!(b.entries.iter().any(|e| e.text.contains("ended while it was working on this message")));
         // An answered message is not pending any more.
         a.turn = None;
         save_session(&mut a);

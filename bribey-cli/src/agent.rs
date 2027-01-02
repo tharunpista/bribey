@@ -470,8 +470,9 @@ fn converse_within(
             }
             let call = (name.clone(), args.clone());
             let mut times = 0;
-            // A command that ran out of time comes back as its output.
-            if result.as_ref().map_or(true, |out| name == "shell" && out.starts_with("timed out")) {
+            // A command that failed, was killed or ran out of time comes back as its output, after a status line.
+            let status = |out: &str| ["timed out\n", "killed\n", "exit "].iter().any(|s| out.starts_with(s)) && !out.starts_with("exit 0\n");
+            if result.as_ref().map_or(true, |out| name == "shell" && status(out)) {
                 failing.push(call);
                 times = failing.iter().filter(|f| *f == failing.last().expect("just pushed")).count();
             } else if !LOOKS.contains(&name.as_str()) {
@@ -1051,6 +1052,19 @@ mod tests {
         assert!(r.answer().starts_with("done") && r.last_result().contains("started") && r.last_result().contains("pass a larger timeout"), "{}", r.last_result());
         let r = run("slow-again", true, "", Say::Yes, &[slow]);
         assert!(r.answer().contains("repeated failure: shell") && r.model.seen.len() == 3, "{}", r.answer());
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs the Linux sandbox")]
+    fn a_command_that_keeps_failing_ends_the_turn_unless_something_changed() {
+        let check = ("shell", json!({"command": "grep -q gamma src/a.rs"}));
+        let r = run("fails", true, "", Say::Yes, &[check.clone()]);
+        assert!(r.answer().contains("repeated failure: shell") && r.model.seen.len() == 3, "{}", r.answer());
+        assert!(r.last_result().starts_with("This same call has now failed twice"), "{}", r.last_result());
+        let edit = |old: &str, new: &str| ("edit", json!({"path": "src/a.rs", "old": old, "new": new}));
+        let script = [check.clone(), check.clone(), edit("alpha", "delta"), check.clone(), edit("delta", "gamma"), check, done()];
+        let r = run("fails-fixed", true, "", Say::Yes, &script);
+        assert!(r.answer().starts_with("done") && r.last_result().contains("exit 0"), "{} {}", r.answer(), r.last_result());
     }
 
     #[test]
