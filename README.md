@@ -149,7 +149,7 @@ Chat: `read`, `find`, `grep`, `edit`, `write`, `shell`, `web`, `todo`, `ask`, `t
 
 Coding runs: `read`, `list`, `glob`, `grep`, `find_symbol`, `find_references`, `edit`, `multi_edit`, `write`, `git_status`, `git_diff`, `run_check`, `todo`, `ask`, `finish`. They have no `shell` or `web`, so a command cannot read the task's protected files.
 
-`web` searches, or reads one https page, and returns the relevant passages with address and date. Without a search endpoint of your own it sends the query to Parallel's free public service (`search.parallel.ai`, no account, rate limited); the question it asks you says so. To use your own, such as SearXNG, add to the providers file:
+`web` searches, or reads one https page, and returns the relevant passages with address and date. Without a search endpoint of your own it sends the query to Parallel's free public service (`search.parallel.ai`, no account, rate limited); the approval question says so, but dont-ask mode searches without a question. To use your own, such as SearXNG, add to the providers file:
 
 ```toml
 [search]

@@ -47,7 +47,7 @@ pub fn action(reply: &Reply, specs: &[ToolSpec]) -> Option<(String, Value)> {
 
 /// The only tools that run when bare JSON calls follow prose: they look, or change project files that /undo restores.
 /// Anything that runs a command or reaches outside the project must be the whole reply.
-const AFTER_PROSE: [&str; 13] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit", "find"];
+const AFTER_PROSE: [&str; 15] = ["read", "list", "glob", "grep", "find_symbol", "find_references", "git_status", "git_diff", "todo", "write", "edit", "multi_edit", "find", "ask", "task"];
 
 /// Every call in a reply. Without a structured one, the text must be calls alone, as JSON objects or `<tool_call>`
 /// blocks. After prose, calls must end the reply, outside any code fence: `<tool_call>` blocks are the model's own
@@ -481,6 +481,8 @@ mod call_tests {
         assert_eq!(names("{\"tool\": \"list\", \"args\": {}}\n{\"tool\": \"shell\", \"args\": {}}").len(), 2);
         assert_eq!(names("Searching.\n{\"tool\": \"glob\", \"args\": {}}").len(), 1);
         assert_eq!(names("Now the CSS.\n\n{\"tool\":\"write\",\"args\":{\"path\":\"a\",\"content\":\"x\"}}").len(), 1);
+        assert_eq!(names("Let me ask.\n{\"tool\":\"ask\",\"args\":{}}\n{\"tool\":\"task\",\"args\":{}}").len(), 2);
+        assert!(names("Like so:\n{\"tool\":\"web\",\"args\":{}}").is_empty());
         for quoted in ["Use this:\n{\"tool\": \"shell\", \"args\": {}}", "Like so:\n```\n{\"tool\": \"list\", \"args\": {}}", "{\"tool\": \"list\"} is how"] {
             assert!(names(quoted).is_empty(), "{quoted}");
         }
